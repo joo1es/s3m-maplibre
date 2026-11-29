@@ -1741,6 +1741,7 @@ buildAttributes({ smid, box, triangles, floorHeight })  // → S3MFeatureAttribu
 | `materialQuality: 'lambert'` | 换成 Lambert 光照，片元约省一半。白模 / 按高度配色看不出差别，贴图模式会略平。图层级设置，同页其它图层不受影响 |
 | `motionBlur: { mode: 'afterimage' }` | 运动模糊后处理（默认关闭）。低端机低帧率下用帧间残影填卡顿：`afterimage` 每帧只多两次全屏混合，`damp: 'auto'` 按实时 FPS 自适应拖尾长度。建议与上面的预算开关搭配用。注意 RT 为 HalfFloat（半精度浮点，显存 / 带宽 ×2），显存极度吃紧时权衡是否开启 |
 | `maxImageCache` | 原始图集与 leaf 段图像记录的 LRU 缓存容量上限（默认 128），超限自动淘汰旧缓存，防止漫游时内存不断累积 |
+| `maxGroupCache` | `S3MTileset` 块文件（`.s3mblock`）组缓存的 LRU 上限（默认 24）。多数据集叠加时调小可进一步压低 JS 堆占用 |
 | 纹理引用计数 | 瓦片淘汰时按引用计数释放未被其他瓦片复用的 `Texture` 并调用 `dispose()`，真正归还 GPU 显存 |
 | 几何/材质深度释放 | 瓦片注销时深度遍历对象树，彻底释放 `Mesh`、`Points`（点云/高斯泼溅）以及 `LineSegments`（棱线包）的 `BufferGeometry` 与材质 |
 | `maxConcurrent` | 每数据集并发，默认 4。公开服务建议 2~3 |

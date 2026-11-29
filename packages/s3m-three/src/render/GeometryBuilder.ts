@@ -435,7 +435,7 @@ export async function buildTileObjects(
   const textureByCode = options.textureCache ?? new Map<string, THREE.Texture>();
   const group = new THREE.Group();
   const objects: THREE.Object3D[] = [];
-  const usedTextureKeys: string[] = [];
+  const usedTextureKeySet = new Set<string>();
   const stats: TileBuildStats = {
     meshes: 0,
     vertices: 0,
@@ -459,15 +459,17 @@ export async function buildTileObjects(
   //
   // 缓存 key 不能只用 atlas id：拼图（AtlasPack）是**逐块**做的，同一个 id 在 LOD 兄弟块里
   // 参与的拼图集合可能不同、落位也不同。只按 id 复用会把别块的排布拿过来，
-  // 而 aAtlasRect 是本块的 —— 整块贴错图。带 packKey 的按「id#集合签名」隔离。
+  // 而 aAtlasRect 是本块的 —— 整块贴错图。
+  //
+  // ★ 同张拼图的 N 个成员共享同一份 packKey 与像素缓冲，缓存 key 必须按 `pack#${packKey}`
+  //   去重，不能在前面拼 `${code}#` —— 否则 28 成员拼图会被当成 28 张独立纹理重复拷贝
+  //   和重复上传 GPU（Bridge@CBD 实测单张 58.8 MB × 28 = 1.65 GB 显存 + 1.65 GB 堆）。
   const texKeyOf = (code: string): string => {
     const t = (tile.textures as Record<string, { packKey?: string }> | undefined)?.[code];
-    return t?.packKey ? `${code}#${t.packKey}` : code;
+    return t?.packKey ? `pack#${t.packKey}` : code;
   };
 
   for (const [code, tex] of Object.entries(tile.textures ?? {})) {
-    // 建纹理是这条链上最贵的一步之一（解码 + 格式转换 + 尺寸检查）
-    await options.slicer?.breathe();
     // 同一个图集 id 会被很多瓦片共用：先到的那块可能只拿到内嵌缩略图（120x184），
     // 后面的块换成了高清版（240x304）。只按 id 判「缓存已有」会让高清永远进不来，
     // 满屏都是马赛克。所以尺寸变大时必须重解码并覆盖。
@@ -476,13 +478,18 @@ export async function buildTileObjects(
     if (prev) {
       const img = prev.image as { width?: number; height?: number } | undefined;
       const prevPixels = (img?.width ?? 0) * (img?.height ?? 0);
-      if (prevPixels >= (tex.width ?? 0) * (tex.height ?? 0)) continue;
+      if (prevPixels >= (tex.width ?? 0) * (tex.height ?? 0)) {
+        usedTextureKeySet.add(key);
+        continue;
+      }
       textureByCode.delete(key);
     }
+    // 建纹理是这条链上最贵的一步之一（解码 + 格式转换 + 尺寸检查）
+    await options.slicer?.breathe();
     const { texture, decoded } = await createTexture(tex, options.textureOptions);
     if (texture) {
       textureByCode.set(key, texture);
-      usedTextureKeys.push(key);
+      usedTextureKeySet.add(key);
       stats.textures++;
     } else {
       stats.skipped.push(`texture ${code} → ${decoded}`);
@@ -972,6 +979,7 @@ export async function buildTileObjects(
     }
   }
 
+  const usedTextureKeys = [...usedTextureKeySet];
   group.userData.textureKeys = usedTextureKeys;
   return { group, stats, objects, textureKeys: usedTextureKeys };
 }

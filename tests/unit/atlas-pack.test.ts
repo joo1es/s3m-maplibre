@@ -10,6 +10,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { packAtlases } from '../../packages/s3m-three/src/core/AtlasPack';
+import { decodeTextureData } from '../../packages/s3m-three/src/core/TextureDecode';
 
 type Rgb = readonly [number, number, number];
 const RED: Rgb = [248, 0, 0];
@@ -49,7 +50,7 @@ const near = (got: readonly number[], want: Rgb) =>
   Math.abs(got[0] - want[0]) < 12 && Math.abs(got[1] - want[1]) < 12 && Math.abs(got[2] - want[2]) < 12;
 
 describe('AtlasPack 行序', () => {
-  test('拼图第 0 行必须是源图顶行，且每张图集各自成立', () => {
+  test('拼图第 0 行必须是源图顶行，且每张图集各自成立', async () => {
     // 两张**高度不同**的图集：4x8 与 4x12。高度差正是这个 bug 藏身之处。
     const packed = packAtlases({
       'a.texblock': dxtAtlas([RED, BLUE]),
@@ -60,7 +61,26 @@ describe('AtlasPack 行序', () => {
     const a = packed!.offsets.get('a.texblock')!;
     const b = packed!.offsets.get('b.texblock')!;
     const W = packed!.width;
-    const at = (x: number, y: number) => pixelAt(packed!.data, W, x, y);
+    // DXT 块级直拼产物需经 flipY=true 解码还原成自上而下 RGBA；RGBA 产物直接读
+    const rgba =
+      (packed!.compressType ?? 0) !== 0
+        ? (
+            await decodeTextureData(
+              {
+                code: 'packed',
+                level: 0,
+                width: packed!.width,
+                height: packed!.height,
+                compressType: packed!.compressType!,
+                pixelFormat: packed!.pixelFormat!,
+                flipY: true,
+                data: packed!.data,
+              },
+              { compressed: false }
+            )
+          ).rgba!
+        : packed!.data;
+    const at = (x: number, y: number) => pixelAt(rgba, W, x, y);
 
     // 图集 a：顶行红、底行蓝
     expect(near(at(a.x, a.y), RED)).toBe(true);

@@ -55,8 +55,10 @@ export interface LoadedTileSource {
 export interface TileSourceHost {
   /** 鉴权适配函数 */
   readonly authenticate: AuthenticateFn | undefined;
-  /** 块 URL → 该文件里的全部 LOD 组（LRU 24，实例由宿主持有） */
+  /** 块 URL → 该文件里的全部 LOD 组（LRU，实例由宿主持有） */
   readonly groupCache: Map<string, S3MBlockGroupSet>;
+  /** 块组缓存上限（默认 24，运行时可调） */
+  groupCacheLimit?(): number;
   /** 是否允许走 Worker 解析（`useWorker` 选项） */
   useWorker(): boolean;
   /** config 里声明的顶点属性语义，透传给解析器 */
@@ -219,9 +221,15 @@ export class TileSource {
    */
   rememberGroups(baseUrl: string, set: S3MBlockGroupSet): void {
     const cache = this.host.groupCache;
+    const rawLimit = this.host.groupCacheLimit?.();
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit >= 0 ? Math.floor(rawLimit) : 24;
     cache.delete(baseUrl);
+    if (limit === 0) {
+      cache.clear();
+      return;
+    }
     cache.set(baseUrl, set);
-    while (cache.size > 24) {
+    while (cache.size > limit) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest);

@@ -306,9 +306,10 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
     tex.width = packed.width;
     tex.height = packed.height;
     tex.data = packed.data;
-    tex.compressType = 0;
-    tex.pixelFormat = 28; // RGBA
-    t.flipY = false; // 拼图按自上而下存，v=0 就是顶行
+    const isCompressed = (packed.compressType ?? 0) !== 0;
+    tex.compressType = isCompressed ? packed.compressType! : 0;
+    tex.pixelFormat = isCompressed ? (packed.pixelFormat ?? 21) : 28; // DXT 块直拼或 RGBA
+    t.flipY = isCompressed; // DXT 压缩拼图同原始 DXT 图集（flipY=true）；RGBA 拼图自上而下（flipY=false）
     t.packed = true;
     t.packKey = packKey;
   }
@@ -378,7 +379,8 @@ function buildTextureTable(texturePackage: Record<string, S3MBlockTexture>): Rec
     // （块里只有一张图集时 packAtlases 返回 null，拼不拼的行序要求是一样的）。
     const isPacked = (tex as { packed?: boolean }).packed === true;
     const composed = (tex as { composed?: boolean }).composed === true;
-    const topDown = isPacked || composed;
+    // RGBA 拼图 / leaf 组合画布自上而下（flipY=false）；DXT 块级直拼与原始 DXT 图集一致（flipY=true）
+    const topDown = (isPacked && (tex.compressType ?? 0) === 0) || composed;
     textures[tex.id] = {
       code: tex.id,
       level: tex.level,

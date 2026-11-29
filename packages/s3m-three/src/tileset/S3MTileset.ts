@@ -9,7 +9,8 @@
 import { planDegradations } from '../core/degradations.js';
 import type { UnsupportedPolicy } from '../core/degradations.js';
 import { authFetch, type AuthenticateFn } from '../core/AuthFetch.js';
-import type { S3MBlockAtlasImage, S3MBlockGroupSet } from '../core/S3MBlockParser.js';
+import { unpackBlockTextures } from '../core/S3MBlockParser.js';
+import type { S3MBlockAtlasImage, S3MBlockGroupSet, S3MBlockTile } from '../core/S3MBlockParser.js';
 import type { Anchor, ParsedTile, Stats, StyleUniforms } from '../core/types.js';
 import type { TileGeometryData } from '../core/TileGeometry.js';
 import { BlockAtlas } from './BlockAtlas.js';
@@ -178,6 +179,8 @@ export class S3MTileset {
   readonly failed = new Set<string>();
   readonly textureCache = new Map<string, Texture>();
   maxImageCache: number;
+  /** S3MBLOCK 块文件组缓存 LRU 上限（默认 24，通过 options.maxGroupCache 配置） */
+  private _maxGroupCache: number;
   /** 加载期主线程切片器：每片超预算就让出一轮事件循环，保证加载时页面可交互 */
   private readonly _slicer: LoadSlicer;
   /** 交互期暂缓提交的瓦片（已建好、还没进场景），见 setCommitGate */
@@ -354,6 +357,10 @@ export class S3MTileset {
       ? (options.maxMemory as number)
       : Infinity;
     this.maxImageCache = options.maxImageCache ?? 128;
+    this._maxGroupCache =
+      typeof options.maxGroupCache === 'number' && Number.isFinite(options.maxGroupCache) && options.maxGroupCache >= 0
+        ? Math.floor(options.maxGroupCache)
+        : 24;
     // 加载期切片：默认 8ms 一个预算片，0 = 关闭（整块瓦片一口气做完）
     this._slicer = new LoadSlicer(options.loadSliceBudgetMs ?? 8);
     // 硬上限 = 软上限 + 余量。淘汰只在「新瓦片已经落地并接管显示」之后做（make-before-break），
@@ -382,7 +389,12 @@ export class S3MTileset {
       textureCache: this.textureCache,
       stats: this.stats,
       parentOf: this._parentOf,
-      onTileRemoved: (node) => self._onTileRemoved(node),
+      onTileRemoved: (node) => {
+        // 淘汰还在提交闸门里排队的节点时同步摘除，避免死节点连同 DataTexture 缓冲滞留在 _heldCommits
+        const heldIdx = self._heldCommits.indexOf(node);
+        if (heldIdx >= 0) self._heldCommits.splice(heldIdx, 1);
+        self._onTileRemoved(node);
+      },
       maxTiles: () => self.maxTiles,
       maxTriangles: () => self.maxTriangles,
       maxMemory: () => self.maxMemory,
@@ -412,6 +424,7 @@ export class S3MTileset {
       {
         authenticate: this.authenticate,
         groupCache: this._groupCache,
+        groupCacheLimit: () => self._maxGroupCache,
         useWorker: () => self._useWorker,
         vertexAttributeDescript: () => self.config?.vertexAttributeDescript,
         classicParser: (buffer) => self._parseClassicTile(buffer),
@@ -918,9 +931,29 @@ export class S3MTileset {
         }
       }
 
+      // 几何与纹理已转交 Three.js 对象与 textureCache：
+      // 1) S3MBLOCK 把拼图退回紧凑 origin，释放 _groupCache 里几十 MB 的未压缩拼图 RGBA；
+      //    下次若从 _groupCache 重载，fillExternalAtlases 看到 textures 为空会自动重拼。
+      // 2) TileNode.tile 只保留轻量元数据（groupNode / pickInfo / degradations），不再滞留
+      //    原始纹理与几何字节数组。
+      if (isBlock) unpackBlockTextures(tile as S3MBlockTile);
+      const slimTile: ParsedTile = {
+        version: tile.version,
+        compressedType: tile.compressedType,
+        options: tile.options,
+        groupNode: tile.groupNode,
+        geoPackage: {},
+        textures: {},
+        materials: { materials: [] },
+        pickInfo: tile.pickInfo,
+        ...(tile.degradations ? { degradations: tile.degradations } : {}),
+        bytesRead: tile.bytesRead,
+        bytesTotal: tile.bytesTotal,
+      };
+
       const node: TileNode = {
         url,
-        tile,
+        tile: slimTile,
         group,
         sphere: lod?.boundingSphere ?? null,
         rangeValue: lod?.rangeValue ?? 0,
@@ -1188,5 +1221,11 @@ export class S3MTileset {
     for (const tex of this.textureCache.values()) tex.dispose?.();
     this.textureCache.clear();
     this.nodes.clear();
+    this._heldCommits.length = 0;
+    this._groupCache.clear();
+    this.externalAtlasCache.clear();
+    this.leafRequestCache.clear();
+    this.primaryNodes.clear();
+    this.fallbackNodes.clear();
   }
 }
