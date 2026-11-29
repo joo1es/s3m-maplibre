@@ -14,7 +14,7 @@
  * 中），加上累计瓦片数是否还在涨。tiles / meshes 在内核里是单调累计量（淘汰不减）。
  * 尾部零星请求不算忙，否则计时会被反复重置、白等到硬上限。
  */
-import { CAMERA, WARMUP } from './config.js';
+import { CAMERA, CAMERA_ENTRY, WARMUP } from './config.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -212,9 +212,8 @@ export async function warmupCity({
     if (drained === 'timeout') report.timedOut = true;
   }
 
-  // 不管正常结束、跳过还是超时，镜头都必须交回起点：
-  // 否则演出第一帧会从最后一个预热的机位（全景）起跳，俯冲直接没了。
-  map.jumpTo(CAMERA.start);
+  // 预热结束后落到起势机位，入场后平滑推进到全景鸟瞰
+  map.jumpTo(CAMERA_ENTRY);
   for (let i = 0; i < 2; i++) {
     map.triggerRepaint?.();
     await nextFrame();

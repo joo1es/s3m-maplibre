@@ -8,8 +8,14 @@
 [![npm](https://img.shields.io/npm/v/s3m-three?color=blue&label=npm%20s3m-three)](https://www.npmjs.com/package/s3m-three)
 [![docs](https://img.shields.io/badge/docs-online-38bdf8)](https://joo1es.github.io/s3m-maplibre/docs/index.html)
 [![demo](https://img.shields.io/badge/demo-online-2ea44f)](https://joo1es.github.io/s3m-maplibre/demo/index.html)
+[![smart-city](https://img.shields.io/badge/smart--city-showcase-0284c7)](https://joo1es.github.io/s3m-maplibre/smart-city/)
 [![license](https://img.shields.io/badge/license-Apache--2.0-green)](./LICENSE)
 [![types](https://img.shields.io/badge/types-included-blue)](./packages/s3m-maplibre/src/index.ts)
+
+> [!TIP]
+> **🏙️ 智慧城市数字孪生工作台（[`smart-city/`](./smart-city/)）**：基于北京 CBD 7 类 S3M 数据集打造的独立完整示例（天际线机位 / 顶侧分色 / 实时限高剖切 / 光照氛围 / GPU 棱线 / 单体拾取 / 显存遥测）。
+> - 在线体验：<https://joo1es.github.io/s3m-maplibre/smart-city/>
+> - 本地启动：`bun run dev:city`（独立 Vite + 内核热更，默认端口 `5174`）
 
 ---
 
@@ -288,7 +294,7 @@ map.on('click', (e) => {
 - **🏙️ 智慧城市数字孪生 Showcase** — <https://joo1es.github.io/s3m-maplibre/smart-city/>
 - **🏠 Pages 导航入口** — <https://joo1es.github.io/s3m-maplibre/>
 
-**智慧城市 Showcase**（`smart-city/`）是独立的 vite 项目，与主 demo 的面板和路由互不干扰：本地 `node smart-city/dev.mjs`（端口 5174，不占 5173）；push 到 `main` 后由 `.github/workflows/deploy.yml` 单独构建成静态页并发布到上面的 Pages 地址，无需本地提交 `smart-city/dist/`。
+**智慧城市 Showcase**（`smart-city/`）是独立的 vite 项目，与主 demo 的面板和路由互不干扰：本地 `bun run dev:city`（端口 5174，不占 5173）；push 到 `main` 后由 `.github/workflows/deploy.yml` 单独构建成静态页并发布到上面的 Pages 地址，无需本地提交 `smart-city/dist/`。
 
 本地跑：
 
@@ -654,6 +660,7 @@ packages/
       index.ts            包入口（再导出 s3m-three 全量符号，0.2.x 用法不破）
       S3MLayer.ts          薄图层：custom layer 生命周期 / render 矩阵提取 / 事件
       MapLibreGeoAdapter.ts WorldCoordinateHelper 提取 → GeoAdapter
+smart-city/ 智慧城市数字孪生独立示例（北京 CBD 7 数据集，独立 Vite 入口：`bun run dev:city`）
 demo/       在线演示产物（index.html 由 site/ 构建）+ 样例数据；three.html 仍是单文件版
 site/       站点源码（vite + Solid SSG）：docs 正文由 markdown-it + shiki 构建期渲染，demo 面板为 Solid 组件
 tools/      自检脚本（MeshOpt 回归、纹理/CRN 探针、带热更新的静态服务）
