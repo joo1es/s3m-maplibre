@@ -3,127 +3,121 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>CITY OS · 城市数字孪生 | S3M × MapLibre</title>
-    <meta name="description" content="基于 s3m-maplibre 的智慧城市三维可视化演示：原生 S3M 瓦片、动态着色、GPU 棱线、三维飞线、辉光后处理与镜头巡游。" />
-    <!-- 不声明 icon 时浏览器会默认请求 /favicon.ico，Pages 子路径下必然 404 -->
+    <title>CITY STUDIO · 北京 CBD 三维数字孪生 | S3M × MapLibre</title>
+    <meta name="description" content="基于 s3m-maplibre 的城市三维数字孪生工作台：原生 S3M 瓦片调度、动态着色、限高剖切、GPU 棱线、图层管理与单体拾取。" />
     <link rel="icon" href="data:," />
   </head>
   <body>
     <div id="app">
-      <!-- 三维画布：MapLibre 自己创建 canvas，S3M 作为 custom layer 共用同一个 WebGL 上下文 -->
+      <!-- 全屏三维画布：建筑本身是主角，不加多余网格/扫描线遮挡 -->
       <div id="map"></div>
 
-      <!-- 纯 CSS 的氛围层，不吃指针事件 -->
-      <div class="fx fx-vignette"></div>
-      <div class="fx fx-grid"></div>
-      <div class="fx fx-scan"></div>
-      <div class="fx fx-corner tl"></div>
-      <div class="fx fx-corner tr"></div>
-      <div class="fx fx-corner bl"></div>
-      <div class="fx fx-corner br"></div>
-
+      <!-- 顶部悬浮导航栏：品牌 + 精选机位切换 + 氛围与收起 -->
       <header class="topbar">
         <div class="brand">
-          <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 40 40" width="40" height="40">
-              <path d="M20 3 L35 11.5 L35 28.5 L20 37 L5 28.5 L5 11.5 Z" fill="none" stroke="currentColor" stroke-width="1.2" />
-              <path d="M20 10 L29 15.5 L29 25 L20 30.5 L11 25 L11 15.5 Z" fill="none" stroke="currentColor" stroke-width="1" opacity=".7" />
-              <path d="M20 3 L20 37 M5 11.5 L35 28.5 M35 11.5 L5 28.5" stroke="currentColor" stroke-width=".7" opacity=".45" />
-              <circle cx="20" cy="20" r="2.6" fill="currentColor" />
+          <div class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+              <path d="M12 2.5 L20.5 7.2 V16.8 L12 21.5 L3.5 16.8 V7.2 Z" />
+              <path d="M12 2.5 V12 M20.5 7.2 L12 12 L3.5 7.2" opacity=".65" />
             </svg>
           </div>
           <div class="brand-text">
-            <div class="brand-title">CITY<span>OS</span><em>城市数字孪生</em></div>
-            <div class="brand-sub">S3M × MapLibre · 浏览器原生三维渲染内核</div>
+            <div class="brand-title">CITY STUDIO</div>
+            <div class="brand-sub">北京 CBD · S3M 三维数字孪生</div>
           </div>
+          <span class="status-pill" id="statusPill">
+            <i class="dot" id="statusDot"></i>
+            <span id="statusText">初始化</span>
+          </span>
         </div>
 
-        <div class="top-center">
-          <span class="chip"><i class="dot" id="statusDot"></i><span id="statusText">初始化</span></span>
-          <span class="chip">EPSG:4326 / WGS84</span>
-          <span class="chip">7 DATASETS</span>
-          <span class="chip">v0.4</span>
-        </div>
+        <nav class="viewbar" aria-label="精选机位">
+          <div class="seg" id="viewpoints"></div>
+          <button class="pill-btn" id="btnTour" type="button" title="缓慢在四个精选机位间巡游（空格）">
+            <svg id="tourIcon" viewBox="0 0 16 16" width="12" height="12"><path d="M5 3.2 L12.5 8 L5 12.8 Z" fill="currentColor" /></svg>
+            <span id="tourText">巡游</span>
+          </button>
+        </nav>
 
-        <div class="top-right">
-          <div class="clock" id="clock">--:--:--</div>
-          <div class="date" id="date">----</div>
+        <div class="top-actions">
+          <div class="seg seg-sm" id="atmospheres" aria-label="光照氛围"></div>
+          <button class="icon-btn" id="btnTogglePanel" type="button" title="展开 / 收起控制面板 (H)" aria-label="切换控制面板">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+              <line x1="10" y1="2.5" x2="10" y2="13.5" />
+            </svg>
+          </button>
         </div>
       </header>
 
-      <aside class="rail rail-left">
-        <section class="card">
-          <div class="card-hd"><span>演出章节</span><span class="card-tag">SEQUENCE</span></div>
-          <div class="acts" id="acts"></div>
+      <!-- 右侧实用工具抽屉：着色 / 限高剖切 / 视觉增强 / 7 图层管理 -->
+      <aside class="inspector" id="inspector" aria-label="场景控制面板">
+        <section class="panel-sec">
+          <div class="sec-hd"><span>着色模式</span><span class="sec-tag" id="modeBadge">顶侧分色</span></div>
+          <div class="chip-grid" id="shadingModes"></div>
         </section>
 
-        <section class="card">
-          <div class="card-hd"><span>渲染实时指标</span><span class="card-tag">RENDER</span></div>
-          <div class="metrics" id="renderMetrics"></div>
-          <div class="spark-wrap">
-            <div class="spark-label"><span>FPS 曲线</span><span id="fpsNow">—</span></div>
-            <canvas id="fpsSpark" width="260" height="52"></canvas>
+        <section class="panel-sec">
+          <div class="sec-hd">
+            <span>限高剖切</span>
+            <span class="sec-val" id="heightVal">全部显示</span>
+          </div>
+          <div class="slider-row">
+            <input type="range" id="heightSlider" min="0" max="420" step="5" value="420" />
+            <button class="mini-btn" id="btnResetHeight" type="button">重置</button>
           </div>
         </section>
-      </aside>
 
-      <aside class="rail rail-right">
-        <section class="card">
-          <div class="card-hd"><span>城市体征</span><span class="card-tag">DEMO DATA</span></div>
-          <div class="kpis" id="kpis"></div>
-          <div class="bars" id="bars"></div>
+        <section class="panel-sec">
+          <div class="sec-hd"><span>视觉增强</span><span class="sec-tag">OVERLAY</span></div>
+          <div class="chip-grid chip-grid-2" id="overlayToggles"></div>
         </section>
 
-        <section class="card">
-          <div class="card-hd"><span>引擎能力</span><span class="card-tag">CAPABILITY</span></div>
-          <ul class="caps" id="caps"></ul>
+        <section class="panel-sec">
+          <div class="sec-hd"><span>城市要素</span><span class="sec-tag" id="datasetCount">7/7</span></div>
+          <div class="layer-list" id="datasetList"></div>
         </section>
       </aside>
 
+      <!-- 建筑单体属性卡（点击任意建筑弹出） -->
       <div class="feature-card" id="featureCard"></div>
 
-      <footer class="bottom">
-        <div class="caption">
-          <div class="caption-idx" id="actIdx">01<span>/ 05</span></div>
-          <div class="caption-body">
-            <h2 id="actTitle">正在初始化</h2>
-            <p id="actDesc">连接 SuperMap iServer 三维数据服务…</p>
+      <!-- 左下角紧凑实时遥测（含真实显存与 JS 堆） -->
+      <div class="telemetry" id="telemetry">
+        <button class="telemetry-bar" id="telemetryToggle" type="button" title="展开/收起渲染与内存明细">
+          <span class="tm-item"><b id="m-fps">—</b><small>FPS</small></span>
+          <span class="tm-sep"></span>
+          <span class="tm-item"><b id="m-tiles">—</b><small>瓦片</small></span>
+          <span class="tm-sep"></span>
+          <span class="tm-item"><b id="m-tris">—</b><small>面</small></span>
+          <span class="tm-sep"></span>
+          <span class="tm-item"><b id="m-vram">—</b><small>显存</small></span>
+          <span class="tm-sep"></span>
+          <span class="tm-item"><b id="m-heap">—</b><small>堆</small></span>
+        </button>
+        <div class="telemetry-detail" id="telemetryDetail">
+          <div class="tm-grid">
+            <div><span>Draw Call</span><b id="m-draws">—</b></div>
+            <div><span>纹理</span><b id="m-textures">—</b></div>
+            <div><span>着色程序</span><b id="m-programs">—</b></div>
+            <div><span>网格</span><b id="m-meshes">—</b></div>
           </div>
+          <canvas id="fpsSpark" width="248" height="42"></canvas>
         </div>
+      </div>
 
-        <div class="timeline">
-          <div class="tl-track">
-            <div class="tl-fill" id="tlFill"></div>
-            <div class="tl-head" id="tlHead"></div>
-          </div>
-          <div class="tl-nodes" id="tlNodes"></div>
-        </div>
+      <!-- 底部轻提示（仅在交互需要时淡显） -->
+      <div class="view-caption" id="viewCaption">
+        <span id="viewTitle">城市天际</span>
+        <i></i>
+        <span id="viewSub">南侧低空仰视 · 中国尊与央视大楼天际线</span>
+      </div>
 
-        <div class="controls">
-          <button class="btn icon" id="btnPrev" title="上一幕 (←)">
-            <svg viewBox="0 0 16 16"><path d="M10 3 L5 8 L10 13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          </button>
-          <button class="btn primary" id="btnPlay" title="播放 / 暂停 (空格)">
-            <svg id="playIcon" viewBox="0 0 16 16"><path d="M5 3 L12 8 L5 13 Z" fill="currentColor" /></svg>
-            <span id="playText">播放</span>
-          </button>
-          <button class="btn icon" id="btnNext" title="下一幕 (→)">
-            <svg viewBox="0 0 16 16"><path d="M6 3 L11 8 L6 13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-          </button>
-          <span class="sep"></span>
-          <button class="btn" id="btnReplay" title="重播 (R)">重播</button>
-          <button class="btn toggle on" id="btnLoop" title="结束后自动循环">循环 ON</button>
-          <button class="btn toggle" id="btnFree" title="暂停演出，自由拖拽视角">自由视角</button>
-          <span class="sep"></span>
-          <span class="hint">点击建筑查看单体信息</span>
-        </div>
-      </footer>
-
+      <!-- 简洁开场遮罩 -->
       <div class="loading" id="loading">
         <div class="loading-inner">
-          <div class="logo-ring"><span></span><span></span><span></span></div>
-          <div class="loading-title">CITY<span>OS</span></div>
-          <div class="loading-sub">正在构建城市数字孪生场景</div>
+          <div class="loading-mark">CITY STUDIO</div>
+          <div class="loading-sub">北京 CBD 三维数字孪生 · S3M 原生渲染内核</div>
           <div class="loading-bar"><div id="loadFill"></div></div>
           <div class="loading-step" id="loadStep">连接数据服务…</div>
           <div class="loading-err" id="loadErr"></div>

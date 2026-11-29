@@ -67,6 +67,8 @@ export interface S3MDatasetOptions {
   maxMemory?: number;
   /** 该数据集的纹理缓存条数上限（默认跟随图层级设置，图层不传则 128） */
   maxImageCache?: number;
+  /** 该数据集的 .s3mblock 块文件组缓存 LRU 上限（不传则默认 24） */
+  maxGroupCache?: number;
   lodRangeScale?: number;
   /**
    * 垂直对齐基准（默认 'origin'）：
@@ -369,6 +371,7 @@ export class DatasetManager {
       maxTriangles: ds.maxTriangles ?? maxTriangles,
       maxMemory: ds.maxMemory ?? maxMemory,
       maxImageCache: ds.maxImageCache ?? maxImageCache,
+      ...(ds.maxGroupCache !== undefined ? { maxGroupCache: ds.maxGroupCache } : {}),
       lodRangeScale: ds.lodRangeScale ?? defaultLodRangeScale,
       lodTransition: ds.lodTransition ?? this.defaultLodTransition,
       fallbackOffset: ds.fallbackOffset ?? this.defaultFallbackOffset,

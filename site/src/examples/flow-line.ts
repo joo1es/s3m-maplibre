@@ -185,6 +185,7 @@ export function addFlowLine(
     },
     onRemove: (obj) => {
       (obj as THREE.Mesh).geometry.dispose();
+      material.dispose();
       // 通道必须注销，否则 animator 里会一直留着一个没人读的 track
       if (opts.fadeIn) layer.viewer.animator.unregister(fadeKey);
     },
