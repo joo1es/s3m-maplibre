@@ -244,12 +244,13 @@ export async function createTexture(
   // 关 GPU mip，层级由 StyleMaterial.s3mAtlasUnit 的内联金字塔自己算。
   const isAtlas = tex.packed === true || tex.flipY === true || tex.composed === true;
   /**
-   * 原始 S3MBLOCK 排版（未拼图、未组合）的图集。
+   * 原始排版或 DXT 块级直拼的压缩图集（非 RGBA 拼图 / 非 leaf 组合画布）。
    *
-   * 只有这一类能用「DXT 直传 + 着色器翻行」：数据就是文件里的 DXT 块，翻行由
-   * `uAtlasFlipV` 在采样时取反抵消。拼图 / leaf 画布是 JS 拼出来的 RGBA，天然没有块。
+   * 这类图集的数据本身就是 4×4 DXT 块，宿主支持 S3TC 时直接 `CompressedTexture` 上传，
+   * 显存与上传带宽降为 RGBA 的 1/4~1/8。
    */
-  const rawAtlas = isAtlas && !tex.packed && !tex.composed;
+  const rawAtlas =
+    isAtlas && !tex.composed && tex.compressType !== 0 && tex.compressType !== undefined;
 
   // 压缩直传：宿主 GL 支持即开，原始排版图集也走直传（行序交给 uAtlasFlipV 抵消）。
   const wantCompressed =

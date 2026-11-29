@@ -23,6 +23,8 @@ import type { DecodedAtlasImage } from './AtlasPack.js';
 
 /** 已解码结果：按源缓冲对象记账 */
 let _decoded = new WeakMap<Uint8Array, DecodedAtlasImage>();
+/** 并发预解码的引用计数：所有持有方都 release 后才从 WeakMap 删除，避免永久钉住 4~8× RGBA */
+let _refs = new WeakMap<Uint8Array, number>();
 
 /** Worker 侧解码条目 */
 export interface AtlasDecodeItem {
@@ -69,28 +71,66 @@ export async function predecodeAtlases(items: AtlasDecodeItem[]): Promise<number
   const fn = _offThread;
   if (!fn || items.length === 0) return 0;
 
-  // 只送真正需要解块的（DXT 族），RGBA 原样不送
-  const targets = items.filter(
-    (it) => it.data && it.width > 0 && it.height > 0 && !(it.compressType === 0 || it.compressType === undefined)
-  );
-  if (targets.length === 0) return 0;
+  // 只送真正需要解块的（DXT 族），RGBA 原样不送；按源缓冲对象去重
+  const seen = new Set<Uint8Array>();
+  const alreadyCached: Uint8Array[] = [];
+  const toDecode: AtlasDecodeItem[] = [];
+  for (const it of items) {
+    if (!it.data || it.width <= 0 || it.height <= 0 || it.compressType === 0 || it.compressType === undefined) {
+      continue;
+    }
+    if (seen.has(it.data)) continue;
+    seen.add(it.data);
+    if (_decoded.has(it.data)) alreadyCached.push(it.data);
+    else toDecode.push(it);
+  }
+
+  let hit = 0;
+  for (const data of alreadyCached) {
+    _refs.set(data, (_refs.get(data) ?? 0) + 1);
+    hit++;
+  }
+  if (toDecode.length === 0) return hit;
 
   let results: Array<AtlasDecodeResult | null> | null;
   try {
-    results = await fn(targets);
+    results = await fn(toDecode);
   } catch {
-    return 0;
+    return hit;
   }
-  if (!results) return 0;
+  if (!results) return hit;
 
-  let hit = 0;
-  for (let i = 0; i < targets.length; i++) {
+  for (let i = 0; i < toDecode.length; i++) {
     const r = results[i];
     if (!r || !r.rgba) continue;
-    _decoded.set(targets[i]!.data, { rgba: r.rgba, topDown: r.topDown });
+    const data = toDecode[i]!.data;
+    _decoded.set(data, { rgba: r.rgba, topDown: r.topDown });
+    _refs.set(data, (_refs.get(data) ?? 0) + 1);
     hit++;
   }
   return hit;
+}
+
+/**
+ * 释放本轮预解码占用的 RGBA 缓存（与 `predecodeAtlases` 成对调用）。
+ *
+ * 源压缩缓冲常驻在 `leafRequestCache` / `externalAtlasCache` / `_groupCache` 里，
+ * 若不显式释放，WeakMap 会一直钉住 4~8 倍体积的解码后 RGBA 像素。
+ */
+export function releasePredecodedAtlases(items: ReadonlyArray<{ data?: Uint8Array | null }>): void {
+  const seen = new Set<Uint8Array>();
+  for (const it of items) {
+    const data = it.data;
+    if (!data || seen.has(data)) continue;
+    seen.add(data);
+    const ref = (_refs.get(data) ?? 0) - 1;
+    if (ref <= 0) {
+      _refs.delete(data);
+      _decoded.delete(data);
+    } else {
+      _refs.set(data, ref);
+    }
+  }
 }
 
 /** 取预解码结果（命中即返回，不影响后续再次查询） */
@@ -101,4 +141,5 @@ export function takePredecodedAtlas(data: Uint8Array): DecodedAtlasImage | undef
 /** 清空缓存（单测用；WeakMap 没有 clear()，只能整个换掉） */
 export function resetAtlasDecodeCache(): void {
   _decoded = new WeakMap();
+  _refs = new WeakMap();
 }

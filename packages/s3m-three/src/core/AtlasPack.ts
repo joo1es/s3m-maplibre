@@ -1,6 +1,7 @@
 import DXTTextureDecode from './DXTTextureDecode.js';
 import { takePredecodedAtlas } from './atlasDecodeCache.js';
 import { isSaneImageSize } from './imageLimits.js';
+import { dxtPixelFormatOf, resolveTextureKind } from './TextureFormat.js';
 
 /**
  * 把「一个块里的多张图集」合并成一张。
@@ -35,6 +36,10 @@ export interface PackedAtlases {
   data: Uint8Array;
   /** 图集 id → 它在拼图里的左上角像素坐标 */
   offsets: Map<string, { x: number; y: number }>;
+  /** 块级直拼保留的压缩格式（0 / undefined = RGBA8） */
+  compressType?: number;
+  /** 像素/块格式（28 = RGBA8，17 = DXT1，21 = DXT5） */
+  pixelFormat?: number;
 }
 
 /** 解码出的图集图像 + 行序约定 */
@@ -78,11 +83,78 @@ export function decodeAtlasImage(tex: AtlasLike): DecodedAtlasImage | null {
 
 /**
  * 合并一个块里的全部图集。只有一张图集时返回 null（没必要合并，也避免多一次解码）。
+ *
+ * 优先走 **DXT 块级直拼**：当全部成员都是同一种 DXT1/DXT5 格式且宽/高均为 4 的倍数时，
+ * 直接按 4×4 压缩块行拷贝到目标画布 —— 零 CPU 解压、显存与堆内存仅为 RGBA 的 1/4~1/8，
+ * 像素与行序（WebGL `compressedTexImage2D` 与 `flipY=true` 解码回退）均与 RGBA 拼图逐字节一致。
  */
 export function packAtlases(tp: Record<string, AtlasLike>): PackedAtlases | null {
   const entries = Object.entries(tp).filter(([, t]) => t.data && t.width > 0 && t.height > 0);
   if (entries.length < 2) return null;
 
+  // 1) 尝试 DXT 块级直拼（全员同格式 DXT1/DXT5 且 4×4 对齐）
+  const firstTex = entries[0]![1];
+  const firstKind = resolveTextureKind(firstTex.compressType ?? 0, firstTex.pixelFormat);
+  if (firstKind === 'dxt1' || firstKind === 'dxt5') {
+    const blockBytes = firstKind === 'dxt1' ? 8 : 16;
+    const allCompatibleDxt = entries.every(([, t]) => {
+      if (t.width % 4 !== 0 || t.height % 4 !== 0) return false;
+      if (!isSaneImageSize(t.width, t.height)) return false;
+      if (resolveTextureKind(t.compressType ?? 0, t.pixelFormat) !== firstKind) return false;
+      const need = (t.width >> 2) * (t.height >> 2) * blockBytes;
+      return !!t.data && t.data.length >= need;
+    });
+    if (allCompatibleDxt) {
+      const MAX_W = 1024;
+      let x = 0;
+      let y = 0;
+      let rowH = 0;
+      let usedW = 0;
+      const offsets = new Map<string, { x: number; y: number }>();
+      for (const [id, t] of entries) {
+        if (x > 0 && x + t.width > MAX_W) {
+          x = 0;
+          y += rowH;
+          rowH = 0;
+        }
+        offsets.set(id, { x, y });
+        x += t.width;
+        rowH = Math.max(rowH, t.height);
+        usedW = Math.max(usedW, x);
+      }
+      const W = Math.max(4, usedW);
+      const H = Math.max(4, y + rowH);
+      if (!isSaneImageSize(W, H)) {
+        console.warn(`[s3m] 拼图集超限 ${W}x${H}，放弃合并（${entries.length} 张）`);
+        return null;
+      }
+      const outBW = W >> 2;
+      const outBH = H >> 2;
+      const data = new Uint8Array(outBW * outBH * blockBytes);
+      for (const [id, t] of entries) {
+        const off = offsets.get(id)!;
+        const bx = off.x >> 2;
+        const by = off.y >> 2;
+        const bw = t.width >> 2;
+        const bh = t.height >> 2;
+        const rowBytes = bw * blockBytes;
+        const src = t.data!;
+        for (let r = 0; r < bh; r++) {
+          data.set(src.subarray(r * rowBytes, (r + 1) * rowBytes), ((by + r) * outBW + bx) * blockBytes);
+        }
+      }
+      return {
+        width: W,
+        height: H,
+        data,
+        offsets,
+        compressType: firstTex.compressType || 14,
+        pixelFormat: dxtPixelFormatOf(firstKind),
+      };
+    }
+  }
+
+  // 2) 回退 RGBA 货架拼图（混排 DXT1/DXT5/RGBA 或非 4×4 对齐）
   const images = new Map<string, { w: number; h: number; rgba: Uint8Array; topDown: boolean }>();
   for (const [key, tex] of entries) {
     const img = decodeAtlasImage(tex);

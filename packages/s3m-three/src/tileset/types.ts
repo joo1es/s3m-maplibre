@@ -182,6 +182,8 @@ export interface S3MTilesetOptions {
   loadSliceBudgetMs?: number;
   /** 原始图像/子图集缓存上限（LRU），默认 128 */
   maxImageCache?: number;
+  /** S3MBLOCK 块文件组缓存 LRU 上限（默认 24，每块含一整棵 LOD 子树） */
+  maxGroupCache?: number;
   buildTile?: BuildTileFn | null;
   /** 三角面材质深度偏移（共面摩尔纹 / 重合面归属），透传给 buildTileObjects */
   polygonOffset?: { factor: number; units: number };

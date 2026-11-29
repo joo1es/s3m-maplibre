@@ -25,7 +25,7 @@ import type {
   TexblockRequestPlan,
 } from '../core/S3MBlockParser.js';
 import { canAdoptAtlasWithoutBaseline, evaluateAtlasUpgrade, pickAtlasCandidate } from '../core/AtlasUpgrade.js';
-import { predecodeAtlases } from '../core/atlasDecodeCache.js';
+import { predecodeAtlases, releasePredecodedAtlases } from '../core/atlasDecodeCache.js';
 import type { AtlasDecodeItem } from '../core/atlasDecodeCache.js';
 import type { AtlasPixels } from '../core/AtlasUpgrade.js';
 import { authFetch } from '../core/AuthFetch.js';
@@ -204,6 +204,7 @@ export class BlockAtlas {
     }
     if (decodeItems.length) await predecodeAtlases(decodeItems);
 
+    try {
     // ③ 逐图集：leaf 组合优先；没匹配上任何精灵就退回「整图替换 + 验证」
     for (const [id, { tex, plan }] of plans) {
       const sprites = new Map<string, LeafSprite>();
@@ -360,11 +361,18 @@ export class BlockAtlas {
 
     // 像素定下来了，重新拼图并重算 rect / 纹理表（两者必须一起重算）。
     //
-    // ★ 这里必须用 `wasPacked || changed`，不能只看 wasPacked：
-    //   **子瓦片**的图集是 `data = null` + `requestNames`，根本没参与拼图（wasPacked=false），
-    //   像素是刚从 .texblock 拉回来的。只看 wasPacked 的后果是 `tile.textures` 永远是空的
-    //   → 近看整片白膜；同时 atlasRects 也没按 rectScale 重算 → 远处马赛克噪点。
-    if (wasPacked || changed) rebuildBlockTextureState(blockTile as S3MBlockTile);
+    // ★ 这里必须用 `wasPacked || changed || emptyTextures`，不能只看 wasPacked：
+    //   ① **子瓦片**的图集是 `data = null` + `requestNames`，根本没参与拼图（wasPacked=false），
+    //     像素是刚从 .texblock 拉回来的。只看 wasPacked 的后果是 `tile.textures` 永远是空的
+    //     → 近看整片白膜；同时 atlasRects 也没按 rectScale 重算 → 远处马赛克噪点。
+    //   ② 从 `_groupCache` 重载的块在上一轮建完几何后会被 `unpackBlockTextures` 退回紧凑 origin
+    //     以释放几十 MB 的拼图 RGBA，此时 `tile.textures` 为空，重载时需重新拼装。
+    const emptyTextures =
+      Object.keys(blockTile.textures ?? {}).length === 0 && Object.values(tp).some((t) => !!t.data);
+    if (wasPacked || changed || emptyTextures) rebuildBlockTextureState(blockTile as S3MBlockTile);
+    } finally {
+      if (decodeItems.length) releasePredecodedAtlases(decodeItems);
+    }
   }
 
   /** 同名子请求去重：命中缓存立即返回；否则共享进行中的 Promise（跨瓦片并发只发一次） */

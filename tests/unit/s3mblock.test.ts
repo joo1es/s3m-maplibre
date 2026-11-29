@@ -232,10 +232,14 @@ describe('S3MBLOCK 纹理表必须与 rect 同坐标系', () => {
       if ((tp as { packed?: boolean }).packed) {
         packedCount++;
         expect(tex!.packed).toBe(true);
-        // 拼图输出自上而下，v=0 就是首行：再翻行整张图会上下颠倒
-        expect(tex!.flipY).toBe(false);
-        expect(tex!.compressType).toBe(0);
-        expect(tex!.pixelFormat).toBe(28);
+        if ((tex!.compressType ?? 0) !== 0) {
+          // DXT 块级直拼：保持压缩块直传语义（flipY=true，无 GPU mip）
+          expect(tex!.flipY).toBe(true);
+        } else {
+          // RGBA 拼图输出自上而下，v=0 就是首行：再翻行整张图会上下颠倒
+          expect(tex!.flipY).toBe(false);
+          expect(tex!.pixelFormat).toBe(28);
+        }
       }
     }
     expect(packedCount).toBeGreaterThan(0);
