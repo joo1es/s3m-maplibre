@@ -14,7 +14,7 @@
 import * as THREE from 'three';
 import { resolveLightingPreset, type LightingPreset } from '../lightingPreset.js';
 import type { ColorPipeline } from '../StyleMaterial.js';
-import type { LightOptions, S3MViewerOptions } from '../S3MViewer.js';
+import type { LightOptions, S3MViewerOptions } from './types.js';
 import type { StyleUniforms } from '../../core/types.js';
 
 /** 四个光源的强度 / 颜色 / 朝向。`mainIntensity` / `mainColor` 是 keyLight 的别名 */
@@ -106,11 +106,6 @@ export class LightRig {
     if (!scene) return;
     if (!this.ambient) this._create();
     scene.add(this.ambient!, this.hemi!, this.key!, this.fill!);
-  }
-
-  /** 光源实例是否已建（构造后、mount 前是 false） */
-  get created(): boolean {
-    return this.ambient !== null;
   }
 
   /* ---------------------------------------------------------------- 参数 */

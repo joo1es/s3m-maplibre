@@ -67,10 +67,10 @@
  * 等价，但不需要官方的采样数组。顶点上取 fract 会让跨平铺边界的三角形反向扫纹理，别那样做。
  */
 import { isSaneImageSize, isSaneSubValue } from './imageLimits.js';
-import { BinaryReader } from './BinaryReader.js';
+import { BinaryReader, defaultInflate, safeJson } from './BinaryReader.js';
 import type { InflateFn } from './S3MBParser.js';
 import type { GeoPackageEntry, GroupNode, PageLOD, ParsedTile, S3MAtlasRects, S3MTexture } from './types.js';
-import { packAtlases, decodeAtlasImage } from './AtlasPack.js';
+import { packAtlases, decodeAtlasImage, blitRgba } from './AtlasPack.js';
 import type { PackedAtlases } from './AtlasPack.js';
 import { transcodeCRN } from './CRNDecode.js';
 import { parseGroupNodeEntries, parseSkeletonEntries, parsePickInfoEntries } from './S3MBParser.js';
@@ -146,14 +146,6 @@ export interface ParseBlockOptions {
   inflate?: InflateFn;
 }
 
-async function defaultInflate(bytes: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('[s3m] 当前环境无 DecompressionStream，请通过 options.inflate 注入解压实现');
-  }
-  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
 /* ------------------------------------------------------------------ 图集段 */
 
 function parseBlockTextures(r: BinaryReader): Record<string, S3MBlockTexture> {
@@ -179,13 +171,8 @@ function parseBlockTextures(r: BinaryReader): Record<string, S3MBlockTexture> {
     const saneTexSize = isSaneImageSize(width, height);
     if (!saneTexSize) badTexSize++;
 
-    const childTexCount = r.u32();
-    const childTexNames: string[] = [];
-    for (let j = 0; j < childTexCount; j++) childTexNames.push(r.string());
-
-    const requestNameCount = r.u32();
-    const requestNames: string[] = [];
-    for (let j = 0; j < requestNameCount; j++) requestNames.push(r.string());
+    const childTexNames = r.strings(r.u32());
+    const requestNames = r.strings(r.u32());
 
     const subTexCount = r.u32();
     const subTexInfos: S3MSubTexture[] = [];
@@ -280,21 +267,17 @@ interface AtlasOrigin {
  */
 function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): PackedAtlases | null {
   const entries = Object.values(texturePackage);
-  if (entries.some((t) => (t as { packed?: boolean }).packed)) return null;
+  if (entries.some((t) => t.packed)) return null;
   const packed = packAtlases(texturePackage);
   if (!packed) return null;
-  // 拼图是**逐块**做的：同一个 atlas id 在 LOD 兄弟块里参与的拼图集合可能不同，
-  // 落位就不同。纹理缓存却是跨瓦片共享的，只按 id 做 key 会让后一块复用前一块的
-  // 拼图（rect 指向旧排布）→ 整块贴错图。所以给每张拼图打一个「集合签名」，
-  // 缓存 key 带上它，集合相同才共享。
-  // leaf 组合画布再叠一层内容签名（同 id、同落位，但精灵来自不同 Tile_* 文件时内容不同）。
+  // 拼图是逐块做的，同 id 在兄弟块中落位不同，packKey 带集合签名与 leafSig 区分缓存。
   const leafSigs = entries.filter((t) => t.leafSig).map((t) => `${t.id}=${t.leafSig}`);
   const packKey =
     `${packed.width}x${packed.height}#${[...packed.offsets.keys()].sort().join(',')}` +
     (leafSigs.length ? `@${[...leafSigs].sort().join(',')}` : '');
+  const isCompressed = (packed.compressType ?? 0) !== 0;
   for (const tex of entries) {
     const t = tex as S3MBlockTexture & { origin?: AtlasOrigin };
-    // 每次拼都把「当前原始像素」记下来：unpack 要退回到它
     t.origin = {
       width: tex.width,
       height: tex.height,
@@ -306,12 +289,11 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
     tex.width = packed.width;
     tex.height = packed.height;
     tex.data = packed.data;
-    const isCompressed = (packed.compressType ?? 0) !== 0;
     tex.compressType = isCompressed ? packed.compressType! : 0;
     tex.pixelFormat = isCompressed ? (packed.pixelFormat ?? 21) : 28; // DXT 块直拼或 RGBA
-    t.flipY = isCompressed; // DXT 压缩拼图同原始 DXT 图集（flipY=true）；RGBA 拼图自上而下（flipY=false）
-    t.packed = true;
-    t.packKey = packKey;
+    tex.flipY = isCompressed; // DXT 压缩拼图同原始 DXT 图集（flipY=true）；RGBA 拼图自上而下（flipY=false）
+    tex.packed = true;
+    tex.packKey = packKey;
   }
   return packed;
 }
@@ -377,8 +359,8 @@ function buildTextureTable(texturePackage: Record<string, S3MBlockTexture>): Rec
     // （GPU mip 会把相邻子区域混进来，层级必须由 StyleMaterial 的内联金字塔自己算）。
     // leaf 组合画布（composed）同样自上而下、同样不能开 GPU mip —— 即使它没进拼图
     // （块里只有一张图集时 packAtlases 返回 null，拼不拼的行序要求是一样的）。
-    const isPacked = (tex as { packed?: boolean }).packed === true;
-    const composed = (tex as { composed?: boolean }).composed === true;
+    const isPacked = tex.packed === true;
+    const composed = tex.composed === true;
     // RGBA 拼图 / leaf 组合画布自上而下（flipY=false）；DXT 块级直拼与原始 DXT 图集一致（flipY=true）
     const topDown = (isPacked && (tex.compressType ?? 0) === 0) || composed;
     textures[tex.id] = {
@@ -392,7 +374,7 @@ function buildTextureTable(texturePackage: Record<string, S3MBlockTexture>): Rec
       flipY: !topDown,
       packed: isPacked,
       composed,
-      packKey: (tex as { packKey?: string }).packKey,
+      packKey: tex.packKey,
     };
   }
   return textures;
@@ -597,6 +579,25 @@ async function inflateEntryPayload(
   }
 }
 
+/** 读单条 `{nameLen|name|unzip|zip|payload}`；`exact=true` 时要求恰好消费到流尾 */
+async function readOneEntry(
+  r: BinaryReader,
+  inflate: InflateFn,
+  exact: boolean
+): Promise<S3MBlockAtlasImage[] | null> {
+  const at = r.offset;
+  const nameLen = r.u32();
+  if (nameLen < 1 || nameLen > 4096 || r.remaining < nameLen + 8) return null;
+  r.offset = at; // string() 自带长度前缀，回退再读避免吃两遍
+  const name = r.string();
+  const unzipSize = r.u32();
+  const zipSize = r.u32();
+  if (exact ? zipSize !== r.remaining : zipSize > r.remaining) return null;
+  const raw = await inflateEntryPayload(r.bytesCopy(zipSize), unzipSize, zipSize, inflate);
+  if (!raw || raw.length !== unzipSize) return null;
+  return readImageRecords(raw, name);
+}
+
 /** 读 `count | 条目 × count` 容器（尾部允许有无关字节）。结构不成立返回 null。 */
 async function readContainerEntries(bytes: Uint8Array, inflate: InflateFn): Promise<S3MBlockAtlasImage[] | null> {
   if (bytes.byteLength < 8) return null;
@@ -606,17 +607,9 @@ async function readContainerEntries(bytes: Uint8Array, inflate: InflateFn): Prom
     if (count < 1 || count > 4096) return null;
     const out: S3MBlockAtlasImage[] = [];
     for (let i = 0; i < count; i++) {
-      const at = r.offset;
-      const nameLen = r.u32();
-      if (nameLen < 1 || nameLen > 4096 || r.remaining < nameLen + 8) return null;
-      r.offset = at; // string() 自带长度前缀，先回退再读，避免把长度吃两遍
-      const name = r.string();
-      const unzipSize = r.u32();
-      const zipSize = r.u32();
-      if (zipSize > r.remaining) return null;
-      const raw = await inflateEntryPayload(r.bytesCopy(zipSize), unzipSize, zipSize, inflate);
-      if (!raw || raw.length !== unzipSize) return null;
-      out.push(...readImageRecords(raw, name));
+      const recs = await readOneEntry(r, inflate, false);
+      if (!recs) return null;
+      out.push(...recs);
     }
     return out.length ? out : null;
   } catch {
@@ -629,18 +622,8 @@ async function readSingleEntry(bytes: Uint8Array, inflate: InflateFn): Promise<S
   if (bytes.byteLength < 16) return null;
   try {
     const r = new BinaryReader(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
-    const at = r.offset;
-    const nameLen = r.u32();
-    if (nameLen < 1 || nameLen > 4096 || r.remaining < nameLen + 8) return null;
-    r.offset = at; // string() 自带长度前缀，先回退再读
-    const name = r.string();
-    const unzipSize = r.u32();
-    const zipSize = r.u32();
-    if (zipSize !== r.remaining) return null;
-    const raw = await inflateEntryPayload(r.bytesCopy(zipSize), unzipSize, zipSize, inflate);
-    if (!raw || raw.length !== unzipSize) return null;
-    const recs = readImageRecords(raw, name);
-    return recs.length ? recs : null;
+    const recs = await readOneEntry(r, inflate, true);
+    return recs?.length ? recs : null;
   } catch {
     return null;
   }
@@ -866,12 +849,7 @@ export function composeLeafAtlas(
     const dstX = sub.offsetX;
     const copyW = Math.max(0, Math.min(img.width, sub.width, W - dstX));
     const copyH = Math.max(0, Math.min(img.height, sub.height, H - sub.offsetY));
-    for (let row = 0; row < copyH; row++) {
-      const srcRow = decoded.topDown ? row : img.height - 1 - row;
-      const dstY = sub.offsetY + row;
-      const src = srcRow * img.width * 4;
-      data.set(decoded.rgba.subarray(src, src + copyW * 4), (dstY * W + dstX) * 4);
-    }
+    blitRgba(data, W, dstX, sub.offsetY, decoded.rgba, img.width, img.height, copyW, copyH, decoded.topDown);
     painted++;
     matched.push(sub.subName);
     sigs.push(`${sprite.source}#${sub.subName}`);
@@ -939,22 +917,16 @@ export async function parseS3MBlockGroups(
       for (let i = 0; i < pageLodCount; i++) {
         const rangeValue = r.f32();
         const rangeMode = r.u16();
-        const boundingSphere = {
-          center: { x: r.f64(), y: r.f64(), z: r.f64() },
-          radius: r.f64(),
-        };
-        const childTile = r.string();
-        pageLods.push({ rangeValue, rangeMode, boundingSphere, childTile });
+        const boundingSphere = { center: r.vec3f64(), radius: r.f64() };
+        pageLods.push({ rangeValue, rangeMode, boundingSphere, childTile: r.string() });
       }
     }
 
     const version = Number(r.f32().toFixed(2));
-    let compressedType = 0;
-    if (version >= 3) compressedType = r.u32();
+    const compressedType = version >= 3 ? r.u32() : 0;
     const unzipSize = r.u32();
     const zipSize = r.u32();
-    const zipData = r.bytesCopy(zipSize);
-    const raw = await inflate(zipData);
+    const raw = await inflate(r.bytesCopy(zipSize));
     if (raw.length !== unzipSize) {
       throw new Error(`[s3m] S3MBLOCK 解压长度不符：声明 ${unzipSize}，实际 ${raw.length}`);
     }
@@ -963,40 +935,19 @@ export async function parseS3MBlockGroups(
     const t = new BinaryReader(raw.buffer as ArrayBuffer, raw.byteOffset, raw.byteLength);
     const fileOptions = t.u32();
 
-    let size = t.u32();
-    const groupNode: GroupNode = parseGroupNodeEntries(new BinaryReader(t.buffer, t.base + t.offset, size), version);
-    t.skip(size);
-
-    size = t.u32();
-    const geoPackage = await parseSkeletonEntries(new BinaryReader(t.buffer, t.base + t.offset, size), version);
-    t.skip(size);
-
-    if (version < 3) {
-      size = t.u32();
-      t.skip(size); // secondColor 独立段，渲染用不到
-    }
-
-    size = t.u32();
-    const texturePackage = parseBlockTextures(new BinaryReader(t.buffer, t.base + t.offset, size));
-    t.skip(size);
+    const groupNode: GroupNode = parseGroupNodeEntries(t.subReader(t.u32()), version);
+    const geoPackage = await parseSkeletonEntries(t.subReader(t.u32()), version);
+    if (version < 3) t.skip(t.u32()); // secondColor 独立段，渲染用不到
+    const texturePackage = parseBlockTextures(t.subReader(t.u32()));
 
     const materialsJson = t.string();
-    let materials: unknown = [];
-    if (materialsJson) {
-      try {
-        materials = JSON.parse(materialsJson.replace(/\n\0/, ''));
-      } catch {
-        materials = materialsJson;
-      }
-    }
+    const materials: unknown = materialsJson ? safeJson(materialsJson.replace(/\n\0/, '')) : [];
 
     let pickInfo: unknown = null;
     let extensions: unknown;
     if ((fileOptions & 1) === 1) {
       if (version >= 3) t.u32(); // IDInfoOption
-      size = t.u32();
-      pickInfo = parsePickInfoEntries(new BinaryReader(t.buffer, t.base + t.offset, size), geoPackage, version);
-      t.skip(size);
+      pickInfo = parsePickInfoEntries(t.subReader(t.u32()), geoPackage, version);
     }
     if (version >= 3) {
       const ext = t.string();

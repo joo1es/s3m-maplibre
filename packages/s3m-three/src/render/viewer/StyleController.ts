@@ -16,7 +16,7 @@
  */
 import * as THREE from 'three';
 import type { Animator, TransitionOptions } from '../../anim/Animator.js';
-import type { Stats, StyleUniforms } from '../../core/types.js';
+import type { StyleUniforms } from '../../core/types.js';
 import type { FeatureStyleManager } from '../FeatureStyleManager.js';
 import type { GroundManager } from '../GroundManager.js';
 import type { DatasetManager } from '../DatasetManager.js';
@@ -25,27 +25,22 @@ import type { SelectionDecorator } from './SelectionDecorator.js';
 import type { EdgeDecorator } from './EdgeDecorator.js';
 import {
   SELECT_MODE,
-  STYLE,
   STYLE_LABELS,
   createStyledMaterial,
-  getColorPipeline,
   normalizeColorPipeline,
-  normalizeMaterialQuality,
   restoreBaseBlendState,
 } from '../StyleMaterial.js';
-import { applyAnisotropyCap, setMaxAnisotropy } from '../TextureFactory.js';
+import { applyAnisotropyCap } from '../TextureFactory.js';
 import { applyPointCloudStyle } from '../PointCloudMaterial.js';
 import type { ThickLineMaterial } from '../EdgeLines.js';
 import type {
   ColorPipeline,
-  EdgeModes,
   EdgesOption,
   MaterialQuality,
   OutlineMaterial,
   S3MStyle,
   StyledMaterial,
   StyledMaterialOptions,
-  StyleMode,
 } from '../StyleMaterial.js';
 import type { TextureCreateOptions } from '../TextureFactory.js';
 import type { S3MViewerOptions } from './types.js';

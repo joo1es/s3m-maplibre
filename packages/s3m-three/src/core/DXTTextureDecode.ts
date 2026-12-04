@@ -146,66 +146,32 @@ function asU16(view: Uint8Array): Uint16Array {
 
 function DecompressImage565(rgb565: Uint16Array, width: number, height: number, blocks: Uint16Array): Uint16Array {
   const c = new Uint16Array(4);
-  const dst = rgb565;
-  let m = 0;
-  let dstI = 0;
-  let i = 0;
-  let r0 = 0;
-  let g0 = 0;
-  let b0 = 0;
-  let r1 = 0;
-  let g1 = 0;
-  let b1 = 0;
-
   const blockWidth = width / 4;
   const blockHeight = height / 4;
   for (let blockY = 0; blockY < blockHeight; blockY++) {
     for (let blockX = 0; blockX < blockWidth; blockX++) {
-      // flipY 分两级做，才和 DecompressImage 的 height - 1 - sy 真正同口径：
-      //   ① 块行倒着取（blockHeight - 1 - blockY）；
-      //   ② 块内 4 行也倒着写（下面 dstI 从块底行起、逐行 -= width）。
-      // 只做 ① 会变成「块带倒序、带内行正序」的错位图，和主路径对不上。
-      // 写成 blockHeight - blockY 则会让 blockY=0 读到数组界外（Uint16Array 越界读
-      // 得 undefined，位运算后归 0），顶部块行解成全黑、其余块行整体错位一行。
-      i = 4 * ((blockHeight - 1 - blockY) * blockWidth + blockX);
+      // flipY 分两级：块行倒序（blockHeight - 1 - blockY）+ 块内 4 行倒着写（dstI 逐行 -= width），与 DecompressImage 同口径
+      const i = 4 * ((blockHeight - 1 - blockY) * blockWidth + blockX);
       c[0] = blocks[i];
       c[1] = blocks[i + 1];
-      r0 = c[0] & 0x1f;
-      g0 = c[0] & 0x7e0;
-      b0 = c[0] & 0xf800;
-      r1 = c[1] & 0x1f;
-      g1 = c[1] & 0x7e0;
-      b1 = c[1] & 0xf800;
-      // Interpolate between c0 and c1 to get c2 and c3.
-      // 1/3 用 3/8 近似、2/3 用 5/8 近似 —— 这也是多数 GPU 硬件解码器的做法
+      const r0 = c[0] & 0x1f, g0 = c[0] & 0x7e0, b0 = c[0] & 0xf800;
+      const r1 = c[1] & 0x1f, g1 = c[1] & 0x7e0, b1 = c[1] & 0xf800;
+      // 1/3 用 3/8 近似、2/3 用 5/8 近似（同多数 GPU 硬件解码器）
       c[2] = ((5 * r0 + 3 * r1) >> 3) | (((5 * g0 + 3 * g1) >> 3) & 0x7e0) | (((5 * b0 + 3 * b1) >> 3) & 0xf800);
       c[3] = ((5 * r1 + 3 * r0) >> 3) | (((5 * g1 + 3 * g0) >> 3) & 0x7e0) | (((5 * b1 + 3 * b0) >> 3) & 0xf800);
-      m = blocks[i + 2];
-      // 块内第 0 行写到块底行，逐行往上走 —— 逐行 flipY
-      dstI = (blockY * 4 + 3) * width + blockX * 4;
-      dst[dstI] = c[m & 0x3];
-      dst[dstI + 1] = c[(m >> 2) & 0x3];
-      dst[dstI + 2] = c[(m >> 4) & 0x3];
-      dst[dstI + 3] = c[(m >> 6) & 0x3];
-      dstI -= width;
-      dst[dstI] = c[(m >> 8) & 0x3];
-      dst[dstI + 1] = c[(m >> 10) & 0x3];
-      dst[dstI + 2] = c[(m >> 12) & 0x3];
-      dst[dstI + 3] = c[(m >> 14) & 0x3];
-      m = blocks[i + 3];
-      dstI -= width;
-      dst[dstI] = c[m & 0x3];
-      dst[dstI + 1] = c[(m >> 2) & 0x3];
-      dst[dstI + 2] = c[(m >> 4) & 0x3];
-      dst[dstI + 3] = c[(m >> 6) & 0x3];
-      dstI -= width;
-      dst[dstI] = c[(m >> 8) & 0x3];
-      dst[dstI + 1] = c[(m >> 10) & 0x3];
-      dst[dstI + 2] = c[(m >> 12) & 0x3];
-      dst[dstI + 3] = c[(m >> 14) & 0x3];
+      let dstI = (blockY * 4 + 3) * width + blockX * 4;
+      for (let w = 0; w < 2; w++) {
+        let m = blocks[i + 2 + w];
+        for (let row = 0; row < 2; row++, dstI -= width, m >>= 8) {
+          rgb565[dstI] = c[m & 0x3];
+          rgb565[dstI + 1] = c[(m >> 2) & 0x3];
+          rgb565[dstI + 2] = c[(m >> 4) & 0x3];
+          rgb565[dstI + 3] = c[(m >> 6) & 0x3];
+        }
+      }
     }
   }
-  return dst;
+  return rgb565;
 }
 
 /**
@@ -215,11 +181,11 @@ function DecompressImage565(rgb565: Uint16Array, width: number, height: number, 
  */
 function DecompressImage(rgba: Uint8Array, width: number, height: number, blocks: Uint8Array, flags: number): void {
   const bytesPerBlock = (flags & kDxt1) !== 0 ? 8 : 16;
+  const targetRgba = new Uint8Array(4 * 16);
 
   let nOffset = 0;
   for (let y = 0; y < height; y += 4) {
     for (let x = 0; x < width; x += 4) {
-      const targetRgba = new Uint8Array(4 * 16);
       Decompress(targetRgba, blocks, nOffset, flags);
 
       let nOffsetTarget = 0;

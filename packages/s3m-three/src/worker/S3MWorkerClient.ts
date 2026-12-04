@@ -22,34 +22,13 @@ export class WorkerDeadError extends Error {
   }
 }
 
-interface ParseOkResponse {
-  id: number;
-  ok: true;
-  tile: ParsedTile;
-  geometry?: TileGeometryData;
-}
+type OkResponse =
+  | { id: number; ok: true; tile: ParsedTile; geometry?: TileGeometryData }
+  | { id: number; ok: true; data: DecodedTextureData }
+  | { id: number; ok: true; set: S3MBlockGroupSet }
+  | { id: number; ok: true; images: Array<AtlasDecodeResult | null> };
 
-interface TexOkResponse {
-  id: number;
-  ok: true;
-  data: DecodedTextureData;
-}
-
-/** S3MBLOCK 容器：一整棵 LOD 子树的全部组（#35） */
-interface BlockOkResponse {
-  id: number;
-  ok: true;
-  set: S3MBlockGroupSet;
-}
-
-interface ErrResponse {
-  id: number;
-  ok: false;
-  message: string;
-  permanent: boolean;
-}
-
-type Response = ParseOkResponse | TexOkResponse | BlockOkResponse | ErrResponse;
+type Response = OkResponse | { id: number; ok: false; message: string; permanent: boolean };
 
 export class S3MWorkerClient {
   private readonly _worker: Worker;
@@ -97,6 +76,15 @@ export class S3MWorkerClient {
     worker.onmessageerror = () => this._die('s3m 解析 Worker 消息无法反序列化');
   }
 
+  private _call<T>(payload: Record<string, unknown>): Promise<T> {
+    if (this.dead) return Promise.reject(new WorkerDeadError('s3m 解析 Worker 已终止'));
+    const id = ++this._seq;
+    return new Promise<T>((resolve, reject) => {
+      this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this._worker.postMessage({ ...payload, id });
+    });
+  }
+
   /**
    * 解析一块瓦片。buffer 会被 structured clone（不 transfer），主线程保留原 buffer 以便崩溃后降级重解。
    * assemble = true 时顺带在 Worker 里做纯数据几何组装，返回 { tile, geometry } 一次带回。
@@ -107,59 +95,30 @@ export class S3MWorkerClient {
     batching = true,
     vertexAttributeDescript?: unknown
   ): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
-    if (this.dead) return Promise.reject(new WorkerDeadError('s3m 解析 Worker 已终止'));
-    const id = ++this._seq;
-    return new Promise<{ tile: ParsedTile; geometry?: TileGeometryData }>((resolve, reject) => {
-      this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this._worker.postMessage({ type: 'parse', id, buffer, assemble, batching, vertexAttributeDescript });
-    });
+    return this._call({ type: 'parse', buffer, assemble, batching, vertexAttributeDescript });
   }
 
   /**
    * 解析一个 `.s3mblock` 容器里的全部 LOD 组（#35）。
-   * buffer 结构化克隆过去（不 transfer），主线程保留原 buffer 以便 Worker 崩溃后降级重解；
-   * 回程的 typed array buffer 由 Worker 侧 collectTransferables 零拷贝传回。
+   * buffer 结构化克隆过去（不 transfer），回程 typed array buffer 零拷贝传回。
    */
   parseBlock(buffer: ArrayBuffer): Promise<S3MBlockGroupSet> {
-    if (this.dead) return Promise.reject(new WorkerDeadError('s3m 解析 Worker 已终止'));
-    const id = ++this._seq;
-    return new Promise<S3MBlockGroupSet>((resolve, reject) => {
-      this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this._worker.postMessage({ type: 'block', id, buffer });
-    });
+    return this._call({ type: 'block', buffer });
   }
 
-  /**
-   * 解码一张纹理（DXT / CRN / WEBP / RGB 系）。tex.data 走 structured clone，主线程保留原数据。
-   * `maxSize` 交给 Worker 侧收口——缩放本身也是 CPU 活，放在 Worker 里主线程零成本。
-   */
+  /** 解码一张纹理（DXT / CRN / WEBP / RGB 系）；`maxSize` 也在 Worker 侧收口。 */
   decodeTexture(
     tex: S3MTexture,
     compressed = false,
     maxSize?: number,
     opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
   ): Promise<DecodedTextureData> {
-    if (this.dead) return Promise.reject(new WorkerDeadError('s3m 解析 Worker 已终止'));
-    const id = ++this._seq;
-    return new Promise<DecodedTextureData>((resolve, reject) => {
-      this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this._worker.postMessage({ type: 'tex', id, tex, compressed, maxSize, opts });
-    });
+    return this._call({ type: 'tex', tex, compressed, maxSize, opts });
   }
 
-  /**
-   * 批量解块图集（DXT 族）。返回顺序与入参一致，`null` = 这条不需要解。
-   *
-   * 请求里的 `data` 走 structured clone（主线程保留原缓冲，Worker 崩溃后还能主线程兜底）；
-   * 响应里的 RGBA 是新分配的缓冲，Worker 会 zero-copy transfer 回来。
-   */
+  /** 批量解块图集（DXT 族）；返回顺序与入参一致，`null` = 这条不需要解。 */
   decodeAtlases(items: AtlasDecodeItem[]): Promise<Array<AtlasDecodeResult | null>> {
-    if (this.dead) return Promise.reject(new WorkerDeadError('s3m 解析 Worker 已终止'));
-    const id = ++this._seq;
-    return new Promise<Array<AtlasDecodeResult | null>>((resolve, reject) => {
-      this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this._worker.postMessage({ type: 'atlas', id, items });
-    });
+    return this._call({ type: 'atlas', items });
   }
 
   dispose(): void {
@@ -194,41 +153,29 @@ export function getSharedS3MWorker(): S3MWorkerClient | null {
   return sharedClient;
 }
 
-/**
- * 纹理解码的「Worker 优先」入口，供 TextureFactory.setTextureOffThreadDecode 装配。
- * 永不 reject：Worker 不可用 / 崩溃 / 单张解码失败都返回 null，调用方主线程兜底
- * （解码失败本身在 decodeTextureData 里也不抛错，走 crn(failed) 之类的标记）。
- * compressed 由 TextureFactory 按宿主 GL 能力传入，Worker 端据此跳过 DXT 解码。
- */
-export async function decodeTextureWithWorker(
-  tex: S3MTexture,
-  compressed: boolean,
-  maxSize?: number,
-  opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
-): Promise<DecodedTextureData | null> {
+async function withSharedWorker<T>(fn: (client: S3MWorkerClient) => Promise<T>): Promise<T | null> {
   const client = getSharedS3MWorker();
   if (!client) return null;
   try {
-    return await client.decodeTexture(tex, compressed, maxSize, opts);
+    return await fn(client);
   } catch {
     return null;
   }
 }
 
-/**
- * 块图集解码的「Worker 优先」入口，供 `setAtlasOffThreadDecode` 装配。
- *
- * 永不 reject：Worker 不可用 / 崩溃 / 解码失败都返回 null，调用方照常走主线程解码 ——
- * 这是纯性能优化，不能成为新的失败点。
- */
-export async function decodeAtlasesWithWorker(
+/** 纹理解码的「Worker 优先」入口（永不 reject，失败返回 null 由主线程兜底） */
+export function decodeTextureWithWorker(
+  tex: S3MTexture,
+  compressed: boolean,
+  maxSize?: number,
+  opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
+): Promise<DecodedTextureData | null> {
+  return withSharedWorker((c) => c.decodeTexture(tex, compressed, maxSize, opts));
+}
+
+/** 块图集解码的「Worker 优先」入口（永不 reject，失败返回 null 由主线程兜底） */
+export function decodeAtlasesWithWorker(
   items: AtlasDecodeItem[]
 ): Promise<Array<AtlasDecodeResult | null> | null> {
-  const client = getSharedS3MWorker();
-  if (!client) return null;
-  try {
-    return await client.decodeAtlases(items);
-  } catch {
-    return null;
-  }
+  return withSharedWorker((c) => c.decodeAtlases(items));
 }

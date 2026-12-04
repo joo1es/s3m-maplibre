@@ -139,15 +139,15 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
                    - clip.y * vec3(projectionMatrix[0][3], projectionMatrix[1][3], projectionMatrix[2][3])) / w2;
 
         // C = J Σ Jᵀ（2×2 对称）
-        float c00 = dot(J0, vec3(v00 * J0.x + v01 * J0.y + v02 * J0.z,
-                                 v01 * J0.x + v11 * J0.y + v12 * J0.z,
-                                 v02 * J0.x + v12 * J0.y + v22 * J0.z));
-        float c01 = dot(J0, vec3(v00 * J1.x + v01 * J1.y + v02 * J1.z,
-                                 v01 * J1.x + v11 * J1.y + v12 * J1.z,
-                                 v02 * J1.x + v12 * J1.y + v22 * J1.z));
-        float c11 = dot(J1, vec3(v00 * J1.x + v01 * J1.y + v02 * J1.z,
-                                 v01 * J1.x + v11 * J1.y + v12 * J1.z,
-                                 v02 * J1.x + v12 * J1.y + v22 * J1.z));
+        vec3 sJ0 = vec3(v00 * J0.x + v01 * J0.y + v02 * J0.z,
+                        v01 * J0.x + v11 * J0.y + v12 * J0.z,
+                        v02 * J0.x + v12 * J0.y + v22 * J0.z);
+        vec3 sJ1 = vec3(v00 * J1.x + v01 * J1.y + v02 * J1.z,
+                        v01 * J1.x + v11 * J1.y + v12 * J1.z,
+                        v02 * J1.x + v12 * J1.y + v22 * J1.z);
+        float c00 = dot(J0, sJ0);
+        float c01 = dot(J0, sJ1);
+        float c11 = dot(J1, sJ1);
 
         // 抗锯齿低通：对角各加 0.3px 的方差（3DGS 论文口径）
         vec2 lp = 2.0 * ${SPLAT_LOW_PASS_PIXELS.toFixed(1)} / uViewport;

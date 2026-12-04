@@ -151,15 +151,6 @@ export class AnalysisService {
     );
   }
 
-  /** 分析用的离屏采集上下文（renderer / scene / camera 都可能在 mount 前为空） */
-  private depthCtx(): DepthCaptureContext {
-    return {
-      renderer: () => this.host.renderer(),
-      scene: () => this.host.scene(),
-      camera: () => this.host.camera(),
-    };
-  }
-
   /**
    * 天际线分析：用当前视角渲染一张深度图，按列抽出「方位角 → 仰角」曲线。
    *
@@ -177,7 +168,7 @@ export class AnalysisService {
     include?: readonly THREE.Object3D[];
   } = {}): SkylineResult | null {
     const cap = captureSkylineDepth(
-      this.depthCtx(),
+      this.host,
       opts.width ?? 640,
       opts.height ?? 360,
       opts.include
@@ -217,7 +208,7 @@ export class AnalysisService {
     const eye = opts.eyeHeight ?? 1.7;
     const origin = this.host.sceneFromLngLat({ ...opts.origin, altitude: opts.origin.altitude + eye });
     const size = opts.size ?? 128;
-    const faces = captureRadialCube(this.depthCtx(), origin, size, opts.radius, opts.include);
+    const faces = captureRadialCube(this.host, origin, size, opts.radius, opts.include);
     if (!faces) return null;
     return computeViewshed(origin, makeCubeDistanceSampler(faces, size, opts.radius), {
       radius: opts.radius,

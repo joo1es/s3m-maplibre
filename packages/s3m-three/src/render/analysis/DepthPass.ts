@@ -27,23 +27,6 @@ export interface DepthCaptureContext {
   camera: () => THREE.Camera | null;
 }
 
-/**
- * 参与深度采集的**额外几何**（分析代理）。
- *
- * 用途：分析只看得见 S3M 场景里的东西。要让 MapLibre 的 MVT 建筑 / 地形也参与
- * 遮挡，外围得自己把它们挤出成几何，通过这个参数临时挂进场景 —— 只在这一趟
- * 深度渲染里存在，**不进主渲染、不影响画面**，渲染完立刻摘掉。
- *
- * 注意：
- * - 传进来的对象不要已经有 parent（会被临时 add 到 viewer 的场景上再移除）；
- * - 代理几何的材质会被 `overrideMaterial` 覆盖，所以给什么材质都行；
- * - 代理和 MapLibre 实际画出来的可能有细微偏差（表达式插值、terrain 抬升等），
- *   这是「复制一份几何」这条路固有的代价。
- */
-export interface DepthCaptureInclude {
-  include?: readonly THREE.Object3D[];
-}
-
 /** 临时把代理几何挂进场景，返回「摘掉」的函数 */
 function attachProxy(scene: THREE.Scene, include?: readonly THREE.Object3D[]): () => void {
   if (!include?.length) return () => {};
@@ -54,34 +37,43 @@ function attachProxy(scene: THREE.Scene, include?: readonly THREE.Object3D[]): (
   };
 }
 
-/* ------------------------------------------------------------------ 渲染器状态 */
-
-interface RendererState {
-  target: THREE.WebGLRenderTarget | null;
-  toneMapping: THREE.ToneMapping;
-  colorSpace: THREE.ColorSpace;
-  autoClear: boolean;
-  clearColor: THREE.Color;
-  clearAlpha: number;
-}
-
-function saveState(r: THREE.WebGLRenderer): RendererState {
-  return {
-    target: r.getRenderTarget(),
-    toneMapping: r.toneMapping,
-    colorSpace: r.outputColorSpace,
-    autoClear: r.autoClear,
-    clearColor: r.getClearColor(new THREE.Color()),
-    clearAlpha: r.getClearAlpha(),
-  };
-}
-
-function restoreState(r: THREE.WebGLRenderer, s: RendererState): void {
-  r.setRenderTarget(s.target);
-  r.toneMapping = s.toneMapping;
-  r.outputColorSpace = s.colorSpace;
-  r.autoClear = s.autoClear;
-  r.setClearColor(s.clearColor, s.clearAlpha);
+/** 统一接管/恢复离屏深度渲染上下文（resetState + 清屏白 + overrideMaterial + 代理几何） */
+function withDepthPass<T>(
+  r: THREE.WebGLRenderer,
+  scene: THREE.Scene,
+  rt: THREE.WebGLRenderTarget,
+  mat: THREE.Material,
+  include: readonly THREE.Object3D[] | undefined,
+  fn: () => T
+): T {
+  const prevOverride = scene.overrideMaterial;
+  const target = r.getRenderTarget();
+  const toneMapping = r.toneMapping;
+  const colorSpace = r.outputColorSpace;
+  const autoClear = r.autoClear;
+  const clearColor = r.getClearColor(new THREE.Color());
+  const clearAlpha = r.getClearAlpha();
+  const detach = attachProxy(scene, include);
+  try {
+    r.resetState();
+    r.setRenderTarget(rt);
+    r.toneMapping = THREE.NoToneMapping;
+    r.outputColorSpace = THREE.LinearSRGBColorSpace;
+    r.autoClear = true;
+    r.setClearColor(0xffffff, 1); // 白 = 背景/远平面（与 packDepthToRGBA(1) 一致）
+    scene.overrideMaterial = mat;
+    return fn();
+  } finally {
+    detach();
+    scene.overrideMaterial = prevOverride;
+    r.setRenderTarget(target);
+    r.toneMapping = toneMapping;
+    r.outputColorSpace = colorSpace;
+    r.autoClear = autoClear;
+    r.setClearColor(clearColor, clearAlpha);
+    mat.dispose();
+    rt.dispose();
+  }
 }
 
 /** 回读并把像素翻成正序（行 0 = 画面顶部） */
@@ -136,32 +128,12 @@ export function captureSkylineDepth(
   const h = Math.max(1, Math.floor(height));
   const rt = makeTarget(w, h);
   const depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-
-  const prevOverride = scene.overrideMaterial;
-  const state = saveState(r);
-  const detach = attachProxy(scene, include);
-  let rgba: Uint8Array | null = null;
-
-  try {
-    r.resetState();
-    r.setRenderTarget(rt);
-    r.toneMapping = THREE.NoToneMapping;
-    r.outputColorSpace = THREE.LinearSRGBColorSpace;
-    r.autoClear = true;
-    r.setClearColor(0xffffff, 1);
+  const rgba = withDepthPass(r, scene, rt, depthMat, include, () => {
     r.clear();
-
-    scene.overrideMaterial = depthMat;
     camera.updateMatrixWorld();
     r.render(scene, camera);
-    rgba = readFlipped(r, rt, w, h);
-  } finally {
-    detach();
-    scene.overrideMaterial = prevOverride;
-    restoreState(r, state);
-    depthMat.dispose();
-    rt.dispose();
-  }
+    return readFlipped(r, rt, w, h);
+  });
 
   // `camera.projectionMatrix` 在本内核里就是完整的 world→clip（MVP · ENU，已含视图与锚点），
   // 不能再乘 `matrixWorldInverse`：它被钉成单位矩阵（见 `S3MViewer.renderFrame`），乘上去
@@ -249,33 +221,12 @@ export function captureRadialCube(
     `,
   });
 
-  const prevOverride = scene.overrideMaterial;
-  const state = saveState(r);
-  const detach = attachProxy(scene, include);
   const cameras = buildCubeCameras(origin, 0.1, maxDist);
-  const faces: Uint8Array[] = [];
-
-  try {
-    r.resetState();
-    r.setRenderTarget(rt);
-    r.toneMapping = THREE.NoToneMapping;
-    r.outputColorSpace = THREE.LinearSRGBColorSpace;
-    r.autoClear = true;
-    r.setClearColor(0xffffff, 1); // 白 = 该方向没有几何（与 pack(1) 一致）
-    scene.overrideMaterial = mat;
-
-    for (const cam of cameras) {
+  return withDepthPass(r, scene, rt, mat, include, () =>
+    cameras.map((cam) => {
       r.clear();
       r.render(scene, cam);
-      faces.push(readFlipped(r, rt, s, s));
-    }
-  } finally {
-    detach();
-    scene.overrideMaterial = prevOverride;
-    restoreState(r, state);
-    mat.dispose();
-    rt.dispose();
-  }
-
-  return faces;
+      return readFlipped(r, rt, s, s);
+    })
+  );
 }

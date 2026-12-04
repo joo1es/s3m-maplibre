@@ -69,13 +69,17 @@ export class BlockAtlas {
 
   constructor(private readonly host: BlockAtlasHost) {}
 
+  private _putLru<V>(cache: Map<string, V>, key: string, val: V): void {
+    if (cache.size >= this.host.imageCacheLimit() && !cache.has(key)) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    Map.prototype.set.call(cache, key, val);
+  }
+
   /** 存入外部图集（带 LRU 容量上限） */
   putExternalAtlas(id: string, img: S3MBlockAtlasImage | null): void {
-    if (this.host.externalAtlasCache.size >= this.host.imageCacheLimit() && !this.host.externalAtlasCache.has(id)) {
-      const oldestKey = this.host.externalAtlasCache.keys().next().value;
-      if (oldestKey !== undefined) this.host.externalAtlasCache.delete(oldestKey);
-    }
-    Map.prototype.set.call(this.host.externalAtlasCache, id, img);
+    this._putLru(this.host.externalAtlasCache, id, img);
   }
 
   /** 读取外部图集 */
@@ -85,11 +89,7 @@ export class BlockAtlas {
 
   /** 存入 leaf 记录段（带 LRU 容量上限） */
   putLeafRecords(name: string, recs: S3MBlockAtlasImage[] | null): void {
-    if (this.host.leafRequestCache.size >= this.host.imageCacheLimit() && !this.host.leafRequestCache.has(name)) {
-      const oldestKey = this.host.leafRequestCache.keys().next().value;
-      if (oldestKey !== undefined) this.host.leafRequestCache.delete(oldestKey);
-    }
-    Map.prototype.set.call(this.host.leafRequestCache, name, recs);
+    this._putLru(this.host.leafRequestCache, name, recs);
   }
 
   /** 读取 leaf 记录段 */
@@ -385,53 +385,40 @@ export class BlockAtlas {
     return p;
   }
 
+  private async _fetchTexblockSegments(baseUrl: string, rel: string): Promise<{ url: string; segments: S3MBlockAtlasImage[][] }> {
+    const url = resolveUrl(dirOf(baseUrl), rel);
+    if (!url) throw new Error('无法拼出 URL');
+    const res = await authFetch(url, this.host.authenticate, 'texblock');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { url, segments: await parseTexblockSegments(await res.arrayBuffer()) };
+  }
+
   /**
-   * pack 组请求 —— 官方 `Uci`：URL = 组内第一个请求的 URL，追加
-   * `extratiles=<全组 quadKey，去扩展名，';' 连接>`；响应是 kMi pack，段序 = extratiles 序。
-   *
-   * 实测服务端两种写法都 200，但带 `.texblock` 的 extratiles 会解出 recs=4 的错内容，
-   * 所以必须用**去扩展名**的 quadKey。
+   * pack 子请求：extratiles 必须用去扩展名的 quadKey（带 .texblock 会解出错内容）。
    */
-  async fetchLeafPack(baseUrl: string, base: string, names: string[]): Promise<void> {
-    const u = resolveUrl(dirOf(baseUrl), `${names[0]}.texblock?extratiles=${names.join(';')}`);
+  async fetchLeafPack(baseUrl: string, _base: string, names: string[]): Promise<void> {
+    const rel = `${names[0]}.texblock?extratiles=${names.join(';')}`;
     try {
-      if (!u) throw new Error('无法拼出 URL');
-      const res = await authFetch(u, this.host.authenticate, 'texblock');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const segments = await parseTexblockSegments(await res.arrayBuffer());
+      const { segments } = await this._fetchTexblockSegments(baseUrl, rel);
       if (segments.length !== names.length) {
         throw new Error(`pack 段数 ${segments.length} ≠ 请求名 ${names.length}`);
       }
       names.forEach((n, i) => this.putLeafRecords(n, segments[i]!));
     } catch (e) {
-      console.warn('[s3m] leaf pack 请求失败：', u, e);
+      console.warn('[s3m] leaf pack 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
       for (const n of names) if (!this.host.leafRequestCache.has(n)) this.putLeafRecords(n, null);
     }
   }
 
   /** 普通 `.texblock`（整图或多记录容器）：文件里的全部记录都归这个子请求名 */
   async fetchLeafFile(baseUrl: string, stem: string): Promise<void> {
-    const u = resolveUrl(dirOf(baseUrl), `${stem}.texblock`);
+    const rel = `${stem}.texblock`;
     try {
-      if (!u) throw new Error('无法拼出 URL');
-      const res = await authFetch(u, this.host.authenticate, 'texblock');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const records = (await parseTexblockSegments(await res.arrayBuffer())).flat();
-      this.putLeafRecords(stem, records);
+      const { segments } = await this._fetchTexblockSegments(baseUrl, rel);
+      this.putLeafRecords(stem, segments.flat());
     } catch (e) {
-      console.warn('[s3m] leaf texblock 请求失败：', u, e);
+      console.warn('[s3m] leaf texblock 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
       if (!this.host.leafRequestCache.has(stem)) this.putLeafRecords(stem, null);
     }
-  }
-
-  /**
-   * @deprecated 已由 `fillExternalAtlases` 覆盖，保留仅为兼容 `atlasLod` 选项。
-   *
-   * 旧实现「像素数更大就整体换图」，正是被证伪的那个前提：实测 8 张图集里只有 2 张的
-   * child 是等比放大，其余是重新排版过的另一张图，硬换会整张错位。
-   * 现在换图统一走 `fillExternalAtlases` + `evaluateAtlasUpgrade` 的验证流程。
-   */
-  async upgradeAtlasLod(_tile: ParsedTile, _url: string): Promise<void> {
-    return;
   }
 }

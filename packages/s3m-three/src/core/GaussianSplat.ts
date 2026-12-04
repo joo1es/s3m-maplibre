@@ -140,40 +140,6 @@ export function decodeRotationSmallestThree(
   return out;
 }
 
-/** 逐点协方差矩阵的上三角（6 个 float）：`Σ = R S Sᵀ Rᵀ`，供 EWA 投影用 */
-export function covariance(
-  sx: number,
-  sy: number,
-  sz: number,
-  qx: number,
-  qy: number,
-  qz: number,
-  qw: number,
-  out: Float32Array,
-  at: number
-): void {
-  // 旋转矩阵（列主序 3×3）
-  const xx = qx * qx, yy = qy * qy, zz = qz * qz;
-  const xy = qx * qy, xz = qx * qz, yz = qy * qz;
-  const wx = qw * qx, wy = qw * qy, wz = qw * qz;
-
-  const r00 = 1 - 2 * (yy + zz), r01 = 2 * (xy - wz), r02 = 2 * (xz + wy);
-  const r10 = 2 * (xy + wz), r11 = 1 - 2 * (xx + zz), r12 = 2 * (yz - wx);
-  const r20 = 2 * (xz - wy), r21 = 2 * (yz + wx), r22 = 1 - 2 * (xx + yy);
-
-  // M = R · diag(s)，则 Σ = M Mᵀ
-  const m00 = r00 * sx, m01 = r01 * sy, m02 = r02 * sz;
-  const m10 = r10 * sx, m11 = r11 * sy, m12 = r12 * sz;
-  const m20 = r20 * sx, m21 = r21 * sy, m22 = r22 * sz;
-
-  out[at] = m00 * m00 + m01 * m01 + m02 * m02;
-  out[at + 1] = m00 * m10 + m01 * m11 + m02 * m12;
-  out[at + 2] = m00 * m20 + m01 * m21 + m02 * m22;
-  out[at + 3] = m10 * m10 + m11 * m11 + m12 * m12;
-  out[at + 4] = m10 * m20 + m11 * m21 + m12 * m22;
-  out[at + 5] = m20 * m20 + m21 * m21 + m22 * m22;
-}
-
 /**
  * 按 stride / offset 从交织字节流里直读 f32（小端）。
  *

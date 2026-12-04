@@ -6,7 +6,7 @@
  *   - String = uint32 字节长度 + UTF-8 字节（无结尾 0）
  *   - 多处需要按 4 字节对齐，且对齐基准点不同（绝对偏移 / 流起点）
  */
-import type { BoundingBox, Vec3 } from './types.js';
+import type { AttrDType, BoundingBox, Vec3, VertexAttribute, VertexPackage } from './types.js';
 
 export class BinaryReader {
   readonly buffer: ArrayBuffer;
@@ -105,6 +105,19 @@ export class BinaryReader {
     return { x: this.f64(), y: this.f64(), z: this.f64() };
   }
 
+  strings(count: number): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < count; i++) out.push(this.string());
+    return out;
+  }
+
+  /** 切出长度 `size` 的子视图并将当前偏移向前推进 `size` 字节 */
+  subReader(size: number): BinaryReader {
+    const r = new BinaryReader(this.buffer, this.base + this.offset, size);
+    this.offset += size;
+    return r;
+  }
+
   boundingBox(): BoundingBox {
     return {
       center: this.vec3f64(),
@@ -113,4 +126,83 @@ export class BinaryReader {
       zExtent: this.vec3f64(),
     };
   }
+}
+
+/* ---------------------------------------------------------- 解析器共享工具（叶子模块，避免循环依赖） */
+
+/** 默认 zlib 解压（文件头 78 9C / 78 DA）；浏览器与 Node 18+ 均可用 */
+export async function defaultInflate(bytes: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('[s3m] 当前环境无 DecompressionStream，请通过 options.inflate 注入解压实现');
+  }
+  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+export function safeJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return s;
+  }
+}
+
+export function pushVertexAttr(
+  vp: VertexPackage,
+  semantic: string,
+  data: Uint8Array,
+  components: number,
+  stride: number,
+  offset = 0,
+  divisor?: number,
+  dtype: AttrDType = 'f32',
+  locationKey: string = semantic
+): VertexAttribute {
+  const attr: VertexAttribute = {
+    semantic,
+    data,
+    components,
+    stride: stride || components * 4,
+    offsetInBytes: offset,
+    divisor,
+    dtype,
+  };
+  vp.attrLocation[locationKey] = vp.vertexAttributes.length;
+  vp.vertexAttributes.push(attr);
+  return attr;
+}
+
+/** 列主序 mat4 是否为单位阵（空值视为单位阵） */
+export function isIdentity4(m: number[] | null | undefined): boolean {
+  if (!m) return true;
+  return (
+    m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
+    m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
+    m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+    m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1
+  );
+}
+
+const XML_NS = '(?:[\\w.-]+:)?';
+
+/** 抓第一个 `<Tag>text</Tag>` 叶子文本（支持命名空间前缀） */
+export function xmlTag(scope: string, name: string): string | null {
+  const m = new RegExp(`<${XML_NS}${name}\\b[^>]*>([^<]*)<\\/${XML_NS}${name}\\s*>`, 'i').exec(scope);
+  return m ? m[1]!.trim() : null;
+}
+
+export function xmlAllTags(scope: string, name: string): string[] {
+  const re = new RegExp(`<${XML_NS}${name}\\b[^>]*>([^<]*)<\\/${XML_NS}${name}\\s*>`, 'gi');
+  return [...scope.matchAll(re)].map((m) => m[1]!.trim());
+}
+
+/** 抓第一个 `<Tag>...</Tag>` 块体（可含子标签） */
+export function xmlBlock(scope: string, name: string): string | null {
+  const m = new RegExp(`<${XML_NS}${name}\\b[^>]*>([\\s\\S]*?)<\\/${XML_NS}${name}\\s*>`, 'i').exec(scope);
+  return m ? m[1]! : null;
+}
+
+export function xmlBlocks(scope: string, name: string): string[] {
+  const re = new RegExp(`<${XML_NS}${name}\\b[^>]*>([\\s\\S]*?)<\\/${XML_NS}${name}\\s*>`, 'gi');
+  return [...scope.matchAll(re)].map((m) => m[1]!);
 }

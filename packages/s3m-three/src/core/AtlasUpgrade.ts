@@ -126,6 +126,25 @@ export function boxDownsample(
   return out;
 }
 
+/** 校验两张图集的长宽比与两轴等比整数倍关系（供有基准 / 无基准两条路径共用） */
+function checkAtlasGeometry(
+  loW: number,
+  loH: number,
+  hiW: number,
+  hiH: number,
+  maxAspect: number
+): { aspectDelta: number; scale: number; failReason: 'aspect' | 'scale' | null } {
+  const aspectDelta = Math.abs(hiW / hiH / (loW / loH) - 1);
+  const scale = hiW / loW;
+  const scaleY = hiH / loH;
+  if (!Number.isFinite(aspectDelta) || aspectDelta > maxAspect) return { aspectDelta, scale, failReason: 'aspect' };
+  const n = Math.round(scale);
+  if (Math.abs(scale - scaleY) > 1e-6 || n < 1 || Math.abs(scale - n) > 1e-6) {
+    return { aspectDelta, scale, failReason: 'scale' };
+  }
+  return { aspectDelta, scale, failReason: null };
+}
+
 /**
  * 判断 `hi` 是否可以顶替 `lo`。
  *
@@ -139,28 +158,20 @@ export function evaluateAtlasUpgrade(
 ): UpgradeVerdict {
   const maxAspect = opts.maxAspectDelta ?? DEFAULT_MAX_ASPECT_DELTA;
   const maxErr = opts.maxMeanError ?? DEFAULT_MAX_MEAN_ERROR;
-
-  const loAspect = lo.width / lo.height;
-  const hiAspect = hi.width / hi.height;
-  const aspectDelta = Math.abs(hiAspect / loAspect - 1);
-  const scale = hi.width / lo.width;
-  const scaleY = hi.height / lo.height;
+  const geom = checkAtlasGeometry(lo.width, lo.height, hi.width, hi.height, maxAspect);
   const fail = (reason: UpgradeVerdict['reason']): UpgradeVerdict => ({
     ok: false,
     reason,
-    aspectDelta,
-    scale,
+    aspectDelta: geom.aspectDelta,
+    scale: geom.scale,
     meanAbsError: NaN,
   });
 
-  if (!Number.isFinite(aspectDelta)) return fail('aspect');
-  if (aspectDelta > maxAspect) return fail('aspect');
+  if (geom.failReason === 'aspect') return fail('aspect');
   // 高清版必须真的更大，否则换了没意义
   if (hi.width * hi.height <= lo.width * lo.height) return fail('content');
-  // ★ 必须**整数等比**：subTexInfos 的 offset/width 是缩略图像素坐标，换图后要按倍数
-  //   精确换算（见 S3MBlockTexture.rectScale）。非整数倍会让 rect 落到半个纹素上，
-  //   平铺时逐格漂移 —— 宁可不换。
-  if (scale !== scaleY || !Number.isInteger(scale)) return fail('scale');
+  // ★ 必须整数等比：subTexInfos 像素坐标按单一 rectScale 换算，非整数倍会导致平铺漂移
+  if (geom.failReason === 'scale' || !Number.isInteger(geom.scale)) return fail('scale');
 
   const loPx = decodeRgba(lo);
   const hiPx = decodeRgba(hi);
@@ -181,26 +192,15 @@ export function evaluateAtlasUpgrade(
   return {
     ok: meanAbsError <= maxErr,
     reason: meanAbsError <= maxErr ? 'ok' : 'content',
-    aspectDelta,
-    scale,
+    aspectDelta: geom.aspectDelta,
+    scale: geom.scale,
     meanAbsError,
   };
 }
 
 /**
  * **没有缩略图基准**时（子瓦片：`texturePackage` 里 `data = null`）判断外拉的
- * `.texblock` 图集能不能直接替换元信息里的那份。
- *
- * 子瓦没有可比的低清图，`evaluateAtlasUpgrade` 那条路走不了（没有色差可算）。
- * 但「整数等比」这一条**不依赖基准**，必须单独验：
- *
- *   `subTexInfos` 的 offset/width 是像素，替换后按 `rectScale = imgW / atlasW`
- *   换算到新图空间。只有同一个整数倍时结果才落在整数像素上；1.37 倍会让 rect 落到
- *   半个纹素，双线性采样把邻格内容混进来 —— 视觉上就是「同一块花纹重复出现」和
- *   「规整的深色块」。
- *
- * 旧实现这里只比长宽比（2%），于是 1.37 倍这种"形状一样、倍率不对"的图会被放行，
- * 一贴上就整片串位。这个函数就是补上缺的那半条判据。
+ * `.texblock` 图集能不能直接替换元信息里的那份：要求长宽比吻合且两轴为同一整数倍。
  */
 export function canAdoptAtlasWithoutBaseline(
   atlasW: number,
@@ -209,31 +209,8 @@ export function canAdoptAtlasWithoutBaseline(
   imgH: number,
   maxAspectDelta: number = DEFAULT_MAX_ASPECT_DELTA
 ): boolean {
-  if (
-    !Number.isFinite(atlasW) ||
-    !Number.isFinite(atlasH) ||
-    !Number.isFinite(imgW) ||
-    !Number.isFinite(imgH) ||
-    atlasW <= 0 ||
-    atlasH <= 0 ||
-    imgW <= 0 ||
-    imgH <= 0
-  ) {
-    return false;
-  }
-
-  const loAspect = atlasW / atlasH;
-  const hiAspect = imgW / imgH;
-  const aspectDelta = Math.abs(hiAspect / loAspect - 1);
-  if (!Number.isFinite(aspectDelta) || aspectDelta > maxAspectDelta) return false;
-
-  const scaleX = imgW / atlasW;
-  const scaleY = imgH / atlasH;
-  // 两轴必须同一个倍率，且必须是整数 —— rect 换算只有一个 rectScale
-  if (Math.abs(scaleX - scaleY) > 1e-6) return false;
-  const n = Math.round(scaleX);
-  if (n < 1) return false;
-  return Math.abs(scaleX - n) <= 1e-6;
+  if (![atlasW, atlasH, imgW, imgH].every((v) => Number.isFinite(v) && v > 0)) return false;
+  return checkAtlasGeometry(atlasW, atlasH, imgW, imgH, maxAspectDelta).failReason === null;
 }
 
 /**

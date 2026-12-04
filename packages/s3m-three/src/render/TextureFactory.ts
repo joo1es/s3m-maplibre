@@ -30,7 +30,7 @@ let anisotropyCap = Infinity;
 
 export function setMaxAnisotropy(n: number, cap = Infinity): void {
   maxAnisotropy = Math.max(1, n | 0);
-  anisotropyCap = Number.isFinite(cap) && cap > 0 ? Math.max(1, cap) : Infinity;
+  setAnisotropyCap(cap);
 }
 
 /**
@@ -108,30 +108,20 @@ export interface DecodedTexture {
   decoded: string;
 }
 
+type OffThreadDecodeFn = (
+  tex: S3MTexture,
+  compressed: boolean,
+  maxSize?: number,
+  opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
+) => Promise<DecodedTextureData | null>;
+
 /**
  * 注入「离线解码」实现（S3MViewer 装配：走共享解析 Worker）。
  * 返回 null = Worker 不可用 / 崩溃，createTexture 自动退回主线程 decodeTextureData。
- * `maxSize` 一并带过去，缩放也在 Worker 里做（同样是 CPU 活）。
  */
-let offThreadDecode:
-  | ((
-      tex: S3MTexture,
-      compressed: boolean,
-      maxSize?: number,
-      opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
-    ) => Promise<DecodedTextureData | null>)
-  | null = null;
+let offThreadDecode: OffThreadDecodeFn | null = null;
 
-export function setTextureOffThreadDecode(
-  fn:
-    | ((
-        tex: S3MTexture,
-        compressed: boolean,
-        maxSize?: number,
-        opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
-      ) => Promise<DecodedTextureData | null>)
-    | null
-): void {
+export function setTextureOffThreadDecode(fn: OffThreadDecodeFn | null): void {
   offThreadDecode = fn;
 }
 
@@ -175,10 +165,6 @@ let srgbTextureDecode = true;
 /** 切换纹理解码（只影响之后创建的纹理，已上传 GPU 的不受影响） */
 export function setSrgbTextureDecode(v: boolean): void {
   srgbTextureDecode = v;
-}
-
-export function getSrgbTextureDecode(): boolean {
-  return srgbTextureDecode;
 }
 
 function configure<T extends THREE.Texture>(tex: T, srgb = true, opts: TextureCreateOptions = {}): T {
@@ -313,9 +299,6 @@ export async function createTexture(
     configured.minFilter =
       data.mipmaps && data.mipmaps.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
   }
-  // RGBA 图集（拼图 / leaf 画布 / 无 s3tc 时的回退）走分带上传：先分配存储，
-  // 再按行带逐帧 texSubImage2D。避免一张几十 MB 的图集在某一帧里同步灌进显存。
-  // 压缩直传的图集没有这段开销（DXT 只有 RGBA 的 1/4~1/8），也就没必要分带。
   // RGBA 图集（拼图 / leaf 画布 / 无 s3tc 时的回退）走分带上传：先分配存储，
   // 再按行带逐帧 texSubImage2D。unpack 状态每次都会重设（见 AtlasUpload.prepareUnpack），
   // 否则中间夹一次别的纹理上传，行带就会被竖着翻——那正是「同一块花纹重复」的来源。

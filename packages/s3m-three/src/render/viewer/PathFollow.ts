@@ -191,20 +191,11 @@ export class PathFollow {
     return id;
   }
 
-  /**
-   * 注销 GPU 路径
-   */
+  /** 注销 GPU 路径 */
   unregisterGPUPath(id: number): boolean {
     const res = this.host.gpuPathManager.unregisterPath(id);
     this.host.gpuPathManager.updateUniforms(this.host.uniforms);
     return res;
-  }
-
-  /**
-   * 获取 GPUPathManager 实例
-   */
-  getGPUPathManager(): GPUPathManager {
-    return this.host.gpuPathManager;
   }
 
   /**

@@ -15,7 +15,7 @@
  *   texcoord = minTexCoordValue[i] + uint16 * texCoordCompressConstant[i]
  *   normal   = octDecode(int16 / 32767)
  */
-import type { BinaryReader } from './BinaryReader.js';
+import { type BinaryReader, safeJson } from './BinaryReader.js';
 import type { IndexPackage, VertexAttribute, VertexPackage } from './types.js';
 import type { MeshoptDecoder } from '../vendor/meshopt_decoder.module.js';
 import { applyCustomAttributeSemantics } from './CustomAttributes.js';
@@ -81,26 +81,21 @@ function octDecode(x: number, y: number, out: Float32Array, o: number): void {
 
 /* ------------------------------------------------------------------ 工具 */
 
-function f32Attribute(semantic: string, data: Float32Array, components: number): VertexAttribute {
-  return {
-    semantic,
-    data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
-    components,
-    stride: components * 4,
-    offsetInBytes: 0,
-    dtype: 'f32',
-  };
-}
+const CUSTOM_SEMANTICS = new Set<number>([
+  MeshOptSemantic.CUSTOM0,
+  MeshOptSemantic.CUSTOM1,
+  MeshOptSemantic.GS_SCALE,
+  MeshOptSemantic.GS_ROTATION,
+]);
 
-function u8Attribute(semantic: string, data: Uint8Array, components: number): VertexAttribute {
-  return {
-    semantic,
-    data,
-    components,
-    stride: components,
-    offsetInBytes: 0,
-    dtype: 'u8',
-  };
+function makeAttribute(
+  semantic: string,
+  dtype: 'f32' | 'u8',
+  data: Float32Array | Uint8Array,
+  components: number
+): VertexAttribute {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return { semantic, data: bytes, components, stride: components * (dtype === 'f32' ? 4 : 1), offsetInBytes: 0, dtype };
 }
 
 /** 每顶点字节数，对应 meshopt 解码目标的 stride */
@@ -307,15 +302,7 @@ export async function parseMeshOptGeometry(
 
     for (let ai = 0; ai < attrCount; ai++) {
       const semantic = r.i32();
-      let customId = 0;
-      if (
-        semantic === MeshOptSemantic.CUSTOM0 ||
-        semantic === MeshOptSemantic.CUSTOM1 ||
-        semantic === MeshOptSemantic.GS_SCALE ||
-        semantic === MeshOptSemantic.GS_ROTATION
-      ) {
-        customId = r.i32();
-      }
+      const customId = CUSTOM_SEMANTICS.has(semantic) ? r.i32() : 0;
       const compressedSize = r.i32();
       const data = r.bytes(compressedSize);
       r.align4();
@@ -384,16 +371,9 @@ export async function parseMeshOptGeometry(
           }
         }
         pushSink(sinks, slot === 0 ? 'uv' : 'uv2', 'f32', 2, uv);
-      } else if (
-        semantic === MeshOptSemantic.CUSTOM0 ||
-        semantic === MeshOptSemantic.CUSTOM1 ||
-        semantic === MeshOptSemantic.GS_SCALE ||
-        semantic === MeshOptSemantic.GS_ROTATION
-      ) {
+      } else if (CUSTOM_SEMANTICS.has(semantic)) {
         // 自定义属性流 / 高斯泼溅的逐点参数：原样保留解码结果（每点 stride 字节），
         // 语义由 vp.customVertexAttribute 的名字→槽位映射给出。
-        // 以前这里直接丢掉，导致 3DGaussianSplatting 数据只剩「点 + 颜色」，
-        // 上层永远拿不到泼溅尺寸与朝向。
         pushSink(sinks, SEMANTIC_NAME[semantic]!, 'u8', stride, out);
       }
     }
@@ -402,11 +382,7 @@ export async function parseMeshOptGeometry(
     r.align4();
     if (descript && !hasCustomAttribute) {
       hasCustomAttribute = true;
-      try {
-        vp.customVertexAttribute = JSON.parse(descript);
-      } catch {
-        vp.customVertexAttribute = descript;
-      }
+      vp.customVertexAttribute = safeJson(descript);
     }
 
     // 每块后面紧跟自己的索引包（blockCount = 1 时等价于「骨架之后读索引包」）
@@ -428,24 +404,15 @@ export async function parseMeshOptGeometry(
 
   // 跨块拼接：属性流长度按理各块一致，缺块时补 0，宁可少一块颜色也不整块不可见
   for (const [semantic, sink] of sinks) {
-    const expected = baseVertex * sink.components;
-    if (sink.dtype === 'f32') {
-      const out = new Float32Array(expected);
-      let off = 0;
-      for (const chunk of sink.chunks) {
-        out.set(chunk as Float32Array, off);
-        off += chunk.length;
-      }
-      vp.vertexAttributes.push(f32Attribute(semantic, out, sink.components));
-    } else {
-      const out = new Uint8Array(expected);
-      let off = 0;
-      for (const chunk of sink.chunks) {
-        out.set(chunk as Uint8Array, off);
-        off += chunk.length;
-      }
-      vp.vertexAttributes.push(u8Attribute(semantic, out, sink.components));
+    const out = sink.dtype === 'f32'
+      ? new Float32Array(baseVertex * sink.components)
+      : new Uint8Array(baseVertex * sink.components);
+    let off = 0;
+    for (const chunk of sink.chunks) {
+      out.set(chunk, off);
+      off += chunk.length;
     }
+    vp.vertexAttributes.push(makeAttribute(semantic, sink.dtype, out, sink.components));
   }
 
   // attrLocation 供老接口按名字查索引
@@ -492,9 +459,7 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
       decoder.decodeIndexBuffer(indices, indexCount, 4, src);
     }
 
-    const passCount = r.i32();
-    const passNames: string[] = [];
-    for (let p = 0; p < passCount; p++) passNames.push(r.string());
+    const passNames = r.strings(r.i32());
     r.align4();
 
     // MeshOpt 包里的 indexType 字段不可信（实测恒为 0，而数据是 4 字节/索引）。

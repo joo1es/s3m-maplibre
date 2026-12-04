@@ -12,9 +12,6 @@
  */
 import { primeVerticalRadius, meridianRadius, mercatorUnitPerMeterUp, type GeoAdapter } from 's3m-three';
 
-/** 竖向尺度兜底用的宿主口径（球面 3857）：1 米 = 多少归一化世界单位 */
-const meridianUpScale = mercatorUnitPerMeterUp;
-
 /** MapLibre 默认垂直视场角（弧度） */
 export const DEFAULT_FOV = 0.6435011087932844;
 
@@ -26,6 +23,17 @@ export interface WorldCoordinateHelperLike {
   metersPerWorldUnit?(x: number, y: number): number;
 }
 
+/** 宿主地图 transform 上本库读取的子集（MapLibre v5/v6 与 Mapbox 共用） */
+interface MapTransformShape {
+  /** 注意 fov 在 MapLibre v5 起是「度」，v4 / Mapbox 是「弧度」；弧度用 fovInRadians */
+  fov?: number;
+  fovInRadians?: number;
+  _fov?: number;
+  cameraToCenterDistance?: number;
+  worldCoordinateHelper?: unknown;
+  projection?: { worldCoordinateHelper?: unknown };
+}
+
 /** 宿主地图上我们真正用到的能力，MapLibre / Mapbox 的交集 */
 export interface MapLike {
   getCanvas(): HTMLCanvasElement;
@@ -35,30 +43,9 @@ export interface MapLike {
   getBearing?(): number;
   getFreeCameraOptions?(): { position?: { x: number; y: number; z: number } | null } | null;
   /** MapLibre v6 将 transform 移到了 _camera.transform */
-  _camera?: {
-    transform?: {
-      fov?: number;
-      fovInRadians?: number;
-      _fov?: number;
-      cameraToCenterDistance?: number;
-      worldCoordinateHelper?: unknown;
-      projection?: { worldCoordinateHelper?: unknown };
-    };
-  };
-  /** 注意 fov 在 MapLibre v5 起是「度」，v4 / Mapbox 是「弧度」；弧度用 fovInRadians */
-  transform?: {
-    fov?: number;
-    fovInRadians?: number;
-    _fov?: number;
-    cameraToCenterDistance?: number;
-    worldCoordinateHelper?: unknown;
-    projection?: { worldCoordinateHelper?: unknown };
-  };
-  style?: {
-    projection?: {
-      worldCoordinateHelper?: unknown;
-    };
-  };
+  _camera?: { transform?: MapTransformShape };
+  transform?: MapTransformShape;
+  style?: { projection?: { worldCoordinateHelper?: unknown } };
   getProjection?(): unknown;
   /** 上下文恢复后用于把自定义图层重新加回地图（MapLibre / Mapbox 都有） */
   getLayer?(id: string): unknown;
@@ -75,25 +62,7 @@ export interface MapMouseEventLike {
  * 从宿主地图中提取 WorldCoordinateHelper（自动适配 MapLibre v5+ CRS 体系与自定义投影）
  */
 export function extractWorldCoordinateHelper(map: unknown): WorldCoordinateHelperLike | null {
-  const m = map as {
-    transform?: {
-      worldCoordinateHelper?: unknown;
-      projection?: { worldCoordinateHelper?: unknown };
-    };
-    _camera?: {
-      transform?: {
-        worldCoordinateHelper?: unknown;
-        projection?: { worldCoordinateHelper?: unknown };
-      };
-    };
-    style?: {
-      projection?: {
-        worldCoordinateHelper?: unknown;
-      };
-    };
-    getProjection?(): { worldCoordinateHelper?: unknown } | unknown;
-  };
-
+  const m = map as Partial<MapLike> | null | undefined;
   const transform = m?._camera?.transform ?? m?.transform;
 
   const helper = (
@@ -163,7 +132,7 @@ export function createMapLibreGeoAdapter(map: MapLike | null): GeoAdapter | null
 
       // 竖向优先用宿主自己的高程换算（差分 1 米反推），拿不到就退回**球面** 3857 口径 ——
       // 宿主的 pixelsPerMeter 用的就是球面半径，退回椭球 N 会让楼高多出 0.138%。
-      let sUp = meridianUpScale(latRad);
+      let sUp = mercatorUnitPerMeterUp(latRad);
       try {
         const c1 = helper.worldFromLngLat(lng, lat, altitude + 1);
         const dz = Math.abs((c1.z ?? 0) - (coord.z ?? 0));

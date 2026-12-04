@@ -138,12 +138,6 @@ function rootVolumeOf(
 export class S3MTileset {
   configUrl: string;
   config: Record<string, unknown> | null = null;
-  /**
-   * S3MBLOCK 数据集的完整瓦片清单（config.tiles 解析成绝对 URL）。
-   * 这类数据的 pageLOD 会引用服务端并不存在的子块（LOD 树占位），
-   * 按清单过滤可以避免成片的 404。经典 scp 不建这个索引，行为不变。
-   */
-  private _blockTileIndex: Set<string> | null = null;
   anchor: Anchor = { lon: 0, lat: 0, height: 0 };
   /**
    * `.scp` 的空间参考信息（crs / unit / WKT），init() 后可读，只做记录不重投影。
@@ -199,8 +193,6 @@ export class S3MTileset {
    * null = 已判定不可用。精灵按全局共享（同名同内容），跨瓦片复用。
    */
   readonly leafRequestCache = new Map<string, S3MBlockAtlasImage[] | null>();
-  /** 进行中的 leaf 请求（stem → Promise），跨瓦片并发时同名只发一次 */
-  private readonly _leafPending = new Map<string, Promise<void>>();
   /** 真正被高清版顶替掉的图集 id（判定通过） */
   readonly atlasUpgraded = new Set<string>();
   /** 拿到高清版但判定不通过 → 原因。用于排查「为什么这块还是糊的」 */
@@ -507,15 +499,6 @@ export class S3MTileset {
       /OSGB/i.test(String(config.dataType ?? '')) ||
       (this.rootUrls.length > 0 && this.rootUrls.every((u) => /\.s3m($|\?)/i.test(u)));
 
-    // S3MBLOCK：config.tiles 就是全部瓦片，子引用超出清单的一律不请求
-    if (this.rootUrls.every((u) => /\.s3mblock($|\?)/i.test(u))) {
-      this._blockTileIndex = new Set(this.rootUrls);
-      for (const r of roots) {
-        const u = resolveUrl(this.configUrl, r.url);
-        if (u) this._blockTileIndex.add(u);
-      }
-    }
-
     if (this._lazyRoots && judged.length) {
       // 按需：**只同步加载离锚点最近的一块**，保证 init() 返回时画面上有东西
       // （这条契约被 DatasetManager / onReady 依赖，不能改成「一块都不加载」）。
@@ -598,19 +581,7 @@ export class S3MTileset {
     this._pump();
   }
 
-  /**
-   * 淘汰一块瓦片给新瓦片腾位置。
-   *
-   * 分两轮挑：
-   * 1. 先挑「没有已加载子瓦片」的叶子 —— 删父瓦片容易露洞；
-   * 2. 但如果树的形状是「所有节点都已细化」，一棵叶子都没有，第 1 轮会挑空，
-   *    于是永远拒绝加载、相机移到哪都卡在旧画面。这时退一步挑「已经不带
-   *    渲染职责」的父瓦片：它的子节点完全覆盖同一片区域，删掉视觉上无损。
-   *
-   * 两轮都按「最久没进有效范围」排，同帧再比距离。
-   * 淘汰最细一级时，如果上一级也不在内存里，顺手把上一级排回队列补洞。
-   */
-    /** 记录瓦片引用的纹理 key，并递增其引用计数（实现在 tileset/TileBudget.ts） */
+  /** 记录瓦片引用的纹理 key，并递增其引用计数（实现在 tileset/TileBudget.ts） */
   registerTileTextures(url: string, textureKeys: string[]): void {
     this._budget.registerTileTextures(url, textureKeys);
   }
@@ -871,24 +842,22 @@ export class S3MTileset {
         await this._fillExternalAtlases(tile, baseUrl);
         // 块图集解码 + 拼装是主线程最大的单笔开销（实测整场 2.7s），让一次再继续
         await this._slicer.breathe();
-        await this._atlas.upgradeAtlasLod(tile, baseUrl);
       }
 
       // 解析成功但能力不完整的（目前只有 3DGS），在花力气建几何之前先决定处置
       this._noteDegradations(tile);
 
-            const lodForBake = this._pickLod(tile);
-      if (this.rootRadius === undefined && lodForBake?.boundingSphere?.radius) {
-        this.rootRadius = lodForBake.boundingSphere.radius;
+      const lod = this._pickLod(tile);
+      if (this.rootRadius === undefined && lod?.boundingSphere?.radius) {
+        this.rootRadius = lod.boundingSphere.radius;
       }
-      const shouldBake = this.shouldBakeMercator(lodForBake?.boundingSphere?.radius);
+      const shouldBake = this.shouldBakeMercator(lod?.boundingSphere?.radius);
       // build 里要做几何解交错、合批、建纹理（实测整场 2.75s），进去之前先让一次
       await this._slicer.breathe();
       const build = await this._source.builder();
       const buildRes = await build(tile, {
         textureCache: this.textureCache,
         uniforms: this._uniforms,
-        // 几何组装与建纹理内部也按预算让出，避免一块大瓦片独占主线程
         slicer: this._slicer,
         assembled,
         polygonOffset: this._polygonOffset,
@@ -897,45 +866,29 @@ export class S3MTileset {
         textureOptions: this._textureOptions,
         bakeMercator: shouldBake,
         tileAnchor: this.anchor,
-        tileCenter: lodForBake?.boundingSphere?.center,
-        // null = 没开 / 没附件 / 读失败，构建器走旧的常量水面材质
+        tileCenter: lod?.boundingSphere?.center,
         water: this._waterEffect,
       });
       const { group, stats } = buildRes;
       const texKeys = (buildRes as any).textureKeys ?? (group.userData?.textureKeys as string[] | undefined) ?? Object.keys(tile.textures ?? {});
       this.registerTileTextures(url, texKeys);
-      const lod = this._pickLod(tile);
+
+      const childUrlOf = (rel?: string | null): string | null =>
+        this.isS3MV1 ? s3m1ChildUrl(url, rel) : resolveUrl(dirOf(url), rel);
 
       const childUrls: string[] = [];
       let childRangeValue = 0;
       for (const l of tile.groupNode?.pageLods ?? []) {
-        // 下一层如果就在本文件里（实测 6_01 的 5 个组是连成一条链的），直接指向 `#index`，
-        // 不产生任何网络请求；只有真正的外部文件才走 URL 解析。
+        // 下一层就在本文件里时直接指向 `#index`（不发网络请求）；外部文件走 URL 解析
         const childName = String(l.childTile ?? '').replace(/\.s3mblock$/i, '');
         const sameFile = isBlock && childName ? groupNames.indexOf(childName) : -1;
-        const u =
-          sameFile >= 0
-            ? `${baseUrl}#${sameFile}`
-            : this.isS3MV1
-              ? s3m1ChildUrl(url, l.childTile)
-              : resolveUrl(dirOf(url), l.childTile);
-        // 注意：不能拿 rootTiles 清单去筛子瓦片。S3MBLOCK 的 config.tiles 只是**根**瓦片，
-        // 实测 6.s3mblock 的 pageLOD 指向 6_00/6_01.s3mblock（HTTP 200，37 KB / 549 KB），
-        // 都在清单之外。按清单筛的后果是 childUrls 恒为空 → update() 永远不细化 →
-        // 任何机位都只渲染最粗一级的根图集（一栋楼只剩十几像素，再按 uv 平铺几十遍），
-        // 表现为「整栋微缩建筑照片贴满立面」。是否可取由服务器 404 + failed 退避来兜。
+        const u = sameFile >= 0 ? `${baseUrl}#${sameFile}` : childUrlOf(l.childTile);
         if (u && u !== url && !childUrls.includes(u)) {
-          // 记下第一个子瓦片自己的阈值：细化判定要用它，不是当前这块的（见 TileNode.childRangeValue）
           if (!childUrls.length && l.rangeValue > 0) childRangeValue = l.rangeValue;
           childUrls.push(u);
         }
       }
 
-      // 几何与纹理已转交 Three.js 对象与 textureCache：
-      // 1) S3MBLOCK 把拼图退回紧凑 origin，释放 _groupCache 里几十 MB 的未压缩拼图 RGBA；
-      //    下次若从 _groupCache 重载，fillExternalAtlases 看到 textures 为空会自动重拼。
-      // 2) TileNode.tile 只保留轻量元数据（groupNode / pickInfo / degradations），不再滞留
-      //    原始纹理与几何字节数组。
       if (isBlock) unpackBlockTextures(tile as S3MBlockTile);
       const slimTile: ParsedTile = {
         version: tile.version,
@@ -959,7 +912,7 @@ export class S3MTileset {
         rangeValue: lod?.rangeValue ?? 0,
         rangeMode: lod?.rangeMode ?? 1,
         ...(childRangeValue > 0 ? { childRangeValue } : {}),
-        childUrl: childUrls[0] ?? (this.isS3MV1 ? s3m1ChildUrl(url, lod?.childTile) : resolveUrl(dirOf(url), lod?.childTile)),
+        childUrl: childUrls[0] ?? childUrlOf(lod?.childTile),
         childUrls,
         parentUrl: this._parentOf.get(url),
         state: 'ready',
@@ -1044,7 +997,7 @@ export class S3MTileset {
     // 条件不能只看候选池：池子空了（根都加载完了）之后仍要每帧检查「该不该回收」，
     // 否则拉远之后再也没有人管这些瓦片，材质就永远留在显存里。
     if (this._lazyRoots && this._rootUrlSet.size) {
-      this._pumpRoots(camEnu, screenHeight, isVisible);
+      this._pumpRoots(isVisible);
     }
     const changed = this._visibility.update(camEnu, fovRad, screenHeight, isVisible, options);
     // ★ 回收必须放在可见性判定**之后**。
@@ -1083,11 +1036,7 @@ export class S3MTileset {
    *
    * 不做兜底：视锥内全部放行，不存在"一块都没有"的空白场景。
    */
-  private _pumpRoots(
-    camEnu: [number, number, number],
-    screenHeight: number,
-    isVisible?: TileVisibilityTest
-  ): void {
+  private _pumpRoots(isVisible?: TileVisibilityTest): void {
     const keep: RootCandidate[] = [];
 
     for (const c of this._rootCandidates) {

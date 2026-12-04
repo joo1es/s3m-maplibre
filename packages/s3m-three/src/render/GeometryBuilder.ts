@@ -40,15 +40,6 @@ import type {
 // 组装层下沉 core 后的对外 API 兼容：常量原住本文件
 export { LINE_PRIMITIVE, POINT_PRIMITIVE };
 
-function isLinePrimitive(primitiveType: number): boolean {
-  // 1 = 点，2 = 线段，3 = 折线，13 = 棱线包
-  return primitiveType === LINE_PRIMITIVE || primitiveType === 2 || primitiveType === 3;
-}
-
-function isPointPrimitive(primitiveType: number): boolean {
-  return primitiveType === POINT_PRIMITIVE;
-}
-
 /* ------------------------------------------------------------ 高斯泼溅 */
 
 let splatMaterial: THREE.ShaderMaterial | null = null;
@@ -303,13 +294,7 @@ function materialUnits(m: RawMaterialDef | undefined): RawMaterialUnit[] {
 
 /** 判断 4x4 矩阵是否为标准单位矩阵 */
 function isIdentityMatrix4(m: number[]): boolean {
-  if (m.length !== 16) return false;
-  return (
-    m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
-    m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
-    m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
-    m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1
-  );
+  return m.length === 16 && m.every((v, i) => v === (i % 5 === 0 ? 1 : 0));
 }
 
 /** cullMode：1.x 用 none/clockwise/backward，3.x 用 CULL_NONE / CULL_BACK / CULL_FRONT */
@@ -503,22 +488,27 @@ export async function buildTileObjects(
   // 就是「81 个 mesh 抢一份 uniform，最后写的赢」——白模瓦片里按单体操作会大面积失效。
   // 材质对象本身很轻（program 由 customProgramCacheKey 复用），一栋一个不心疼。
   const materialList = resolveMaterialList(tile.materials);
+  const materialByCode = new Map<string, { def: RawMaterialDef; index: number }>();
+  for (let i = 0; i < materialList.length; i++) {
+    const def = unwrapMaterial(materialList[i]);
+    const name = materialName(def);
+    if (name !== undefined && def && !materialByCode.has(name)) {
+      materialByCode.set(name, { def, index: i });
+    }
+  }
+  const tilePivot = options.tileCenter
+    ? new THREE.Vector3(options.tileCenter.x, options.tileCenter.y, options.tileCenter.z)
+    : undefined;
+  let tileInvScale: THREE.Vector3 | undefined;
+  if (options.tileAnchor) {
+    const tileMerc = mercatorFromLngLat(options.tileAnchor.lon, options.tileAnchor.lat, options.tileAnchor.height);
+    const sEast = tileMerc.meterInMercatorEast ?? tileMerc.meterInMercator;
+    const sNorth = tileMerc.meterInMercatorNorth ?? tileMerc.meterInMercator;
+    tileInvScale = new THREE.Vector3(1 / sEast, 1 / sNorth, 1 / (tileMerc.meterInMercatorUp ?? sEast));
+  }
 
-  /**
-   * 材质在文件里的序号。
-   *
-   * 用途：完全重合的两份面（实测 `3D-BIMbuilding-2` 里跨单体共面 48 组，顶点偏移中位数
-   * 1 微米、最大 0.44 mm）深度相等，官方 `depthTest = LESS_OR_EQUAL`，
-   * 结果是**后画的那份赢**。官方的提交顺序就是文件里的材质顺序
-   * （每个 index package 一条 DrawCommand），所以这里把 renderOrder 钉成材质序号，
-   * 让"谁在上"与官方一致，而且不随材质重建而变。
-   *
-   * 不能指望 three 自己的排序：不透明队列按 `program.id → material.id → z` 排，
-   * 而 material.id 是创建顺序，`_rebuildStyledMaterials()` 换质感档位时会重新分配，
-   * 顺序可能整体翻转 —— 同一场景换个画质，重合面的颜色就换了一个。
-   */
-  const materialIndexOf = (code?: string): number =>
-    materialList.findIndex((e) => materialName(unwrapMaterial(e)) === code);
+  /** 材质在文件里的序号（不透明共面按文件材质顺序定序，避免材质重建导致顺序翻转） */
+  const materialIndexOf = (code?: string): number => (code !== undefined ? (materialByCode.get(code)?.index ?? -1) : -1);
 
   const makeMaterial = (
     code?: string,
@@ -527,8 +517,7 @@ export async function buildTileObjects(
     vertexAlphaMin = 1,
     hasMercator = false
   ): StyledMaterial => {
-    const entry = materialList.find((e) => materialName(unwrapMaterial(e)) === code);
-    const m = unwrapMaterial(entry);
+    const m = code !== undefined ? materialByCode.get(code)?.def : undefined;
     const units = materialUnits(m);
     const unit0 = units[0];
     let map = unit0 ? (textureByCode.get(texKeyOf(materialName(unit0) ?? unit0.id ?? '')) ?? null) : null;
@@ -608,19 +597,6 @@ export async function buildTileObjects(
       ? Math.max((m?.alphaCutoff as number) ?? 0, 0.01)
       : 0;
 
-    let initialInvScale: [number, number, number] | undefined;
-    if (options.tileAnchor) {
-      const tileMerc = mercatorFromLngLat(
-        options.tileAnchor.lon,
-        options.tileAnchor.lat,
-        options.tileAnchor.height
-      );
-      const sEast = tileMerc.meterInMercatorEast ?? tileMerc.meterInMercator;
-      const sNorth = tileMerc.meterInMercatorNorth ?? tileMerc.meterInMercator;
-      const sUp = tileMerc.meterInMercatorUp ?? sEast;
-      initialInvScale = [1.0 / sEast, 1.0 / sNorth, 1.0 / sUp];
-    }
-
     const mat = createStyledMaterial({
       uniforms,
       map,
@@ -631,15 +607,13 @@ export async function buildTileObjects(
       roughness: isWater && !map ? 0.12 : roughness,
       alphaTest,
       atlas: hasAtlasRect && !!map,
-      // uv 第三分量（custom0）：几何带了这条流，材质才走官方的「按 z 决定采样」分支
       texCoordZ: hasTexCoordZ && !!map,
       secMap,
-      // 图层 / 数据集的档位；undefined 时 createStyledMaterial 自己回落到模块级默认
       materialQuality: options.materialQuality,
       colorPipeline: options.colorPipeline,
       bakeMercator: hasMercator || options.bakeMercator,
-      tilePivot: options.tileCenter ? new THREE.Vector3(options.tileCenter.x, options.tileCenter.y, options.tileCenter.z) : undefined,
-      invTileScale: initialInvScale ? new THREE.Vector3(...initialInvScale) : undefined,
+      tilePivot,
+      invTileScale: tileInvScale,
     });
     if (isWater && !map && options.water) {
       // 给自定义扩展留的钩子：用户想自己写水面 shader 时，靠这个标记找水面网格
@@ -715,6 +689,26 @@ export async function buildTileObjects(
     return geometry;
   };
 
+  const attachObject = (
+    obj: THREE.Object3D,
+    prim: (typeof assembled.primitives)[number],
+    geoRef: GeoPackageEntry | null,
+    matrix: THREE.Matrix4 | null,
+    countMesh = true
+  ): void => {
+    // 用 decompose 写回 position/quaternion/scale（matrix.copy + matrixAutoUpdate=false 会被 updateMatrixWorld 覆盖）
+    if (matrix && !matrix.equals(IDENTITY)) matrix.decompose(obj.position, obj.quaternion, obj.scale);
+    obj.userData.skeletonName = prim.skeletonName;
+    if (countMesh) {
+      obj.userData.geoRef = geoRef;
+      obj.userData.tileRef = tile;
+      obj.userData.primitiveType = prim.primitiveType;
+      stats.meshes++;
+    }
+    group.add(obj);
+    objects.push(obj);
+  };
+
   let _primIndex = 0;
   for (const prim of assembled.primitives) {
     // 每 8 个图元问一次预算：解交错 + 合批是同步重活，切在这里能把一次长冻结摊开
@@ -722,14 +716,6 @@ export async function buildTileObjects(
     const geometry = packPrimitive(prim);
     const geoRef = tile.geoPackage[prim.geoNames[0]] ?? null;
     const vp = geoRef?.vertexPackage;
-    const hasMercator = !!prim.attributes.aMercatorOffset;
-    const material = makeMaterial(
-      prim.passNames[0],
-      !!prim.attributes.aAtlasRect,
-      !!prim.attributes.aTexCoordZ,
-      minVertexAlpha(prim.attributes.aColor),
-      hasMercator
-    );
     const matrix =
       prim.matrix && prim.matrix.length === 16 ? new THREE.Matrix4().fromArray(prim.matrix) : null;
 
@@ -740,103 +726,60 @@ export async function buildTileObjects(
       lines.renderOrder = EDGE_LINES_RENDER_ORDER;
       lines.raycast = () => {};
       lines.userData.isEdgeLines = true;
-      lines.userData.skeletonName = prim.skeletonName;
-      if (matrix && !matrix.equals(IDENTITY)) {
-        matrix.decompose(lines.position, lines.quaternion, lines.scale);
-      }
-      group.add(lines);
-      objects.push(lines);
       group.userData.hasNativeEdges = true;
+      attachObject(lines, prim, geoRef, matrix, false);
       continue;
     }
 
     // 实体线段 / 折线几何（2=线段，3=折线，如 3D-pipe 管线）：实体几何，默认可见并取材质色
     if (prim.primitiveType === 2 || prim.primitiveType === 3) {
-      const entry = materialList.find((e) => materialName(unwrapMaterial(e)) === prim.passNames[0]);
-      const m = unwrapMaterial(entry);
+      const m = prim.passNames[0] !== undefined ? materialByCode.get(prim.passNames[0])?.def : undefined;
       const diff = m?.diffuse;
-      const lineColor = diff
-        ? new THREE.Color(diff.r ?? 1, diff.g ?? 1, diff.b ?? 1)
-        : new THREE.Color(0xffffff);
+      const lineColor = diff ? new THREE.Color(diff.r ?? 1, diff.g ?? 1, diff.b ?? 1) : new THREE.Color(0xffffff);
       const hasVertColor = !!geometry.getAttribute('aColor') || !!geometry.getAttribute('color');
-      if (hasVertColor && !geometry.getAttribute('color')) {
-        geometry.setAttribute('color', geometry.getAttribute('aColor')!);
-      }
+      if (hasVertColor && !geometry.getAttribute('color')) geometry.setAttribute('color', geometry.getAttribute('aColor')!);
       const lineMaterial = new THREE.LineBasicMaterial({
         color: lineColor,
         vertexColors: hasVertColor,
         transparent: diff?.a !== undefined && diff.a < 1,
         opacity: diff?.a ?? 1,
       });
-      const lines = prim.primitiveType === 3
-        ? new THREE.Line(geometry, lineMaterial)
-        : new THREE.LineSegments(geometry, lineMaterial);
+      const lines = prim.primitiveType === 3 ? new THREE.Line(geometry, lineMaterial) : new THREE.LineSegments(geometry, lineMaterial);
       lines.visible = true;
-      lines.userData.skeletonName = prim.skeletonName;
-      lines.userData.geoRef = geoRef;
-      lines.userData.tileRef = tile;
-      lines.userData.primitiveType = prim.primitiveType;
-      if (matrix && !matrix.equals(IDENTITY)) {
-        matrix.decompose(lines.position, lines.quaternion, lines.scale);
-      }
-      group.add(lines);
-      objects.push(lines);
-      stats.meshes++;
+      attachObject(lines, prim, geoRef, matrix);
       continue;
     }
 
-    // 点云包：顶点即点，按 THREE.Points 渲染。索引只是点序号，直接走 drawRange。
-    if (isPointPrimitive(prim.primitiveType)) {
-      // 高斯泼溅：带 gsScale / gsRotation 的点云包不画点，画各向异性的高斯片。
-      // 这两条流的量化格式见 core/GaussianSplat.ts 的头部（从官方 worker 读出来的）。
+    // 点云包 / 高斯泼溅：按 THREE.Points 或 InstancedMesh（3DGS）渲染
+    if (prim.primitiveType === POINT_PRIMITIVE) {
       const splat = vp ? buildSplatGeometry(prim, vp) : null;
       if (splat) {
-        // 用 InstancedMesh 而不是裸 Mesh：它会正确设置 instanceCount 与
-        // `_maxInstanceCount`，后者缺失时 three 会算出 NaN 个实例、一个像素都不画。
-        // instanceMatrix 我们不用（位置全在 iCenter 里），但**不能**把 raycast 关掉：
-        // 拾取结果的精确命中点要靠它，关掉就只能退回原点那个 2×2 方块的包围盒。
+        // 用 InstancedMesh 设置 instanceCount/_maxInstanceCount；保留 raycast 供精确命中点计算
         const mesh = new THREE.InstancedMesh(splat.geo, getSplatMaterial(), splat.geo.instanceCount);
         mesh.raycast = splatRaycast;
         mesh.frustumCulled = false;
         mesh.renderOrder = POINT_SPLAT_RENDER_ORDER;
-        // LOD 判据要用「这块瓦片的高斯有多大」，见 core/SplatLod.ts。
-        // 多骨架取最大值：宁可判得更细，也别停在稀的粗层。
         if (splat.sigma > 0) stats.splatSigma = Math.max(stats.splatSigma ?? 0, splat.sigma);
         stats.splatCount = (stats.splatCount ?? 0) + splat.geo.instanceCount;
-        // 与点云同样打标记：卸载 / 拾取 / 样式链路靠它放行
         mesh.userData.isPointCloud = true;
         mesh.userData.isGaussianSplat = true;
-        mesh.userData.skeletonName = prim.skeletonName;
-        mesh.userData.geoRef = geoRef;
-        mesh.userData.tileRef = tile;
-        mesh.userData.primitiveType = prim.primitiveType;
-        if (matrix && !matrix.equals(IDENTITY)) {
-          matrix.decompose(mesh.position, mesh.quaternion, mesh.scale);
-        }
-        group.add(mesh);
-        objects.push(mesh);
-        stats.meshes++;
+        attachObject(mesh, prim, geoRef, matrix);
         continue;
       }
-      // PointsMaterial 的顶点色读内置 'color' 槽位，与 aColor 共享同一份 buffer
-      if (!geometry.getAttribute('color')) {
-        geometry.setAttribute('color', geometry.getAttribute('aColor')!);
-      }
+      if (!geometry.getAttribute('color')) geometry.setAttribute('color', geometry.getAttribute('aColor')!);
       const points = new THREE.Points(geometry, getPointCloudMaterial());
-      // 点云不是 Mesh：viewer 的样式 / 拾取 / 卸载链路都靠这个标记放行
       points.userData.isPointCloud = true;
-      points.userData.skeletonName = prim.skeletonName;
-      points.userData.geoRef = geoRef;
-      points.userData.tileRef = tile;
-      points.userData.primitiveType = prim.primitiveType;
-      if (matrix && !matrix.equals(IDENTITY)) {
-        matrix.decompose(points.position, points.quaternion, points.scale);
-      }
-      group.add(points);
-      objects.push(points);
-      stats.meshes++;
+      attachObject(points, prim, geoRef, matrix);
       continue;
     }
+
+    const material = makeMaterial(
+      prim.passNames[0],
+      !!prim.attributes.aAtlasRect,
+      !!prim.attributes.aTexCoordZ,
+      minVertexAlpha(prim.attributes.aColor),
+      !!prim.attributes.aMercatorOffset
+    );
 
     let object: THREE.Mesh | THREE.InstancedMesh;
     const instanced =
@@ -847,9 +790,6 @@ export async function buildTileObjects(
       (vp.instanceCount ?? 0) > 0;
 
     if (instanced && vp!) {
-      // 逐实例的两条属性：
-      //   aInstanceBatchId —— 单体控制位，着色器靠它查状态纹理（改色 / 隐藏 / 抬高）
-      //   aInstanceIndex   —— 实例序号，拾取时编码进颜色，CPU 侧再映射回 SMID
       if (!geometry.getAttribute('aInstanceBatchId')) {
         const ids = vp!.instanceBatchIds;
         const batchIds =
@@ -868,10 +808,7 @@ export async function buildTileObjects(
       const f32 = new Float32Array(vp!.instanceBuffer!.buffer, vp!.instanceBuffer!.byteOffset, vp!.instanceCount * stride);
       for (let i = 0; i < vp!.instanceCount; i++) {
         const o = i * stride;
-        // S3M 实例矩阵按 3x4 仿射矩阵（行主序）连续存储 12 个 float（Row3 隐式补齐），
-        // 后续紧随 4 个 float 的 RGBA 颜色（stride >= 16）及可选 uint32 的 SMID（stride == 17）。
-        // 若用 fromArray 直接按列主序填充 Matrix4，会将平移分量塞进底部的投影行 (w)，
-        // 造成严重的透视奇点畸变（所有顶点拉扯成放射状尖锥）。
+        // S3M 实例矩阵按 3x4 行主序连续存储 12 float（Row3 隐式补齐），后续为 RGBA 颜色
         m4.set(
           f32[o + 0], f32[o + 1], f32[o + 2], f32[o + 3],
           f32[o + 4], f32[o + 5], f32[o + 6], f32[o + 7],
@@ -880,9 +817,7 @@ export async function buildTileObjects(
         );
         instancedMesh.setMatrixAt(i, m4);
         if (stride >= 16) {
-          const r = f32[o + 12];
-          const g = f32[o + 13];
-          const b = f32[o + 14];
+          const r = f32[o + 12], g = f32[o + 13], b = f32[o + 14];
           if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
             color.setRGB(r, g, b);
             instancedMesh.setColorAt(i, color);
@@ -897,48 +832,23 @@ export async function buildTileObjects(
       object = new THREE.Mesh(geometry, material);
     }
 
-    // 用 decompose 写回 position/quaternion/scale，而不是 matrix.copy + matrixAutoUpdate=false。
-    // 后者在 three 的 updateMatrixWorld 链路里会被重算成单位矩阵，结果就是模型偏移几百米。
-    if (matrix && !matrix.equals(IDENTITY)) {
-      matrix.decompose(object.position, object.quaternion, object.scale);
-    }
-
-    object.userData.skeletonName = prim.skeletonName;
-    object.userData.geoRef = geoRef;
-    object.userData.tileRef = tile;
-    object.userData.primitiveType = prim.primitiveType;
-    // 水面标记跟着材质走（自定义水面 shader 靠它识别水面网格）
-    if ((material as { userData?: { s3mWater?: boolean } })?.userData?.s3mWater) {
-      object.userData.s3mWater = true;
-    }
-    // 绘制顺序 = 文件材质顺序（见 materialIndexOf 的说明）。只在拿到了序号时钉，
-    // 拿不到就保持 three 的默认 0，不影响其他数据。
-    // 透明材质例外：共面定序解决的是「不透明面深度相等谁赢」，而透明物体的正确
-    // 顺序是「远 → 近」，钉成材质序号反而会把近处玻璃画在远处之前。
+    if ((material as { userData?: { s3mWater?: boolean } })?.userData?.s3mWater) object.userData.s3mWater = true;
     const matIdx = materialIndexOf(prim.passNames[0]);
-    if (matIdx >= 0 && !material.transparent) {
-      object.renderOrder = Math.min(matIdx, MAX_MATERIAL_RENDER_ORDER);
-    }
+    if (matIdx >= 0 && !material.transparent) object.renderOrder = Math.min(matIdx, MAX_MATERIAL_RENDER_ORDER);
     if (prim.batchedFrom != null && prim.batchedFrom > 1) {
       object.userData.isBatched = true;
       object.userData.batchedCount = prim.batchedFrom;
-      // 合并产物按 batchId 反查 geoRef（拾取用）：原实现在合并时顺手建，这里从 geoNames 重建
       const geoByBatchId = new Map<number, GeoPackageEntry>();
       for (const gname of prim.geoNames) {
         const g = tile.geoPackage[gname];
         if (!g?.pickInfo) continue;
         for (const entry of Object.values(g.pickInfo)) {
-          if (typeof entry.batchId === 'number' && entry.batchId >= 0) {
-            geoByBatchId.set(entry.batchId, g);
-          }
+          if (typeof entry.batchId === 'number' && entry.batchId >= 0) geoByBatchId.set(entry.batchId, g);
         }
       }
       if (geoByBatchId.size > 0) object.userData.geoByBatchId = geoByBatchId;
     }
-    group.add(object);
-    objects.push(object);
-
-    stats.meshes++;
+    attachObject(object, prim, geoRef, matrix);
     if (prim.primitiveType === 4) stats.triangles += prim.indexCount / 3;
   }
 

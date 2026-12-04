@@ -22,6 +22,7 @@ import type {
 } from './types.js';
 import { applyCustomAttributeSemantics } from './CustomAttributes.js';
 import { bakeMercatorOffsets, type TileAnchorLike, type TileCenterLike } from './BakeMercator.js';
+import { isIdentity4 } from './BinaryReader.js';
 
 /**
  * S3M 规范里 `DrawPrimitiveType` 的两个特殊值（原住 GeometryBuilder，随组装层
@@ -46,30 +47,15 @@ export interface PlainAttribute {
   normalized: boolean;
 }
 
-function typedArray(dtype: AttrDType, buffer: ArrayBufferLike): Float32Array | Uint8Array | Uint16Array | Uint32Array {
-  switch (dtype) {
-    case 'u8':
-      return new Uint8Array(buffer);
-    case 'u16':
-      return new Uint16Array(buffer);
-    case 'u32':
-      return new Uint32Array(buffer);
-    default:
-      return new Float32Array(buffer);
-  }
-}
+const TYPED_ARRAY = {
+  u8: Uint8Array,
+  u16: Uint16Array,
+  u32: Uint32Array,
+  f32: Float32Array,
+} as const;
 
-function typedArrayOf(dtype: AttrDType, length: number): Float32Array | Uint8Array | Uint16Array | Uint32Array {
-  switch (dtype) {
-    case 'u8':
-      return new Uint8Array(length);
-    case 'u16':
-      return new Uint16Array(length);
-    case 'u32':
-      return new Uint32Array(length);
-    default:
-      return new Float32Array(length);
-  }
+function plainF32(src: number | Float32Array, components: number): PlainAttribute {
+  return { array: typeof src === 'number' ? new Float32Array(src) : src, components, normalized: false };
 }
 
 /** 非交错整段铺开 / 交错逐元素抽取（原 toBufferAttribute 的数据部分） */
@@ -81,14 +67,14 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
   const actualStride = stride ?? itemBytes;
   const actualOffset = offsetInBytes ?? 0;
   const normalized = dtype === 'u8';
+  const Ctor = TYPED_ARRAY[dtype] ?? Float32Array;
 
   if (actualStride === itemBytes && actualOffset === 0) {
-    const view = typedArray(dtype, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
-    return { array: view, components, normalized };
+    return { array: new Ctor(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)), components, normalized };
   }
 
   const count = Math.floor(data.byteLength / actualStride);
-  const out = typedArrayOf(dtype, count * components);
+  const out = new Ctor(count * components);
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   for (let i = 0; i < count; i++) {
     const base = i * actualStride + actualOffset;
@@ -313,6 +299,7 @@ export interface AssembleOptions {
 interface Candidate {
   attrs: PrimitiveAttributes;
   index: Uint16Array | Uint32Array | null;
+  pack: IndexPackage;
   vertexCount: number;
   indexCount: number;
   name: string;
@@ -327,17 +314,6 @@ const POINT_PRIMITIVE_TYPE = POINT_PRIMITIVE;
 
 function isLinePrimitive(primitiveType: number): boolean {
   return LINE_PRIMITIVES.includes(primitiveType);
-}
-
-/** 列主序 mat4 是否为单位阵（等价 THREE.Matrix4.equals(IDENTITY)） */
-function isIdentity(m: number[] | null): boolean {
-  if (!m) return true;
-  return (
-    m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
-    m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
-    m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
-    m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1
-  );
 }
 
 /** 列主序 mat4 变换点（仿射，忽略投影行——与 applyMatrix4 对点一致） */
@@ -361,13 +337,7 @@ function normalMatrixOf(m: number[]): Float32Array {
   const G = b * f - c * e, H = -(a * f - c * d), I = a * e - b * d;
   const det = a * A + b * B + c * C || 1e-12;
   // 逆转置 = inv 上 3x3 的转置；inv 的元素 = cofactor / det（行主序），转置后回列主序
-  const inv = [A / det, B / det, C / det, D / det, E / det, F / det, G / det, H / det, I / det];
-  // 转置回列主序布局：n[0..2] 是第一列
-  const n = new Float32Array(9);
-  n[0] = inv[0]; n[1] = inv[3]; n[2] = inv[6];
-  n[3] = inv[1]; n[4] = inv[4]; n[5] = inv[7];
-  n[6] = inv[2]; n[7] = inv[5]; n[8] = inv[8];
-  return n;
+  return new Float32Array([A / det, D / det, G / det, B / det, E / det, H / det, C / det, F / det, I / det]);
 }
 
 /** 逆转置 3x3 变换法线并归一化 */
@@ -381,6 +351,31 @@ function xformNormal(n: Float32Array, x: number, y: number, z: number, out: numb
   out[2] /= len;
 }
 
+function copyAttrBlock(
+  dstAttr: PlainAttribute | null,
+  srcAttr: PlainAttribute | undefined,
+  vOff: number,
+  vCount: number,
+  fallback?: number
+): void {
+  if (!dstAttr) return;
+  const comps = dstAttr.components;
+  const dst = dstAttr.array as Float32Array;
+  const base = vOff * comps;
+  const count = vCount * comps;
+  const src = srcAttr?.array;
+  if (!src) {
+    if (fallback !== undefined) dst.fill(fallback, base, base + count);
+    return;
+  }
+  if (src.length >= count) {
+    dst.set(src.length === count ? src : src.subarray(0, count), base);
+  } else {
+    dst.set(src, base);
+    if (fallback !== undefined) dst.fill(fallback, base + src.length, base + count);
+  }
+}
+
 /**
  * 合并同材质候选（等价 GeometryBuilder.mergeBatchGeometries 的数据部分）。
  * 矩阵变换烘进顶点；合出的 primitive 自身 matrix 为 null。
@@ -388,11 +383,7 @@ function xformNormal(n: Float32Array, x: number, y: number, z: number, out: numb
 function mergeCandidates(candidates: Candidate[]): PrimitiveData {
   let totalVertices = 0;
   let totalIndices = 0;
-  let hasNormal = false;
-  let hasUv = false;
-  let hasUv1 = false;
-  let hasAtlas = false;
-  let hasTexZ = false;
+  let hasNormal = false, hasUv = false, hasUv1 = false, hasAtlas = false, hasTexZ = false;
 
   for (const c of candidates) {
     totalVertices += c.vertexCount;
@@ -404,16 +395,16 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
     if (c.attrs.aTexCoordZ) hasTexZ = true;
   }
 
-  const mergedPos: PlainAttribute = { array: new Float32Array(totalVertices * 3), components: 3, normalized: false };
-  const mergedNorm = hasNormal ? { array: new Float32Array(totalVertices * 3), components: 3, normalized: false } : null;
-  const mergedUv = hasUv ? { array: new Float32Array(totalVertices * 2), components: 2, normalized: false } : null;
-  const mergedUv1 = hasUv1 ? { array: new Float32Array(totalVertices * 2), components: 2, normalized: false } : null;
-  const mergedColor: PlainAttribute = { array: new Float32Array(totalVertices * 4), components: 4, normalized: false };
-  const mergedBatchId: PlainAttribute = { array: new Float32Array(totalVertices), components: 1, normalized: false };
-  const mergedRect0 = hasAtlas ? { array: new Float32Array(totalVertices * 4), components: 4, normalized: false } : null;
-  const mergedRect1 = hasAtlas ? { array: new Float32Array(totalVertices * 4), components: 4, normalized: false } : null;
-  const mergedSecUv = hasAtlas ? { array: new Float32Array(totalVertices * 2), components: 2, normalized: false } : null;
-  const mergedTexZ = hasTexZ ? { array: new Float32Array(totalVertices), components: 1, normalized: false } : null;
+  const mergedPos = plainF32(totalVertices * 3, 3);
+  const mergedNorm = hasNormal ? plainF32(totalVertices * 3, 3) : null;
+  const mergedUv = hasUv ? plainF32(totalVertices * 2, 2) : null;
+  const mergedUv1 = hasUv1 ? plainF32(totalVertices * 2, 2) : null;
+  const mergedColor = plainF32(totalVertices * 4, 4);
+  const mergedBatchId = plainF32(totalVertices, 1);
+  const mergedRect0 = hasAtlas ? plainF32(totalVertices * 4, 4) : null;
+  const mergedRect1 = hasAtlas ? plainF32(totalVertices * 4, 4) : null;
+  const mergedSecUv = hasAtlas ? plainF32(totalVertices * 2, 2) : null;
+  const mergedTexZ = hasTexZ ? plainF32(totalVertices, 1) : null;
   const mergedIndices = (totalVertices > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices)) as Uint16Array | Uint32Array;
 
   const tmp = [0, 0, 0];
@@ -421,114 +412,52 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
   let indexOffset = 0;
 
   for (const c of candidates) {
-    const { attrs } = c;
-    const vCount = c.vertexCount;
-    const m = isIdentity(c.matrix) ? null : c.matrix;
+    const { attrs, vertexCount: vCount } = c;
+    const m = isIdentity4(c.matrix) ? null : c.matrix;
     const nrm = m && mergedNorm ? normalMatrixOf(m) : null;
-    const posArr = attrs.position.array;
-    const normArr = attrs.normal?.array;
-    const uvArr = attrs.uv?.array;
-    const uv1Arr = attrs.uv1?.array;
-    const tzArr = attrs.aTexCoordZ?.array;
-    const tzOut = mergedTexZ?.array as Float32Array | undefined;
-    const colArr = attrs.aColor.array;
-    const bArr = attrs.aBatchId.array;
-    const posOut = mergedPos.array as Float32Array;
-    const normOut = mergedNorm?.array as Float32Array | undefined;
-    const uvOut = mergedUv?.array as Float32Array | undefined;
-    const uv1Out = mergedUv1?.array as Float32Array | undefined;
-    const colOut = mergedColor.array as Float32Array;
-    const bOut = mergedBatchId.array as Float32Array;
 
-    for (let i = 0; i < vCount; i++) {
-      const dst = vertexOffset + i;
-      // position
-      if (m) {
-        xformPoint(m, posArr[i * 3], posArr[i * 3 + 1], posArr[i * 3 + 2], tmp);
-        posOut[dst * 3] = tmp[0];
-        posOut[dst * 3 + 1] = tmp[1];
-        posOut[dst * 3 + 2] = tmp[2];
-      } else {
-        posOut[dst * 3] = posArr[i * 3];
-        posOut[dst * 3 + 1] = posArr[i * 3 + 1];
-        posOut[dst * 3 + 2] = posArr[i * 3 + 2];
-      }
-      // normal
-      if (normOut) {
-        if (normArr && nrm) {
-          xformNormal(nrm, normArr[i * 3], normArr[i * 3 + 1], normArr[i * 3 + 2], tmp);
-          normOut[dst * 3] = tmp[0];
-          normOut[dst * 3 + 1] = tmp[1];
-          normOut[dst * 3 + 2] = tmp[2];
-        } else if (normArr) {
-          normOut[dst * 3] = normArr[i * 3];
-          normOut[dst * 3 + 1] = normArr[i * 3 + 1];
-          normOut[dst * 3 + 2] = normArr[i * 3 + 2];
-        }
-      }
-      // uv / uv1
-      if (uvOut && uvArr) {
-        uvOut[dst * 2] = uvArr[i * 2];
-        uvOut[dst * 2 + 1] = uvArr[i * 2 + 1];
-      }
-      if (uv1Out && uv1Arr) {
-        uv1Out[dst * 2] = uv1Arr[i * 2];
-        uv1Out[dst * 2 + 1] = uv1Arr[i * 2 + 1];
-      }
-      // aTexCoordZ（uv 第三分量）：缺这条流的候选补 0 = 单位变换
-      if (tzOut) tzOut[dst] = tzArr ? tzArr[i]! : 0;
-      // aColor（RGBA：alpha 是 4421 这类「材质不透明、顶点半透明」的唯一来源）
-      if (colArr) {
-        colOut[dst * 4] = colArr[i * 4];
-        colOut[dst * 4 + 1] = colArr[i * 4 + 1];
-        colOut[dst * 4 + 2] = colArr[i * 4 + 2];
-        colOut[dst * 4 + 3] = colArr[i * 4 + 3] ?? 1;
-      } else {
-        colOut[dst * 4] = 1;
-        colOut[dst * 4 + 1] = 1;
-        colOut[dst * 4 + 2] = 1;
-        colOut[dst * 4 + 3] = 1;
-      }
-      // aBatchId
-      bOut[dst] = bArr ? bArr[i] : -1;
-    }
-
-    // 图集矩形（缺失补 0，等价原 copyAttr 的 fallback）
-    if (mergedRect0) {
-      const r0 = attrs.aAtlasRect?.array;
-      const r1 = attrs.aAtlasRect1?.array;
-      const su = attrs.aSecUv?.array;
-      const r0Out = mergedRect0.array as Float32Array;
-      const r1Out = mergedRect1!.array as Float32Array;
-      const suOut = mergedSecUv!.array as Float32Array;
+    if (m) {
+      const posArr = attrs.position.array;
+      const posOut = mergedPos.array as Float32Array;
       for (let i = 0; i < vCount; i++) {
-        const dst = (vertexOffset + i) * 4;
-        for (let k = 0; k < 4; k++) {
-          r0Out[dst + k] = r0 ? r0[i * 4 + k] ?? 0 : 0;
-          r1Out[dst + k] = r1 ? r1[i * 4 + k] ?? 0 : 0;
-        }
-        suOut[(vertexOffset + i) * 2] = su ? su[i * 2] ?? 0 : 0;
-        suOut[(vertexOffset + i) * 2 + 1] = su ? su[i * 2 + 1] ?? 0 : 0;
+        xformPoint(m, posArr[i * 3], posArr[i * 3 + 1], posArr[i * 3 + 2], tmp);
+        const o = (vertexOffset + i) * 3;
+        posOut[o] = tmp[0]; posOut[o + 1] = tmp[1]; posOut[o + 2] = tmp[2];
       }
+    } else {
+      copyAttrBlock(mergedPos, attrs.position, vertexOffset, vCount);
     }
+
+    if (nrm && attrs.normal && mergedNorm) {
+      const normArr = attrs.normal.array;
+      const normOut = mergedNorm.array as Float32Array;
+      for (let i = 0; i < vCount; i++) {
+        xformNormal(nrm, normArr[i * 3], normArr[i * 3 + 1], normArr[i * 3 + 2], tmp);
+        const o = (vertexOffset + i) * 3;
+        normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
+      }
+    } else {
+      copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
+    }
+
+    copyAttrBlock(mergedUv, attrs.uv, vertexOffset, vCount);
+    copyAttrBlock(mergedUv1, attrs.uv1, vertexOffset, vCount);
+    copyAttrBlock(mergedTexZ, attrs.aTexCoordZ, vertexOffset, vCount);
+    copyAttrBlock(mergedColor, attrs.aColor, vertexOffset, vCount, 1);
+    copyAttrBlock(mergedBatchId, attrs.aBatchId, vertexOffset, vCount, -1);
+    copyAttrBlock(mergedRect0, attrs.aAtlasRect, vertexOffset, vCount);
+    copyAttrBlock(mergedRect1, attrs.aAtlasRect1, vertexOffset, vCount);
+    copyAttrBlock(mergedSecUv, attrs.aSecUv, vertexOffset, vCount);
 
     // index（偏移累加；无索引按序号）
-    if (c.index) {
-      for (let k = 0; k < c.indexCount; k++) {
-        mergedIndices[indexOffset + k] = c.index[k] + vertexOffset;
-      }
-      indexOffset += c.indexCount;
-    } else {
-      for (let k = 0; k < vCount; k++) {
-        mergedIndices[indexOffset + k] = k + vertexOffset;
-      }
-      indexOffset += vCount;
+    const idxLen = c.index ? c.indexCount : vCount;
+    for (let k = 0; k < idxLen; k++) {
+      mergedIndices[indexOffset + k] = (c.index ? c.index[k] : k) + vertexOffset;
     }
-
+    indexOffset += idxLen;
     vertexOffset += vCount;
   }
 
-  const bounds = computeBounds(mergedPos.array, totalVertices);
   return {
     skeletonName: candidates[0].name,
     geoNames: candidates.map((c) => c.name),
@@ -550,7 +479,7 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
       aTexCoordZ: mergedTexZ ?? undefined,
     },
     index: mergedIndices,
-    bounds,
+    bounds: computeBounds(mergedPos.array, totalVertices),
     batchedFrom: candidates.length,
   };
 }
@@ -583,8 +512,8 @@ function assembleSkeleton(
   const vertexCount = vp.verticesCount || 0;
   const attrs: PrimitiveAttributes = {
     position: deinterleave(positionAttr),
-    aColor: { array: new Float32Array(0), components: 4, normalized: false },
-    aBatchId: { array: new Float32Array(0), components: 1, normalized: false },
+    aColor: plainF32(0, 4),
+    aBatchId: plainF32(0, 1),
   };
   let colorAttr: VertexAttribute | null = null;
   let batchAttr: VertexAttribute | null = null;
@@ -594,18 +523,14 @@ function assembleSkeleton(
   let texCoordZData: PlainAttribute | null = null;
 
   for (const attr of vp.vertexAttributes) {
-    if (attr.divisor !== undefined) continue; // 实例属性不进顶点流
-    if (attr.semantic === 'position') continue;
+    if (attr.divisor !== undefined || attr.semantic === 'position') continue; // 实例属性不进顶点流
     if (attr.semantic === 'color') colorAttr = attr;
     else if (attr.semantic === 'batchId') batchAttr = attr;
     else if (attr.semantic === 'normal') normalData = deinterleave(attr);
     else if (attr.semantic === 'uv') uvData = deinterleave(attr);
     else if (attr.semantic === 'uv2') uv1Data = deinterleave(attr);
-    // uv 第三分量（官方 aTextureCoordMatrix）：决定「这张贴图用不用、
-    // 用图集的哪个子区域、按 2 的几次幂缩放」。语义见 core/TexCoordZ.ts。
-    // 注意：按语义查槽（找 TextureCoordMatrix），不要固定取 custom0；
-    // 绝对不能把 VertexWeight（高度值）等其它语义属性当成贴图矩阵；
-    // 若全为哨兵（-99999）则视为无第三分量，跳过采样/图集选择逻辑。
+    // uv 第三分量（官方 aTextureCoordMatrix）：按语义查槽，避免把 VertexWeight 当贴图矩阵；
+    // 全为哨兵（-99999）则视为无第三分量（语义见 core/TexCoordZ.ts）。
     else if (
       (attr.semantic === 'TextureCoordMatrix' ||
         attr.semantic === 'aTextureCoordMatrix' ||
@@ -613,24 +538,14 @@ function assembleSkeleton(
       (attr.components ?? 1) >= 1
     ) {
       const plain = deinterleave(attr);
-      const arr = plain.array as Float32Array;
-      let hasValid = false;
-      for (let i = 0; i < arr.length; i++) {
-        if (arr[i]! >= -99900) {
-          hasValid = true;
-          break;
-        }
-      }
-      if (hasValid) {
-        texCoordZData = plain;
-      }
+      if ((plain.array as Float32Array).some((v) => v >= -99900)) texCoordZData = plain;
     }
   }
 
-  attrs.aColor = { array: colorData(colorAttr, vertexCount), components: 4, normalized: false };
+  attrs.aColor = plainF32(colorData(colorAttr, vertexCount), 4);
   attrs.aBatchId = batchAttr
     ? { array: deinterleave(batchAttr).array, components: 1, normalized: false }
-    : { array: new Float32Array(vertexCount).fill(-1), components: 1, normalized: false };
+    : plainF32(new Float32Array(vertexCount).fill(-1), 1);
   if (normalData) attrs.normal = normalData;
   if (uvData) attrs.uv = uvData;
   if (uv1Data) attrs.uv1 = uv1Data;
@@ -639,13 +554,13 @@ function assembleSkeleton(
   // S3MBLOCK 图集：逐顶点带子区域矩形；烘焙图用第二套 UV（aSecUv）
   const rects = tile.atlasRects?.[name];
   if (rects) {
-    attrs.aAtlasRect = { array: rects.uv ?? new Float32Array(vertexCount * 4), components: 4, normalized: false };
+    attrs.aAtlasRect = plainF32(rects.uv ?? vertexCount * 4, 4);
     if (rects.uv2 && uv1Data) {
-      attrs.aAtlasRect1 = { array: rects.uv2, components: 4, normalized: false };
-      attrs.aSecUv = { array: uv1Data.array, components: uv1Data.components, normalized: uv1Data.normalized };
+      attrs.aAtlasRect1 = plainF32(rects.uv2, 4);
+      attrs.aSecUv = { ...uv1Data };
     } else {
-      attrs.aAtlasRect1 = { array: new Float32Array(vertexCount * 4), components: 4, normalized: false };
-      attrs.aSecUv = attrs.uv ?? { array: new Float32Array(vertexCount * 2), components: 2, normalized: false };
+      attrs.aAtlasRect1 = plainF32(vertexCount * 4, 4);
+      attrs.aSecUv = attrs.uv ?? plainF32(vertexCount * 2, 2);
     }
   }
 
@@ -677,18 +592,15 @@ function primitiveOf(
   geo: GeoPackageEntry,
   asm: SkeletonAsm,
   pack: IndexPackage,
-  matrix: number[] | null
+  matrix: number[] | null,
+  preIndex?: Uint16Array | Uint32Array | null
 ): PrimitiveData {
   const vertexCount = geo.vertexPackage.verticesCount || 0;
-  const index = indexData(pack);
+  const index = preIndex !== undefined ? preIndex : indexData(pack);
   const attrs: PrimitiveAttributes = { ...asm.attrs };
   // 数据没带法线的三角网格：必须按索引后的连续顶点算，否则法线朝向错乱甚至 NaN 死黑面
   if (!isLinePrimitive(pack.primitiveType) && pack.primitiveType !== POINT_PRIMITIVE_TYPE && !attrs.normal) {
-    attrs.normal = {
-      array: computeVertexNormals(attrs.position.array, index, vertexCount),
-      components: 3,
-      normalized: false,
-    };
+    attrs.normal = plainF32(computeVertexNormals(attrs.position.array, index, vertexCount), 3);
   }
   return {
     skeletonName,
@@ -830,6 +742,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
       group({
         attrs: asm.attrs,
         index: indexData(pack),
+        pack,
         vertexCount: geo.vertexPackage.verticesCount || 0,
         indexCount: pack.indexCount || 0,
         name,
@@ -878,14 +791,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
       stats.originalMeshes = (stats.originalMeshes ?? 0) + list.length;
       if (list.length === 1) {
         const c = list[0];
-        emit(primitiveOf(c.name, c.name, c.geo, { attrs: c.attrs, packs: [], instanced: false }, {
-          indexCount: c.indexCount,
-          indexType: 0,
-          useIndex: 1,
-          primitiveType: c.primitiveType,
-          indices: c.index ? new Uint8Array(c.index.buffer, c.index.byteOffset, c.index.byteLength) : null,
-          passNames: c.passNames,
-        }, c.matrix));
+        emit(primitiveOf(c.name, c.name, c.geo, { attrs: c.attrs, packs: [], instanced: false }, c.pack, c.matrix, c.index));
       } else {
         emit(mergeCandidates(list));
       }
@@ -923,11 +829,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
         z: p.bounds.sphereCenter[2],
       };
       const offsets = bakeMercatorOffsets(positions, p.vertexCount, options.tileAnchor, center);
-      p.attributes.aMercatorOffset = {
-        array: offsets,
-        components: 3,
-        normalized: false,
-      };
+      p.attributes.aMercatorOffset = plainF32(offsets, 3);
     }
   }
 

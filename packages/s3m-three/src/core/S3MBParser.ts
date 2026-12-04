@@ -9,7 +9,7 @@
  *   2. 修复了官方 v3 非压缩分支把整个 ArrayBuffer（含文件头）当数据流的缺陷。
  *   3. Draco 点云 / MeshOpt 几何压缩都用内联 wasm 解码器还原，与标准骨架同路输出。
  */
-import { BinaryReader } from './BinaryReader.js';
+import { BinaryReader, defaultInflate, pushVertexAttr as pushAttr, safeJson } from './BinaryReader.js';
 import { describeImageSize, isSaneImageSize } from './imageLimits.js';
 import { parseDracoGeometry } from './Draco.js';
 import { parseMeshOptGeometry } from './MeshOpt.js';
@@ -17,7 +17,6 @@ import { applyCustomAttributeSemantics } from './CustomAttributes.js';
 import { isS3M1Buffer, parseS3M1 } from './S3M1Parser.js';
 import type { DegradationKind } from './degradations.js';
 import type {
-  AttrDType,
   BoundingBox,
   GeoPackageEntry,
   Geode,
@@ -59,39 +58,6 @@ export interface ParseOptions {
   vertexAttributeDescript?: unknown;
 }
 
-/** 默认解压：zlib（文件头 78 9C / 78 DA）。浏览器与 Node 18+ 均可用。 */
-async function defaultInflate(bytes: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('[s3m] 当前环境无 DecompressionStream，请通过 options.inflate 注入解压实现');
-  }
-  const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream('deflate'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-function pushAttr(
-  vp: VertexPackage,
-  semantic: string,
-  data: Uint8Array,
-  components: number,
-  stride: number,
-  offset = 0,
-  divisor?: number,
-  dtype: AttrDType = 'f32'
-): VertexAttribute {
-  const attr: VertexAttribute = {
-    semantic,
-    data,
-    components,
-    stride: stride || components * 4,
-    offsetInBytes: offset,
-    divisor,
-    dtype,
-  };
-  vp.attrLocation[semantic] = vp.vertexAttributes.length;
-  vp.vertexAttributes.push(attr);
-  return attr;
-}
-
 function newVertexPackage(): VertexPackage {
   return { vertexAttributes: [], attrLocation: {}, instanceCount: 0, instanceMode: 0, instanceIndex: -1, verticesCount: 0 };
 }
@@ -101,10 +67,7 @@ function newVertexPackage(): VertexPackage {
 function parseGeode(r: BinaryReader): Geode {
   const matrix: number[] = new Array(16);
   for (let i = 0; i < 16; i++) matrix[i] = r.f64();
-  const n = r.u32();
-  const skeletonNames: string[] = [];
-  for (let i = 0; i < n; i++) skeletonNames.push(r.string());
-  return { matrix, skeletonNames };
+  return { matrix, skeletonNames: r.strings(r.u32()) };
 }
 
 function parsePageLOD(r: BinaryReader, version: number): PageLOD {
@@ -290,14 +253,7 @@ function parseStandardSkeleton(r: BinaryReader, vp: VertexPackage, version: numb
   if (version >= 3) {
     const extAttrs = parseVertexAttrExtension(r, vp);
     const descript = r.string();
-    try {
-      vp.customVertexAttribute = descript ? JSON.parse(descript) : undefined;
-    } catch {
-      vp.customVertexAttribute = descript;
-    }
-    if (!vp.customVertexAttribute && options?.vertexAttributeDescript) {
-      vp.customVertexAttribute = options.vertexAttributeDescript;
-    }
+    vp.customVertexAttribute = descript ? safeJson(descript) : options?.vertexAttributeDescript;
     applyCustomAttributeSemantics(vp, extAttrs, options?.vertexAttributeDescript);
     r.align4();
     parseTangent(r);
@@ -347,10 +303,7 @@ function parseIndexPackages(r: BinaryReader, version: number): IndexPackage[] {
       if (!wide && indexCount % 2 !== 0) r.skip(2); // 16 位奇数索引补齐
     }
 
-    const passNames: string[] = [];
-    const passCount = r.u32();
-    for (let j = 0; j < passCount; j++) passNames.push(r.string());
-
+    const passNames = r.strings(r.u32());
     r.align4();
 
     packs.push({ indexCount, indexType, useIndex, primitiveType, indices, passNames });

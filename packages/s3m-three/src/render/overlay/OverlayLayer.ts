@@ -11,6 +11,7 @@
  *   3. 静态对象不进帧循环。200 个静态 glb 挂着不能把地图逼成 60fps。
  */
 import * as THREE from 'three';
+import type { SceneAnchorLike } from '../tilePlacement.js';
 import type {
   OverlayAnchor,
   OverlayBuilder,
@@ -19,17 +20,8 @@ import type {
   OverlaySpec,
 } from './types.js';
 
-/** 宿主锚点：与 `S3MViewer.sceneAnchor` 同形，只取这里用得到的字段 */
-export interface OverlayAnchorLike {
-  x: number;
-  y: number;
-  z: number;
-  altitude?: number;
-  meterInMercator: number;
-  meterInMercatorEast?: number;
-  meterInMercatorNorth?: number;
-  meterInMercatorUp?: number;
-}
+/** 宿主锚点：与 `S3MViewer.sceneAnchor` 同形 */
+export type OverlayAnchorLike = SceneAnchorLike;
 
 /**
  * 底座需要的宿主设施。

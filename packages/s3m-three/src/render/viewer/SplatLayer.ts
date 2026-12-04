@@ -42,10 +42,4 @@ export class SplatLayer {
     this._lastView.copy(view);
     this._sorted = true;
   }
-
-  /** 场景清空 / 换相机后重置，避免拿旧矩阵误判「已排过」 */
-  reset(): void {
-    this._sorted = false;
-    this._lastView.identity();
-  }
 }

@@ -108,6 +108,14 @@ export class GroundManager {
     this._geom = geom;
 
     // ENU 坐标系下，Z 为天（Up），PlaneGeometry 默认在 XY 平面上，正常法线正是 (0, 0, 1)！
+    const groundVert = /* glsl */ `
+      varying vec2 vEnuPos;
+      void main() {
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vEnuPos = worldPos.xy;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `;
     const material = new THREE.ShaderMaterial({
       transparent: true,
       depthTest: true,
@@ -118,19 +126,12 @@ export class GroundManager {
         uGridColor: { value: this.gridColor },
         uOpacity: { value: this.opacity },
         uGridSize: { value: this.gridSize },
-        uMode: { value: this.mode === 'excavate' ? 2 : this.mode === 'translucent' ? 1 : 0 },
+        uMode: { value: 0 },
         uHasExcavation: { value: 0 },
         uExcavationMin: { value: new THREE.Vector2(-9999, -9999) },
         uExcavationMax: { value: new THREE.Vector2(9999, 9999) },
       },
-      vertexShader: /* glsl */ `
-        varying vec2 vEnuPos;
-        void main() {
-          vec4 worldPos = modelMatrix * vec4(position, 1.0);
-          vEnuPos = worldPos.xy;
-          gl_Position = projectionMatrix * viewMatrix * worldPos;
-        }
-      `,
+      vertexShader: groundVert,
       fragmentShader: /* glsl */ `
         uniform vec3 uColor;
         uniform vec3 uGridColor;
@@ -140,45 +141,26 @@ export class GroundManager {
         uniform int uHasExcavation;
         uniform vec2 uExcavationMin;
         uniform vec2 uExcavationMax;
-
         varying vec2 vEnuPos;
+
+        float gridLine(vec2 c) {
+          vec2 g = abs(fract(c - 0.5) - 0.5) / fwidth(c);
+          return 1.0 - min(min(g.x, g.y), 1.0);
+        }
 
         void main() {
           if (uMode == 0) discard;
+          bool insidePit = uHasExcavation == 1 &&
+            vEnuPos.x >= uExcavationMin.x && vEnuPos.x <= uExcavationMax.x &&
+            vEnuPos.y >= uExcavationMin.y && vEnuPos.y <= uExcavationMax.y;
+          if (uMode == 2 && insidePit) discard;
 
-          bool insidePit = false;
-          if (uHasExcavation == 1) {
-            insidePit = vEnuPos.x >= uExcavationMin.x && vEnuPos.x <= uExcavationMax.x &&
-                        vEnuPos.y >= uExcavationMin.y && vEnuPos.y <= uExcavationMax.y;
-          }
-
-          // 基坑开挖模式：坑内完全挖空，无遮挡露出地下构造
-          if (uMode == 2 && insidePit) {
-            discard;
-          }
-
-          // 程序化抗锯齿网格
           vec2 coord = vEnuPos / uGridSize;
-          vec2 grid = abs(fract(coord - 0.5) - 0.5) / fwidth(coord);
-          float line = 1.0 - min(min(grid.x, grid.y), 1.0);
-
-          // 大网格线（每 5 格一条粗线）
-          vec2 coord5 = coord / 5.0;
-          vec2 grid5 = abs(fract(coord5 - 0.5) - 0.5) / fwidth(coord5);
-          float line5 = 1.0 - min(min(grid5.x, grid5.y), 1.0);
-
-          float gridFactor = clamp(line * 0.4 + line5 * 0.7, 0.0, 1.0);
-
+          float gridFactor = clamp(gridLine(coord) * 0.4 + gridLine(coord / 5.0) * 0.7, 0.0, 1.0);
           vec3 finalColor = mix(uColor, uGridColor, gridFactor);
-          float finalAlpha = uOpacity;
-
-          // 透视模式下如果落在基坑内，地表网格淡化为镂空导引网
-          if (uMode == 1 && insidePit) {
-            finalAlpha = mix(0.12, 0.35, gridFactor);
-          } else {
-            finalAlpha = mix(uOpacity * 0.82, min(1.0, uOpacity + 0.3), gridFactor);
-          }
-
+          float finalAlpha = (uMode == 1 && insidePit)
+            ? mix(0.12, 0.35, gridFactor)
+            : mix(uOpacity * 0.82, min(1.0, uOpacity + 0.3), gridFactor);
           gl_FragColor = vec4(finalColor, finalAlpha);
         }
       `,
@@ -211,14 +193,7 @@ export class GroundManager {
         uExcavationMin: { value: new THREE.Vector2(-9999, -9999) },
         uExcavationMax: { value: new THREE.Vector2(9999, 9999) },
       },
-      vertexShader: /* glsl */ `
-        varying vec2 vEnuPos;
-        void main() {
-          vec4 worldPos = modelMatrix * vec4(position, 1.0);
-          vEnuPos = worldPos.xy;
-          gl_Position = projectionMatrix * viewMatrix * worldPos;
-        }
-      `,
+      vertexShader: groundVert,
       fragmentShader: /* glsl */ `
         uniform int uPunchPit;
         uniform int uHasExcavation;
@@ -374,25 +349,14 @@ export class GroundManager {
 
   private _syncUniforms(): void {
     const bounds = this.excavationBounds;
-    if (this._material) {
-      const u = this._material.uniforms;
+    // 覆盖网格与深度代理必须共用同一套基坑参数，否则坑口会出现「看得见色块却挡住地下」
+    for (const mat of [this._material, this._depthMaterial]) {
+      if (!mat) continue;
+      const u = mat.uniforms;
+      u.uHasExcavation.value = bounds ? 1 : 0;
       if (bounds) {
-        u.uHasExcavation.value = 1;
         u.uExcavationMin.value.set(bounds[0], bounds[1]);
         u.uExcavationMax.value.set(bounds[2], bounds[3]);
-      } else {
-        u.uHasExcavation.value = 0;
-      }
-    }
-    // 深度代理要和覆盖网格用同一套基坑参数，否则坑口会出现「看得见色块、却被挡住地下」
-    if (this._depthMaterial) {
-      const d = this._depthMaterial.uniforms;
-      if (bounds) {
-        d.uHasExcavation.value = 1;
-        d.uExcavationMin.value.set(bounds[0], bounds[1]);
-        d.uExcavationMax.value.set(bounds[2], bounds[3]);
-      } else {
-        d.uHasExcavation.value = 0;
       }
     }
   }

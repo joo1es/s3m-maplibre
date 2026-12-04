@@ -25,7 +25,6 @@
  */
 
 import {
-  EARTH_RADIUS,
   enuToLngLat as geoEnuToLngLat,
   mercatorFromLngLat,
 } from '../render/GeoAdapter.js';

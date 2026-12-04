@@ -32,22 +32,11 @@ import { restoreBaseBlendState } from '../StyleMaterial.js';
 import type { StyledMaterial, S3MStyle } from '../StyleMaterial.js';
 import { isOwnedPointCloudMaterial } from '../PointCloudMaterial.js';
 import { datasetOpacityOverride } from '../DatasetStyle.js';
+import type { SceneAnchorLike } from '../tilePlacement.js';
 import type { MeshUserData, PickResult } from './types.js';
 import { clampOpacity, isPointCloudObject, styledMaterialOf } from './materialHelpers.js';
 
-/** 场景锚点的只读视图（与 `TilePlacement` 用同一份形状） */
-interface SceneAnchorLike {
-  x: number;
-  y: number;
-  z: number;
-  meterInMercator: number;
-  meterInMercatorEast?: number;
-  meterInMercatorNorth?: number;
-  meterInMercatorUp?: number;
-  altitude?: number;
-}
-
-/** `TileRegistry` 需要的宿主入口。全是活引用，只有一处自增序号需要回调 */
+/** `TileRegistry` 需要的宿主入口。全是活引用，只有少量运行期读值需要回调 */
 export interface TileRegistryHost {
   readonly animator: Animator;
   readonly picks: PickService;
@@ -73,11 +62,9 @@ export interface TileRegistryHost {
   applyPointCloudStyle(points: THREE.Points, selected?: boolean): void;
   indexMeshSmids(mesh: THREE.Mesh): void;
   unindexMeshSmids(mesh: THREE.Mesh): void;
-  allocPickId(): number;
-  releasePickId(id: number): void;
+  /** 可选钩子（回归测试会单独 stub 它）；不传时直接走 `picks.releasePickId` */
+  releasePickId?(id: number): void;
   requestRepaint(): void;
-  /** 淡入通道序号：用自增序号而不是 pickId，因为 pickId 会被回收复用 */
-  nextTileFadeSeq(): number;
   /** 宿主手势是否进行中（适配层驱动） */
   interacting(): boolean;
   /** 是否开启「手势期间静默」（`calmWhileInteracting`） */
@@ -85,6 +72,9 @@ export interface TileRegistryHost {
 }
 
 export class TileRegistry {
+  /** 淡入通道序号：用自增序号而不是 pickId，因为 pickId 会被回收复用 */
+  private _fadeSeq = 0;
+
   constructor(private readonly host: TileRegistryHost) {}
 
   /* ---------------------------------------------------------------- 瓦片注册 */
@@ -148,7 +138,7 @@ export class TileRegistry {
       // 新瓦片里的泼溅实例还没按当前视角排过，下一帧要重排
       if (isPoints) this.host.splats.markDirty();
       const ud = mesh.userData as MeshUserData;
-      ud.pickId = this.host.allocPickId();
+      ud.pickId = this.host.picks.allocPickId();
       ud.datasetId = entry.id;
       ud.nativeEdges = useNativeEdges;
       ud.nativeEdgesRaw = hasNativeEdges;
@@ -236,7 +226,7 @@ export class TileRegistry {
     // 淡入期间保持深度写入：否则能透过正在淡入的楼看到后面的东西，像在「漏」
     mat.depthWrite = true;
 
-    const key = `tile.${this.host.nextTileFadeSeq()}.fade`;
+    const key = `tile.${++this._fadeSeq}.fade`;
     (mesh.userData as MeshUserData).tileFadeKey = key;
     this.host.animator.register(key, {
       dim: 1,
@@ -300,7 +290,8 @@ export class TileRegistry {
       }
       if (obj.userData?.pickId != null) {
         this.host.picks.pickables.delete(obj.userData.pickId);
-        this.host.releasePickId(obj.userData.pickId);
+        if (this.host.releasePickId) this.host.releasePickId(obj.userData.pickId);
+        else this.host.picks.releasePickId(obj.userData.pickId);
         obj.userData.pickId = undefined;
       }
       if (obj.isMesh) {

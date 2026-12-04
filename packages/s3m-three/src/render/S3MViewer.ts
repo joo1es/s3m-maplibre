@@ -21,17 +21,16 @@
  * MapLibre / Mapbox 的胶水层在 s3m-maplibre 包的 S3MLayer.ts。
  */
 import * as THREE from 'three';
-import { S3MTileset, usableGeoBounds } from '../tileset/S3MTileset.js';
+import { S3MTileset } from '../tileset/S3MTileset.js';
 import { normalizeRenderOrder } from '../tileset/TileVisibility.js';
 import { createDatasetUniforms } from './DatasetStyle.js';
-import type { BuildTileFn, TileNode, TileVisibilityTest } from '../tileset/S3MTileset.js';
+import type { TileNode, TileVisibilityTest } from '../tileset/S3MTileset.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
 import { setSplatViewport } from './GeometryBuilder.js';
 import { setMaxAnisotropy, setCompressedTexturesSupported, setTextureOffThreadDecode, setMaxTextureSize as setTextureSizeCap } from './TextureFactory.js';
 import { flushBandedUploads, pumpBandedUploads } from './AtlasUpload.js';
 import { perf } from '../core/perf.js';
 import { setAtlasOffThreadDecode } from '../core/atlasDecodeCache.js';
-import type { TextureCreateOptions } from './TextureFactory.js';
 import { getMaterialQuality, normalizeMaterialQuality, getColorPipeline, normalizeColorPipeline } from './StyleMaterial.js';
 import type { LightingPreset } from './lightingPreset.js';
 import { LightRig } from './viewer/LightRig.js';
@@ -41,7 +40,7 @@ import { EdgeDecorator } from './viewer/EdgeDecorator.js';
 import { PickService } from './viewer/PickService.js';
 import { SelectionDecorator } from './viewer/SelectionDecorator.js';
 import { AnalysisService } from './viewer/AnalysisService.js';
-import { OPACITY_EPS, clampOpacity, isPointCloudObject, styledMaterialOf } from './viewer/materialHelpers.js';
+import { OPACITY_EPS, styledMaterialOf } from './viewer/materialHelpers.js';
 import { TilePlacement } from './viewer/TilePlacement.js';
 import { PathFollow } from './viewer/PathFollow.js';
 import { TileRegistry } from './viewer/TileRegistry.js';
@@ -60,16 +59,12 @@ import type {
 import { decodeTextureWithWorker, decodeAtlasesWithWorker } from '../worker/S3MWorkerClient.js';
 import {
   STYLE,
-  STYLE_LABELS,
   DEFAULT_STYLE,
   createSharedUniforms,
   createOutlineMaterial,
-  restoreBaseBlendState,
 } from './StyleMaterial.js';
 import type {
   OutlineMaterial,
-  StyledMaterial,
-  StyledMaterialOptions,
   StyleMode,
   S3MStyle,
   EdgeModes,
@@ -77,7 +72,7 @@ import type {
   MaterialQuality,
   ColorPipeline,
 } from './StyleMaterial.js';
-import { applyPointCloudStyle, isOwnedPointCloudMaterial } from './PointCloudMaterial.js';
+import { isOwnedPointCloudMaterial } from './PointCloudMaterial.js';
 import type { DegradationKind, UnsupportedPolicy } from '../core/degradations.js';
 import { Picker } from './Picker.js';
 import { GpuEdgePass } from './GpuEdgePass.js';
@@ -98,24 +93,20 @@ import type {
 } from '../analysis/index.js';
 import type { Channel, TransitionOptions } from '../anim/Animator.js';
 import { Path } from '../anim/Path.js';
-import type { EasingFn, EasingName } from '../anim/easing.js';
 import type { LineSharedUniforms, ThickLineMaterial } from './EdgeLines.js';
 import { GPUPathManager } from './GPUPathManager.js';
 import type { GPUPathOptions } from './FeatureStyleManager.js';
-import type { InstanceFeature } from '../core/FeatureInfo.js';
 import { AttributeQuery } from '../core/AttributeQuery.js';
 import type { AttributeQueryOptions } from '../core/AttributeQuery.js';
 import type {
-  FeatureAttributes,
   GeoPackageEntry,
-  ParsedTile,
   SegmentBox,
   Stats,
   StyleUniforms,
 } from '../core/types.js';
 
 import { lngLatFromWorld, worldFromLngLat, type GeoAdapter } from './GeoAdapter.js';
-import { computeTilePlacement } from './tilePlacement.js';
+import type { SceneAnchorLike } from './tilePlacement.js';
 
 import {
   DatasetManager,
@@ -190,11 +181,6 @@ export function normalizeDepthMode(mode?: unknown): DepthMode {
   if (mode === 'auto') return 'auto';
   return 'scene';
 }
-
-/**
- * 拾取反解瓦片级放置时的临时矩阵。命中点→规范 ENU 是一次独立查询（鼠标事件），
- * 复用一个实例避免每次分配；不可重入（`_toCanonicalScene` 内部不递归调用）。
- */
 
 /* ------------------------------------------------------------------ 可动画的样式键 */
 
@@ -285,30 +271,10 @@ export class S3MViewer {
   }
 
   /** 场景主锚点（ENU 原点对应的世界坐标） */
-  get sceneAnchor(): {
-    x: number;
-    y: number;
-    z: number;
-    meterInMercatorEast?: number;
-    meterInMercatorNorth?: number;
-    meterInMercatorUp?: number;
-    meterInMercator: number;
-    altitude?: number;
-  } | null {
+  get sceneAnchor(): SceneAnchorLike | null {
     return this._datasetManager.sceneAnchor;
   }
-  set sceneAnchor(
-    val: {
-      x: number;
-      y: number;
-      z: number;
-      meterInMercatorEast?: number;
-      meterInMercatorNorth?: number;
-      meterInMercatorUp?: number;
-      meterInMercator: number;
-      altitude?: number;
-    } | null
-  ) {
+  set sceneAnchor(val: SceneAnchorLike | null) {
     this._datasetManager.sceneAnchor = val;
     this._placement.reapply();
   }
@@ -317,14 +283,11 @@ export class S3MViewer {
   private readonly _picks: PickService;
   /** SMID → 包含它的网格。改单个单体样式时只重算这几块，不用全量扫 */
   private readonly _smidMeshes = new Map<number, Set<THREE.Mesh>>();
-  /** 每块网格的世界高度范围，用来增量维护 uHeightMin / uHeightMax */
   /** 世界高度范围增量维护（见 viewer/HeightIndex.ts） */
   private readonly _heights: HeightIndex;
   /** 选中态与装饰（见 viewer/SelectionDecorator.ts） */
   private readonly _sel: SelectionDecorator;
 
-  /** 瓦片淡入通道的自增序号（不用 pickId：pickId 会被回收复用） */
-  private _tileFadeSeq = 0;
   /** setMode 编排的代次，用来作废被新调用顶掉的旧编排 */
   private _modeGen = 0;
   /** `shading` 另一种变体是否已预热（每个 viewer 只做一次） */
@@ -333,7 +296,6 @@ export class S3MViewer {
   private _prewarmShadingEnabled = true;
   /** 预热进行中：期间跳过渲染，避免把「翻转后的变体」画到屏幕上 */
   private _prewarming = false;
-  /** 路径运动的规格表：通道 key → 路径 + 偏移 */
   /** `feature.<smid>.path` → 路径规格（unmount 与移除样式时都要清，所以留在宿主） */
   private readonly _pathSpecs = new Map<string, PathSpec>();
   /** 沿路径运动（CPU 补间 + GPU 实例化），见 viewer/PathFollow.ts */
@@ -342,8 +304,6 @@ export class S3MViewer {
   private readonly _tiles: TileRegistry;
   /** 图层视觉状态（样式补间 / uniform / 不透明度 / 材质档位），见 viewer/StyleController.ts */
   private readonly _styles: StyleController;
-  /** 路径采样临时对象，避免每帧 new */
-  /** 求切线用的第二个采样点（包围盒换算 GPU 路径朝向时用） */
 
   /** 点云对象集合：透明度动画时只刷它们，避免每帧遍历全部 pickables */
   private readonly _pointClouds = new Set<THREE.Points>();
@@ -415,10 +375,6 @@ export class S3MViewer {
   private _presenter: ViewerPresenter | null = null;
   /** presenter 的 RT 载体。延迟到首次 render 才建，没设 presenter 时零开销 */
   private readonly _presenterTarget = new PresenterTarget();
-  /**
-   * 瓦片级放置（默认关）。关时 `_registerTile` 完全不碰瓦片矩阵，代码路径与改动前
-   * 逐字一致；开时每块瓦片用自己的中心纬度算尺度，见 `tilePlacement.ts`。
-   */
   /** 瓦片级放置（按每块瓦片自己的中心纬度算尺度），见 viewer/TilePlacement.ts */
   private readonly _placement: TilePlacement;
   private readonly _perTilePlacement: boolean;
@@ -435,118 +391,30 @@ export class S3MViewer {
   }
 
   constructor(options: S3MViewerOptions = {}) {
-    // 视觉状态控制器最先建：构造期就要用它下发渲染 profile（此时 style 还没赋值，
-    // 所以 host 成员一律写成 getter，用的时候才读）
-    const self2 = this;
-    this._styles = new StyleController({
-      get animator() {
-        return self2.animator;
-      },
-      get uniforms() {
-        return self2.uniforms;
-      },
-      get style() {
-        return self2.style;
-      },
-      get styleTarget() {
-        return self2._styleTarget;
-      },
-      get outlineMaterial() {
-        return self2.outlineMaterial;
-      },
-      get edgeMaterial() {
-        return self2.edgeMaterial;
-      },
-      get groundManager() {
-        return self2.groundManager;
-      },
-      get datasetManager() {
-        return self2._datasetManager;
-      },
-      get featureStyles() {
-        return self2._featureStyleManager;
-      },
-      get picks() {
-        return self2._picks;
-      },
-      get sel() {
-        return self2._sel;
-      },
-      get edges() {
-        return self2._edges;
-      },
-      get pointClouds() {
-        return self2._pointClouds;
-      },
-      get datasets() {
-        return self2.datasets;
-      },
-      get options() {
-        return self2.options;
-      },
-      camera: () => this.camera,
-      renderer: () => this.renderer,
-      scene: () => this.scene,
-      opacityTransparent: () => this._opacityTransparent,
-      setOpacityTransparent: (val) => {
-        this._opacityTransparent = val;
-      },
-      nextPipelineGen: () => ++this._pipelineGen,
-      shadingPrewarmed: () => this._shadingPrewarmed,
-      setShadingPrewarmed: (val) => {
-        this._shadingPrewarmed = val;
-      },
-      prewarming: () => this._prewarming,
-      setPrewarming: (val) => {
-        this._prewarming = val;
-      },
-      colorPipeline: () => this.colorPipeline,
-      setColorPipeline: (val) => {
-        this._colorPipeline = val;
-      },
-      materialQuality: () => this.materialQuality,
-      setEdges: (edges, transition) => this.setEdges(edges, transition),
-      select: (r, opts) => this.select(r, opts),
-      requestRepaint: () => this.triggerRepaint(),
-    });
-
     this.options = options;
     this.pickable = options.pickable !== false;
     this._lodRangeScale = options.lodRangeScale ?? 1.0;
     this._unsupported = options.unsupported ?? 'warn';
     this._lodPixelRatioCap = options.lodPixelRatioCap ?? Infinity;
-    // 视锥剔除细化默认关闭：这是可选策略不是 bug 修复，不传就走全向加载的老路径
     this._cullRefine = options.cullRefine === true || options.frustumCullRefine === true;
-    // 手势静默**默认开**：动画和交互永远优先。手势期间继续细化会把解析/建几何的活
-    // 压进正在拖拽的那几帧里，用户感受就是「越拖越卡」；而视野外的瓦片早下一点
-    // 本来也看不见。0.4.x 之前默认关，是因为先做了功能、没考虑手感 ——
-    // 想退回旧行为显式传 `calmWhileInteracting: false`。
     this._calmWhileInteracting = options.calmWhileInteracting !== false;
-    // 相机运动期把加载切片预算压小：运动时每帧 16ms 要留给动画与输入，
-    // 加载只能拿一小片；不传 = 与静止时相同（旧行为）。
     this._sliceBudget = options.loadSliceBudgetMs ?? 8;
     this._movingSliceBudget = options.movingSliceBudgetMs ?? this._sliceBudget;
     this._maxEnqueuePerFrame = options.maxEnqueuePerFrame ?? Infinity;
-    // 瓦片级放置默认开启：旧行为是拿单一常量切平面拟合随纬度变化的墨卡托比例，属于 bug 修复，
-    // 所以默认值跟着改（见 AGENTS.md 不变式 ①）。显式传 false 仍可回退。
+    // 瓦片级放置默认开启：旧行为用单一常量切平面拟合随纬度变化的墨卡托比例，属于 bug 修复
     this._perTilePlacement = options.perTilePlacement !== false;
     this._depthMode = normalizeDepthMode(options.depthMode);
     setTextureSizeCap(options.maxTextureSize ?? Infinity);
-    // 运动模糊：默认关闭；开了也只在 renderFrame 里按需接管「场景→屏幕」这一步
     this._motionBlurCfg = normalizeMotionBlur(options.motionBlur);
-    // 只记本层的档位，**不写模块级全局**：以前这里 setMaterialQuality(...) 会把全局
-    // 改掉，于是同页后创建的图层顺手把先创建的图层也打回去了（多层互相覆盖的根因）。
+    // 只记本层档位，不写模块级全局（避免同页多图层互相覆盖）
     this._materialQuality = normalizeMaterialQuality(options.materialQuality);
-    // 之后 addDataset 的数据集按这个默认建材质（数据集自己指定则用自己的）
     this._datasetManager.defaultMaterialQuality = this._materialQuality;
     this._lodTransition = options.lodTransition ?? 'binary';
     this._fallbackOffset = options.fallbackOffset;
     this._datasetManager.defaultLodTransition = this._lodTransition;
     this._datasetManager.defaultFallbackOffset = this._fallbackOffset;
     this._datasetManager.defaultBakeMercator = options.bakeMercator;
-    if (options.totalMaxTiles) {
-      this._datasetManager.totalMaxTiles = options.totalMaxTiles;
-    }
+    if (options.totalMaxTiles) this._datasetManager.totalMaxTiles = options.totalMaxTiles;
     this._onRequestRepaint = options.onRequestRepaint ?? (() => {});
     this._getBearing = options.getBearing;
     this._authenticate = options.authenticate;
@@ -569,115 +437,63 @@ export class S3MViewer {
       },
       () => this.getAllMeshes(),
       (mesh) => this._applyOverridesToMesh(mesh),
-      // 图层自身是否半透明：全局透明度改走 uOpacity 后，材质 opacity 不再代表它
       () => this._opacityTransparent
     );
 
-    this.uniforms = createSharedUniforms();
-    // 图层 profile 先落位（显式传了就只认自己），再把 LightRig 挂上来 ——
-    // 它构造时会按 lightingPreset 覆盖一次管线，这一步走的是图层级通道，
-    // 不再去改模块级全局（以前三个全局一起被改写，同页多图层互相污染）。
-    this._colorPipeline = normalizeColorPipeline(options.colorPipeline);
-    this._applyRenderProfile({}, true);
-    // 光源状态在这里就位：LightRig 构造时会按 lightingPreset 切图层颜色管线，
-    // 挂进场景要等 scene 建好（构造函数上面已经建了）。
-    this._lights = new LightRig({
-      scene: () => this.scene,
-      renderer: () => this.renderer,
-      uniforms: this.uniforms,
-      options: this.options,
-      getBearing: () => this._getBearing?.(),
-      // 走公共 triggerRepaint 而不是 _requestRepaint：宿主 / 单测会覆盖前者来观察重绘，
-      // 绕过它会让「有没有触发重绘」这件事失去观测点
-      repaint: () => this.triggerRepaint(),
-      // 构造期（initial）只记状态：那时还没有材质可重建、没有数据集可同步
-      applyRenderProfile: (p, initial) => this._applyRenderProfile(p, initial),
-    });
-    this._lights.addToScene();
-    this._heights = new HeightIndex(this.uniforms);
     const self = this;
-    this._picks = new PickService({
-      get picker() {
-        return self.picker;
-      },
-      get camera() {
-        return self.camera;
-      },
-      get scene() {
-        return self.scene;
-      },
-      get canvas() {
-        return self.canvas;
-      },
-      get style() {
-        return self.style;
-      },
-      get sceneAnchor() {
-        return self.sceneAnchor;
-      },
-      get datasets() {
-        return self.datasets;
-      },
-      get featureStyleManager() {
-        return self._featureStyleManager;
-      },
-      get smidMeshes() {
-        return self._smidMeshes;
-      },
-      lngLatFromWorld: (x, y) => self._lngLatFromWorld(x, y),
-      toCanonicalScene: (p, mesh) => self._toCanonicalScene(p, mesh),
-      gpuPathPoseAt: (smid) => self._gpuPathPoseAt(smid),
-      isFeatureHidden: (smid, batchId) => self._isFeatureHidden(smid, batchId),
-    });
-    // 纹理解码优先派给共享解析 Worker（崩溃自动回主线程，见 decodeTextureWithWorker）
+    // 子模块触发重绘一律走公共 triggerRepaint（单测靠覆盖它观测重绘）
+    const repaint = (): void => this.triggerRepaint();
+
+    this.uniforms = createSharedUniforms();
+    this._colorPipeline = normalizeColorPipeline(options.colorPipeline);
+    this._heights = new HeightIndex(this.uniforms);
+    // 纹理解码与块图集 DXT 解块优先派给共享解析 Worker（崩溃自动回主线程）
     setTextureOffThreadDecode(decodeTextureWithWorker);
-    // 块图集（.texblock 精灵）的 DXT 解块同样下放 Worker：主线程实测这块占 2.7s
     setAtlasOffThreadDecode(decodeAtlasesWithWorker);
     this.style = { ...DEFAULT_STYLE, ...(options.style ?? {}) };
     this._styleTarget = { ...this.style };
     this._opacityTransparent = (this.style.opacity ?? 1) < 0.999;
-    this._applyStyleUniforms();
-    this._registerAnimChannels();
-    // 动画启动必须把按需驱动的帧循环踢起来：MapLibre 空闲时不渲染，
-    // 不踢的话动画「卡住不动」，直到别的什么碰巧触发了重绘
     this.animator.onActive = () => this._requestRepaint();
     this.outlineMaterial = createOutlineMaterial(this.uniforms);
 
-    // 棱线装饰：内部持有共享 uniform 与全局材质，公共字段从它取出来保持 API 不变
+    this._picks = new PickService({
+      get picker() { return self.picker; },
+      get camera() { return self.camera; },
+      get scene() { return self.scene; },
+      get canvas() { return self.canvas; },
+      get sceneAnchor() { return self.sceneAnchor; },
+      style: this.style,
+      datasets: this.datasets,
+      featureStyleManager: this._featureStyleManager,
+      smidMeshes: this._smidMeshes,
+      lngLatFromWorld: (x, y) => this._lngLatFromWorld(x, y),
+      toCanonicalScene: (p, mesh) => this._toCanonicalScene(p, mesh),
+      gpuPathPoseAt: (smid) => this._gpuPathPoseAt(smid),
+      isFeatureHidden: (smid, batchId) => this._isFeatureHidden(smid, batchId),
+    });
+
     this._edges = new EdgeDecorator({
       uniforms: this.uniforms,
       style: this.style,
       styleTarget: this._styleTarget,
       animator: this.animator,
       pickables: this._picks.pickables,
-      // mount() / restoreContext() 都会换掉 scene / renderer / camera，这里必须用
-      // getter 拿「当下」的实例 —— 拆分 EdgeDecorator 时曾误写成值快照，mount 之后
-      // host.renderer 恒为 null，GPU 描边（和 loadCreases 挂线）静默失效
-      get scene() {
-        return self.scene;
-      },
-      get renderer() {
-        return self.renderer;
-      },
-      get camera() {
-        return self.camera;
-      },
+      // mount() / restoreContext() 会换掉 scene / renderer / camera，必须用 getter
+      get scene() { return self.scene; },
+      get renderer() { return self.renderer; },
+      get camera() { return self.camera; },
       authenticate: this._authenticate,
-      requestRepaint: () => this.triggerRepaint(),
+      requestRepaint: repaint,
     });
     this.lineShared = this._edges.lineShared;
     this.edgeMaterial = this._edges.edgeMaterial;
     this.selectionEdgeMaterial = this._edges.selectionEdgeMaterial;
 
-    // 覆盖物底座：只吃 scene / 锚点 / 重绘三样设施。scene 在 mount 前是 null，
-    // 所以 host 成员一律写成 getter，add 时读到的是「当下」的实例
     this.overlay = new OverlayLayer({
-      get scene() {
-        return self.scene;
-      },
-      getAnchor: () => self.sceneAnchor,
-      lngLatToPoint: (p) => self.lngLatToPoint(p),
-      requestRepaint: () => self.triggerRepaint(),
+      get scene() { return self.scene; },
+      getAnchor: () => this.sceneAnchor,
+      lngLatToPoint: (p) => this.lngLatToPoint(p),
+      requestRepaint: repaint,
     });
     this._sel = new SelectionDecorator({
       uniforms: this.uniforms,
@@ -687,26 +503,70 @@ export class S3MViewer {
       featureStyleManager: this._featureStyleManager,
       smidMeshes: this._smidMeshes,
       pointClouds: this._pointClouds,
-      applyPointCloudStyle: (pc, selected) => this._applyPointCloudStyle(pc, selected),
+      applyPointCloudStyle: (pc, selected) => this._styles.applyPointCloudStyle(pc, selected),
       onPick: (r) => this.onPick(r),
-      requestRepaint: () => this.triggerRepaint(),
+      requestRepaint: repaint,
       createSelectionEdgeMaterial: (mesh) => this._edges.createSelectionEdgeMaterial(mesh),
     });
 
-    // 关键：style.edges 是个开关，但构造函数从没据此启用过棱线，导致
-    // `style: { edges: true }` 形同虚设、_edgesEnabled 永远是 false。
-    // 这里按 style 实际值调一次 setEdges，让开关真正生效（与 setEdges 后来的手工调用一致）。
-    this.setEdges(this.style.edges);
+    this._styles = new StyleController({
+      animator: this.animator,
+      uniforms: this.uniforms,
+      style: this.style,
+      styleTarget: this._styleTarget,
+      outlineMaterial: this.outlineMaterial,
+      edgeMaterial: this.edgeMaterial,
+      groundManager: this.groundManager,
+      datasetManager: this._datasetManager,
+      featureStyles: this._featureStyleManager,
+      picks: this._picks,
+      sel: this._sel,
+      edges: this._edges,
+      pointClouds: this._pointClouds,
+      datasets: this.datasets,
+      options: this.options,
+      camera: () => this.camera,
+      renderer: () => this.renderer,
+      scene: () => this.scene,
+      opacityTransparent: () => this._opacityTransparent,
+      setOpacityTransparent: (val) => { this._opacityTransparent = val; },
+      nextPipelineGen: () => ++this._pipelineGen,
+      shadingPrewarmed: () => this._shadingPrewarmed,
+      setShadingPrewarmed: (val) => { this._shadingPrewarmed = val; },
+      prewarming: () => this._prewarming,
+      setPrewarming: (val) => { this._prewarming = val; },
+      colorPipeline: () => this.colorPipeline,
+      setColorPipeline: (val) => { this._colorPipeline = val; },
+      materialQuality: () => this.materialQuality,
+      setEdges: (edges, transition) => this.setEdges(edges, transition),
+      select: (r, opts) => this.select(r, opts),
+      requestRepaint: repaint,
+    });
 
-    // 初始化图层整体不透明度：确保共享 uniform uOpacity、材质混合开关与棱线外观与初始 style.opacity 严格一致
-    this._applyOpacity();
+    // 图层 profile 先落位，再建 LightRig（lightingPreset 会通过 applyRenderProfile 覆盖管线）
+    this._styles.applyRenderProfile({}, true);
+    this._lights = new LightRig({
+      scene: () => this.scene,
+      renderer: () => this.renderer,
+      uniforms: this.uniforms,
+      options: this.options,
+      getBearing: () => this._getBearing?.(),
+      repaint,
+      applyRenderProfile: (p, initial) => this._styles.applyRenderProfile(p, initial),
+    });
+    this._lights.addToScene();
+
+    this._styles.applyStyleUniforms();
+    this._styles.registerAnimChannels();
+    this.setEdges(this.style.edges);
+    this._styles.applyOpacity();
 
     this._fps.last = performance.now();
-    this._datasetQueue = this._normalizeDatasets(options);
+    this._datasetQueue = normalizeDatasetOptions(options);
     this._analysis = new AnalysisService({
-      sceneFromLngLat: (p) => this._sceneFromLngLat(p),
+      sceneFromLngLat: (p) => this.lngLatToPoint(p),
       raycastDistance: (origin, dir, maxDistance) => this._picks.raycastDistance(origin, dir, maxDistance),
-      requestRepaint: () => this.triggerRepaint(),
+      requestRepaint: repaint,
       renderer: () => this.renderer,
       scene: () => this.scene,
       camera: () => this.camera,
@@ -718,15 +578,13 @@ export class S3MViewer {
       styles: this._featureStyleManager,
       pathSpecs: this._pathSpecs,
       meshesOf: (smids) => this._meshesOf(smids),
-      setCustomPathTime: (custom) => {
-        this._customPathTime = custom;
-      },
+      setCustomPathTime: (custom) => { this._customPathTime = custom; },
     });
     this._placement = new TilePlacement({
-      perTilePlacement: () => self._perTilePlacement,
-      sceneAnchor: () => self.sceneAnchor,
-      geo: () => self.geo,
-      datasets: () => self._datasetManager.values(),
+      perTilePlacement: () => this._perTilePlacement,
+      sceneAnchor: () => this.sceneAnchor,
+      geo: () => this.geo,
+      datasets: () => this._datasetManager.values(),
     });
     this._tiles = new TileRegistry({
       animator: this.animator,
@@ -744,29 +602,23 @@ export class S3MViewer {
       perTilePlacement: () => this._perTilePlacement,
       sceneAnchor: () => this.sceneAnchor,
       select: (r) => this.select(r),
-      applyPointCloudStyle: (pc, selected) => this._applyPointCloudStyle(pc, selected),
+      applyPointCloudStyle: (pc, selected) => this._styles.applyPointCloudStyle(pc, selected),
       indexMeshSmids: (mesh) => this._indexMeshSmids(mesh),
       unindexMeshSmids: (mesh) => this._unindexMeshSmids(mesh),
-      allocPickId: () => this._picks.allocPickId(),
-      releasePickId: (id) => this._picks.releasePickId(id),
-      requestRepaint: () => this.triggerRepaint(),
-      nextTileFadeSeq: () => this._tileFadeSeq++,
+      requestRepaint: repaint,
       interacting: () => this._interacting,
       calmWhileInteracting: () => this._calmWhileInteracting,
     });
-    if (options.attributes)
+    if (options.attributes) {
       this.attributeQuery = new AttributeQuery({
         ...options.attributes,
         authenticate: options.attributes.authenticate ?? this._authenticate,
       });
+    }
   }
 
   /* ---------------------------------------------------------------- 生命周期 */
 
-  /**
-   * 绑定宿主画布与 WebGL 上下文，建场景并启动数据集队列。
-   * MapLibre 宿主由 S3MLayer 在 onAdd 里调用；纯 three 宿主直接传自己的 canvas / gl。
-   */
   /** 创建并配置一个绑定到给定 gl 上下文的 three renderer（mount 与上下文恢复共用） */
   private _createRenderer(canvas: HTMLCanvasElement, gl: WebGLRenderingContext | WebGL2RenderingContext): THREE.WebGLRenderer {    const r = new THREE.WebGLRenderer({
       canvas,
@@ -799,7 +651,7 @@ export class S3MViewer {
 
     this.scene = new THREE.Scene();
     this.scene.add(this.groundManager.group);
-    this._addLights();
+    this._lights.addToScene();
     // 覆盖物的容器跟着新 scene 走。unmount 时容器被摘掉但条目还在，
     // 所以重新 mount 要把它们挂回来
     this.overlay.attachToScene();
@@ -809,10 +661,10 @@ export class S3MViewer {
 
     this.picker = new Picker(this.renderer);
 
-    this._applyStyleUniforms();
+    this._styles.applyStyleUniforms();
     for (const ds of this._datasetQueue) void this.addDataset(ds).catch((e) => this.onError(e));
 
-    this._recomputeAnchors();
+    this.recomputeAnchors();
   }
 
   /**
@@ -894,9 +746,6 @@ export class S3MViewer {
   get _ambientLight(): THREE.AmbientLight | null {
     return this._lights.ambient;
   }
-  get _hemiLight(): THREE.HemisphereLight | null {
-    return this._lights.hemi;
-  }
   get _keyLight(): THREE.DirectionalLight | null {
     return this._lights.key;
   }
@@ -907,10 +756,6 @@ export class S3MViewer {
   /** @internal 光照位置按当前 bearing 重算，见 viewer/LightRig.ts */
   _updateLights(): void {
     this._lights.update();
-  }
-
-  private _addLights(): void {
-    this._lights.addToScene();
   }
 
   setLightingPreset(preset: LightingPreset): void {
@@ -945,11 +790,6 @@ export class S3MViewer {
   }
 
   /* ---------------------------------------------------------------- 数据集 */
-
-  /** 数据集 options 归一，实现在 DatasetManager.normalizeDatasetOptions */
-  private _normalizeDatasets(options: S3MViewerOptions): S3MDatasetOptions[] {
-    return normalizeDatasetOptions(options);
-  }
 
   /** 追加一个数据集。图层 addLayer 之前调用会抛错。 */
   async addDataset(ds: S3MDatasetOptions): Promise<S3MDatasetEntry> {
@@ -1035,10 +875,6 @@ export class S3MViewer {
     this._requestRepaint();
   }
 
-  private _recomputeAnchors(): void {
-    this.recomputeAnchors();
-  }
-
   /**
    * 获取指定数据集的应用层附加垂直偏移（米，不含 align 基准）。
    * 若不传 id，默认获取第一个（或默认）数据集的偏移。
@@ -1099,11 +935,6 @@ export class S3MViewer {
     this._datasetManager.setDatasetAlign(id, a, this.geo);
     this._heights.refreshAll();
     this._requestRepaint();
-  }
-
-  /** @internal 语义高度对齐计算代理，供内部与测试使用 */
-  _computeAlignOffset(tileset: S3MTileset | any, align?: DatasetAlignment): number {
-    return this._datasetManager.computeAlignOffset(tileset, align);
   }
 
   /** 按语义对齐方式（'top' | 'bottom' | 'center'）和数据源高度范围计算基准高度偏移 */
@@ -1383,42 +1214,44 @@ export class S3MViewer {
     }
   }
 
-  /**
-   * 切换着色模式，用 fade-through 代替硬切。
-   *
-   * `uMode` 是 int，插不了值；能做的就是「压暗 → 换 → 亮回来」。
-   * 编排走 onComplete 回调而不是 Promise 链，这样换模式发生在同一帧的回调里，
-   * 不会多出一帧的空白。返回的 Promise 在整段编排结束后 resolve。
-   */
-  setMode(mode: StyleMode, opts: { duration?: number; dim?: number } = {}): Promise<void> {
-    const d = Math.max(0, opts.duration ?? 300);
-    const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
-    if (this.style.mode === mode) return Promise.resolve();
-    if (d <= 0) {
-      this.setStyle({ mode });
-      return Promise.resolve();
-    }
-
-    const gen = ++this._modeGen;
+  /** 压暗 → 执行切换 → 亮回来（供 setMode / setColorPipeline 共用，由代次判据防竞态） */
+  private _fadeThrough(
+    duration: number,
+    dim: number,
+    isCurrent: () => boolean,
+    apply: () => void
+  ): Promise<void> {
     return new Promise<void>((resolve) => {
       this.animator.to('style.fade', dim, {
-        duration: d,
+        duration,
         easing: 'easeInOutQuad',
         onComplete: () => {
-          // 中途又切了一次：这次编排作废，收尾交给新的那次
-          if (gen !== this._modeGen) {
-            resolve();
-            return;
-          }
-          this.setStyle({ mode });
+          if (!isCurrent()) { resolve(); return; }
+          apply();
           this.animator.to('style.fade', 1, {
-            duration: d,
+            duration,
             easing: 'easeInOutQuad',
             onComplete: resolve,
           });
         },
       });
     });
+  }
+
+  /**
+   * 切换着色模式，用 fade-through 代替硬切。
+   * `uMode` 是 int 无法插值，走「压暗 → 换 → 亮回来」在同一帧回调完成切换。
+   */
+  setMode(mode: StyleMode, opts: { duration?: number; dim?: number } = {}): Promise<void> {
+    if (this.style.mode === mode) return Promise.resolve();
+    const d = Math.max(0, opts.duration ?? 300);
+    if (d <= 0) {
+      this.setStyle({ mode });
+      return Promise.resolve();
+    }
+    const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
+    const gen = ++this._modeGen;
+    return this._fadeThrough(d, dim, () => gen === this._modeGen, () => this.setStyle({ mode }));
   }
 
   /**
@@ -1461,29 +1294,13 @@ export class S3MViewer {
           write: (v) => {
             const meshes = this._meshesOf([smid]);
             const cur = this._featureStyleManager.getFeatureStyle(smid) ?? {};
-            if (prop === 'translation') {
-              this._featureStyleManager.setFeatureStyle(
-                smid,
-                { ...cur, translation: [v[0], v[1], v[2]] },
-                meshes
-              );
-              // 位移 / 旋转后几何跑出了原始包围球，拾取粗筛必须退回全量。
-              // three 的剔除已经由 GeometryBuilder 统一关掉（#36），这里只维护可信标记。
-              const transMoving = Math.abs(v[0]) > 1e-6 || Math.abs(v[1]) > 1e-6 || Math.abs(v[2]) > 1e-6;
-              const rotEuler = extractEulerAngles(cur.rotation);
-              const rotMoving = Math.abs(rotEuler[0]) > 1e-6 || Math.abs(rotEuler[1]) > 1e-6 || Math.abs(rotEuler[2]) > 1e-6;
-              const sphereTrusted = !(transMoving || rotMoving);
-              for (const mesh of meshes) (mesh.userData as Record<string, unknown>).sphereTrusted = sphereTrusted;
-            } else if (prop === 'rotation') {
-              this._featureStyleManager.setFeatureStyle(
-                smid,
-                { ...cur, rotation: [v[0], v[1], v[2]] },
-                meshes
-              );
-              const rotMoving = Math.abs(v[0]) > 1e-6 || Math.abs(v[1]) > 1e-6 || Math.abs(v[2]) > 1e-6;
-              const t = cur.translation ?? [0, 0, 0];
-              const transMoving = Math.abs(t[0]) > 1e-6 || Math.abs(t[1]) > 1e-6 || Math.abs(t[2]) > 1e-6;
-              const sphereTrusted = !(rotMoving || transMoving);
+            if (prop === 'translation' || prop === 'rotation') {
+              const vec: [number, number, number] = [v[0], v[1], v[2]];
+              this._featureStyleManager.setFeatureStyle(smid, { ...cur, [prop]: vec }, meshes);
+              // 位移 / 旋转后几何跑出了原始包围球，拾取粗筛必须退回全量（#36）
+              const other = prop === 'translation' ? extractEulerAngles(cur.rotation) : (cur.translation ?? [0, 0, 0]);
+              const moved = (a: readonly number[]) => Math.abs(a[0]) > 1e-6 || Math.abs(a[1]) > 1e-6 || Math.abs(a[2]) > 1e-6;
+              const sphereTrusted = !(moved(vec) || moved(other));
               for (const mesh of meshes) (mesh.userData as Record<string, unknown>).sphereTrusted = sphereTrusted;
             } else {
               const c = this._colorScratch.setRGB(v[0], v[1], v[2]);
@@ -1669,9 +1486,7 @@ export class S3MViewer {
   }
 
   getAllMeshes(): THREE.Mesh[] {
-    const list: THREE.Mesh[] = [];
-    for (const p of this._picks.pickables.values()) list.push(p.mesh);
-    return list;
+    return this._picks.meshes();
   }
 
   private _meshesOf(smids: Iterable<number>): Set<THREE.Mesh> {
@@ -1763,13 +1578,6 @@ export class S3MViewer {
   }
 
   /**
-   * 瓦片几何在**数据集局部 ENU** 里的包围盒中心，给没有包围球的瓦片兜底。
-   *
-   * 调用时机固定在 `entry.root.add()` 之前：此时 group 还没挂到 root 上、matrix 还是
-   * 单位阵，`setFromObject` 得到的就是顶点自己的坐标系，正好是摆放要的枢轴。
-   * 挂上 root 之后再算会带上 root 的 offset，枢轴就偏了。
-   */
-  /**
    * @internal 场景锚点变了之后重算已注册瓦片的放置，见 viewer/TilePlacement.ts。
    * 保留在主线是因为锚点 setter 与 `recomputeAnchors` 都调它，单测也直接调。
    */
@@ -1781,17 +1589,6 @@ export class S3MViewer {
   private _toCanonicalScene(p: THREE.Vector3, mesh?: THREE.Object3D | null): THREE.Vector3 {
     return this._placement.toCanonicalScene(p, mesh);
   }
-
-  /** @internal 把当前选中重放到新登记的 mesh 上，见 viewer/SelectionDecorator.ts */
-  _replaySelectionOnto(mesh: THREE.Mesh): void {
-    this._sel.replayOnto(mesh);
-  }
-
-  /**
-   * 拾取 ID 只有 2 个字节（RG 两个通道），65535 个网格就到头了，
-   * 所以必须回收：瓦片淘汰 / 数据集移除时把 id 还回池子。
-   */
-  /* ---------------------------------------------------------------- 样式 */
 
   /* ---------------------------------------------------------------- 样式 */
   // 实现在 viewer/StyleController.ts；主类只留同签名转发，公共面不变。
@@ -1809,21 +1606,6 @@ export class S3MViewer {
   /** 当前样式（叠加模式标签） */
   getStyle(): S3MStyle & { modeLabel: string } {
     return this._styles.getStyle();
-  }
-
-  /** @internal 按当前档位 / 管线重建全场材质，见 viewer/StyleController.ts */
-  private _rebuildStyledMaterials(): void {
-    this._styles.rebuildStyledMaterials();
-  }
-
-  /** @internal 本图层此刻该用的纹理创建参数，见 viewer/StyleController.ts */
-  private _textureOptions(): TextureCreateOptions {
-    return this._styles.textureOptions();
-  }
-
-  /** @internal 给可插值样式键注册动画通道，见 viewer/StyleController.ts */
-  private _registerAnimChannels(): void {
-    this._styles.registerAnimChannels();
   }
 
   /** 提前编译着色器（`prewarmShading: false` 可关闭） */
@@ -1885,52 +1667,19 @@ export class S3MViewer {
     }
   }
 
-  /** @internal 点云 / 泼溅网格的样式继承，见 viewer/StyleController.ts */
-  private _applyPointCloudStyle(points: THREE.Points, selected = false): void {
-    this._styles.applyPointCloudStyle(points, selected);
-  }
-
-  /** @internal 写回共享 uniform，见 viewer/StyleController.ts */
-  private _applyStyleUniforms(): void {
-    this._styles.applyStyleUniforms();
-  }
-
-  /** @internal 按当前样式重算不透明度，见 viewer/StyleController.ts */
-  private _applyOpacity(): void {
-    this._styles.applyOpacity();
-  }
-
-  /** @internal 按当前样式重算着色方式，见 viewer/StyleController.ts */
-  private _applyShading(): void {
-    this._styles.applyShading();
-  }
-
-  /** @internal 把当前样式下发到全部数据集，见 viewer/StyleController.ts */
-  private _applyRenderProfile(
-    patch: { colorPipeline?: ColorPipeline; anisotropyCap?: number },
-    initial = false
-  ): void {
-    this._styles.applyRenderProfile(patch, initial);
-  }
-
   /**
    * 运行时切换**本图层**的材质质感（`'pbr'` | `'lambert'`）。
-   *
-   * 档位是图层级的：只改这一层，同页其它图层不受影响（也不会去动模块级默认）。
-   * 已加载瓦片的材质在这里**原位重建**：不重拉瓦片、不重建几何，按创建时记录的
-   * 参数（`userData.s3mOpts`）换一个新材质实例，并保留逐材质状态（选中编号、
-   * 瓦片淡入、批量状态纹理）。切换后 program 需要重新编译一次（lambert / pbr 是
-   * 不同着色器），这是唯一开销。
+   * 档位是图层级的：原地重建本层材质，不重拉瓦片、不重建几何。
    */
   setMaterialQuality(q: MaterialQuality): void {
     this._materialQuality = normalizeMaterialQuality(q) ?? 'pbr';
     // 已建好的数据集也要跟着换，否则之后新加载的瓦片还是旧档位（和重建结果打架）
     this._datasetManager.setDefaultMaterialQuality(this._materialQuality);
-    this._rebuildStyledMaterials();
+    this._styles.rebuildStyledMaterials();
     this._requestRepaint();
   }
 
-  /** 当前材质质感档位（本图层指定了就用本图层的，否则是模块级默认） */
+  /** 当前 LOD 细化过渡策略 */
   get lodTransition(): 'binary' | 'incremental' {
     return this._lodTransition;
   }
@@ -1942,17 +1691,11 @@ export class S3MViewer {
     this.triggerRepaint();
   }
 
+  /** 当前材质质感档位（本图层指定了就用本图层的，否则是模块级默认） */
   get materialQuality(): MaterialQuality {
     return this._materialQuality ?? getMaterialQuality();
   }
 
-  /**
-   * 运行时开关运动模糊后处理；`null` / 非法入参 = 关闭并立即释放 RT 显存。
-   *
-   * 这是纯视觉补偿（见 `motionBlur` 选项），对渲染管线唯一的结构性影响是开启期间
-   * 「场景 → 屏幕」改走 RT 中转（合成 quad 会补回色调映射 / sRGB / 深度）。
-   * WebGL1 上开了也自动回退直渲。`damp: 'auto'` 每帧按实时 FPS 重新解析。
-   */
   /**
    * 接管「场景 → 屏幕」这一步，让使用者自己做后处理。
    *
@@ -2012,10 +1755,7 @@ export class S3MViewer {
     this.triggerRepaint();
   }
 
-  /** 当前运动模糊配置（归一化后的副本）；null = 关闭 */
-  /**
-   * 运行时修改深度处理策略（'scene' | 'clear' | 'auto'）。
-   */
+  /** 运行时修改深度处理策略（'scene' | 'clear' | 'auto'）。 */
   setDepthMode(mode: DepthMode): void {
     const next = normalizeDepthMode(mode);
     if (this._depthMode !== next) {
@@ -2082,30 +1822,14 @@ export class S3MViewer {
 
     const d = Math.max(0, opts.duration ?? 0);
     if (d <= 0) {
-      this._applyRenderProfile({ colorPipeline: next });
+      this._styles.applyRenderProfile({ colorPipeline: next });
       return Promise.resolve();
     }
 
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
     const gen = ++this._pipelineGen;
-    return new Promise<void>((resolve) => {
-      this.animator.to('style.fade', dim, {
-        duration: d,
-        easing: 'easeInOutQuad',
-        onComplete: () => {
-          // 中途又切了一次：这次编排作废，收尾交给新的那次
-          if (gen !== this._pipelineGen) {
-            resolve();
-            return;
-          }
-          this._applyRenderProfile({ colorPipeline: next });
-          this.animator.to('style.fade', 1, {
-            duration: d,
-            easing: 'easeInOutQuad',
-            onComplete: resolve,
-          });
-        },
-      });
+    return this._fadeThrough(d, dim, () => gen === this._pipelineGen, () => {
+      this._styles.applyRenderProfile({ colorPipeline: next });
     });
   }
 
@@ -2229,39 +1953,20 @@ export class S3MViewer {
   /* -------------------------------------------------------------- 三维空间分析 */
 
   /**
-   * 经纬度 + 高程 → 场景 ENU 米制坐标。
-   *
-   * 场景锚点可能还没就绪（没加数据集），此时按世界原点处理 —— 量算 API 会因此
-   * 给出「以原点为基准」的结果，但不会抛错。真实使用里锚点在 addDataset 之后必然存在。
+   * 经纬度 + 绝对高程 → 场景 ENU 米制坐标。
+   * 锚点尚未就绪时返回原点（不抛错）；注意 y 取反（three 向上，墨卡托向下）。
    */
-  private _sceneFromLngLat(p: LngLatAlt): Vec3 {
+  lngLatToPoint(p: LngLatAlt): Vec3 {
     const anchor = this.sceneAnchor;
     if (!anchor) return [0, 0, 0];
     const sEast = anchor.meterInMercatorEast ?? anchor.meterInMercator;
     const sNorth = anchor.meterInMercatorNorth ?? anchor.meterInMercator;
     const w = worldFromLngLat(this.geo, p.lng, p.lat, p.altitude);
-    // 注意 y 取反：three 的 y 向上，墨卡托 y 向下（与 PickService.pickPosition 互逆）
     return [(w.x - anchor.x) / sEast, -(w.y - anchor.y) / sNorth, p.altitude - (anchor.altitude ?? 0)];
   }
 
-  /**
-   * 经纬度 + 绝对高程 → 场景 ENU 米制坐标。
-   *
-   * 外围要做「分析代理几何」（底图建筑挤出）、或者在 three 里画自定义标注时，
-   * 都得先把经纬度落到这个坐标系里 —— 场景的 ENU 原点在 `sceneAnchor`，
-   * 不是经纬度，所以必须走这个换算。
-   */
-  lngLatToPoint(p: LngLatAlt): Vec3 {
-    return this._sceneFromLngLat(p);
-  }
-
-  /** 场景 ENU 米制坐标 → 经纬度 + 绝对高程（`pointToLngLat` 的逆） */
+  /** 场景 ENU 米制坐标 → 经纬度 + 绝对高程（`lngLatToPoint` 的逆） */
   pointToLngLat(v: Vec3): LngLatAlt {
-    return this._lngLatFromScene(v);
-  }
-
-  /** 场景 ENU 米制坐标 → 经纬度 + 绝对高程 */
-  private _lngLatFromScene(v: Vec3): LngLatAlt {
     const anchor = this.sceneAnchor;
     if (!anchor) return { lng: 0, lat: 0, altitude: v[2] };
     const sEast = anchor.meterInMercatorEast ?? anchor.meterInMercator;
@@ -2330,36 +2035,6 @@ export class S3MViewer {
   }
 
   /** @internal 见 viewer/PickService.ts */
-  _intersectMeshAtRay(mesh: THREE.Mesh, ray: THREE.Ray, instanceIndex?: number): THREE.Vector3 | null {
-    return this._picks.intersectMeshAtRay(mesh, ray, instanceIndex);
-  }
-
-  /** @internal 见 viewer/PickService.ts */
-  _buildPickResult(
-    hit: { objectId: number; batchId: number; instanceIndex?: number },
-    ref: PickableRef,
-    exactPoint?: THREE.Vector3,
-    ray?: THREE.Ray
-  ): PickResult | null {
-    return this._picks.buildPickResult(hit, ref, exactPoint, ray);
-  }
-
-  /** @internal 见 viewer/PickService.ts */
-  _buildSplatPickResult(
-    hit: { objectId: number; batchId: number; instanceIndex?: number },
-    ref: PickableRef,
-    exactPoint?: THREE.Vector3,
-    ray?: THREE.Ray
-  ): PickResult | null {
-    return this._picks.buildSplatPickResult(hit, ref, exactPoint, ray);
-  }
-
-  /** @internal 见 viewer/PickService.ts */
-  _instanceFeature(mesh: THREE.Mesh, geoRef: GeoPackageEntry | undefined, instanceIndex: number): InstanceFeature | null {
-    return this._picks.instanceFeature(mesh, geoRef, instanceIndex);
-  }
-
-  /** @internal 见 viewer/PickService.ts */
   _instanceBox(mesh: THREE.Mesh, instanceIndex: number): SegmentBox | null {
     return this._picks.instanceBox(mesh, instanceIndex);
   }
@@ -2389,11 +2064,6 @@ export class S3MViewer {
     this._sel.select(result, opts);
   }
 
-  /** @internal 选中外观跟随样式变化，见 viewer/SelectionDecorator.ts */
-  _syncSelectionStyle(): void {
-    this._sel.syncStyle();
-  }
-
   /** @internal 测试用：当前选中 */
   get _selection(): PickResult | null {
     return this._sel.selection;
@@ -2411,12 +2081,6 @@ export class S3MViewer {
 
   /* ---------------------------------------------------------------- 渲染 */
 
-  /**
-   * 执行一帧 GPU 描边（法线 + 深度后处理）。
-   *
-   * 参数全部来自 style，不缓存：`edgeWidth` 在这里是「采样偏移」，线宽 ≈ 2×它；
-   * `edgeThreshold` 是折边敏感度（夹角小于它不描），和 CPU 折边线同一口径。
-   */
   private _updateLineResolution(canvas: HTMLCanvasElement): void {
     const w = canvas.width || 1;
     const h = canvas.height || 1;
@@ -2465,26 +2129,26 @@ export class S3MViewer {
     return Math.min(canvasHeight, cssHeight * cap);
   }
 
+  /** 按 datasetId 或全部数据集遍历 tileset */
+  private _forEachTileset(datasetId: string | undefined, fn: (ts: S3MTileset) => void): void {
+    if (datasetId) {
+      const ts = this.datasets.get(datasetId)?.tileset;
+      if (ts) fn(ts);
+      return;
+    }
+    for (const entry of this.datasets.values()) if (entry.tileset) fn(entry.tileset);
+  }
+
   /** 当前纹理缓存条数上限 */
   get maxImageCache(): number {
     return this.options.maxImageCache ?? 128;
   }
 
-  /**
-   * 调整纹理缓存条数。不传 `datasetId` 时对所有已存在数据集立即生效，
-   * 并作为之后新增数据集的默认值。缓存是 LRU，降下来不会立刻释放，下次淘汰时生效。
-   */
+  /** 调整纹理缓存条数（不传 datasetId 时对全部数据集生效并设为默认值） */
   setMaxImageCache(n: number, datasetId?: string): void {
     const next = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : 128;
-    if (datasetId) {
-      const entry = this.datasets.get(datasetId);
-      if (entry?.tileset) entry.tileset.maxImageCache = next;
-    } else {
-      this.options.maxImageCache = next;
-      for (const entry of this.datasets.values()) {
-        if (entry.tileset) entry.tileset.maxImageCache = next;
-      }
-    }
+    if (!datasetId) this.options.maxImageCache = next;
+    this._forEachTileset(datasetId, (ts) => { ts.maxImageCache = next; });
     this._requestRepaint();
   }
 
@@ -2493,22 +2157,11 @@ export class S3MViewer {
     return this.options.maxTriangles ?? Infinity;
   }
 
-  /**
-   * 调整每个数据集驻留三角形总数的软上限（默认 Infinity = 不限制）。
-   * 不传 `datasetId` 时对所有已存在数据集立即生效，并作为之后新增数据集的默认值。
-   * 实际裁剪发生在下一次 `update()` 末尾，不会当场掉内容。
-   */
+  /** 调整每个数据集驻留三角形总数的软上限（不传 datasetId 时对全部生效） */
   setMaxTriangles(n: number, datasetId?: string): void {
     const next = n > 0 ? n : Infinity;
-    if (datasetId) {
-      const entry = this.datasets.get(datasetId);
-      if (entry?.tileset) entry.tileset.setMaxTriangles(next);
-    } else {
-      this.options.maxTriangles = next;
-      for (const entry of this.datasets.values()) {
-        if (entry.tileset) entry.tileset.setMaxTriangles(next);
-      }
-    }
+    if (!datasetId) this.options.maxTriangles = next;
+    this._forEachTileset(datasetId, (ts) => ts.setMaxTriangles(next));
   }
 
   /** 当前每个数据集的驻留显存/内存字节预算。Infinity = 不限制 */
@@ -2516,22 +2169,11 @@ export class S3MViewer {
     return this.options.maxMemory ?? Infinity;
   }
 
-  /**
-   * 调整每个数据集驻留显存字节数的软上限（默认 Infinity = 不限制）。
-   * 不传 `datasetId` 时对所有已存在数据集立即生效，并作为之后新增数据集的默认值。
-   * 实际裁剪发生在每帧调度末尾（make-before-break），不会当场开洞。
-   */
+  /** 调整每个数据集驻留显存字节数的软上限（不传 datasetId 时对全部生效） */
   setMaxMemory(bytes: number, datasetId?: string): void {
     const next = Number.isFinite(bytes) && bytes > 0 ? bytes : Infinity;
-    if (datasetId) {
-      const entry = this.datasets.get(datasetId);
-      if (entry?.tileset) (entry.tileset as any).setMaxMemory(next);
-    } else {
-      this.options.maxMemory = next;
-      for (const entry of this.datasets.values()) {
-        if (entry.tileset) (entry.tileset as any).setMaxMemory(next);
-      }
-    }
+    if (!datasetId) this.options.maxMemory = next;
+    this._forEachTileset(datasetId, (ts) => ts.setMaxMemory(next));
   }
 
   /** 当前各向异性过滤上限。Infinity = 不封顶 */
@@ -2541,18 +2183,14 @@ export class S3MViewer {
 
   /**
    * 调整本图层的各向异性过滤上限（默认 Infinity = 取 GPU 最大值）。
-   *
-   * 与 0.4.22 之前不同：已上传的纹理**会立刻跟着变**（改 sampling 参数 + 重传，
-   * 不需要重新解码，也不需要重载瓦片），所以切 `lightingPreset: 'supermap'` 时
-   * 立面清晰度是当场变的，不再等新瓦片。
+   * 已上传的纹理会立刻跟着改 sampling 参数并重传（不重解码、不重载瓦片）。
    */
   setAnisotropyCap(cap: number): void {
     const next = Number.isFinite(cap) && cap > 0 ? Math.max(1, cap) : Infinity;
     this.options.anisotropyCap = next;
-    // 同步模块级默认：直接调 createTexture / buildTileObjects 的老用法仍读它
     const gpuMax = this.renderer?.capabilities.getMaxAnisotropy?.() ?? 1;
     setMaxAnisotropy(gpuMax, next);
-    this._applyRenderProfile({ anisotropyCap: next });
+    this._styles.applyRenderProfile({ anisotropyCap: next });
   }
 
   /** 当前纹理长边像素上限。Infinity = 不限制 */
@@ -2560,19 +2198,12 @@ export class S3MViewer {
     return this.options.maxTextureSize ?? Infinity;
   }
 
-  /**
-   * 调整纹理长边像素上限（默认 Infinity = 不限制）。
-   * 只影响之后解码的纹理；非图集的 RGBA / WebP 产物按 2× 减半逼近上限。
-   *
-   * 图层级：只改本层，同页其它图层不受影响（同时同步模块级默认，照顾直接调
-   * `createTexture` 的老用法）。已解码的纹理不会重解 —— 那是另一件事。
-   */
+  /** 调整纹理长边像素上限（仅影响之后解码的非图集 RGBA/WebP 纹理） */
   setMaxTextureSize(n: number): void {
     const next = Number.isFinite(n) && n >= 1 ? n : Infinity;
     this.options.maxTextureSize = next;
     setTextureSizeCap(next);
-    // 只推给数据集，不动材质也不重传纹理（尺寸上限只影响「之后解码」的纹理）
-    this._datasetManager.setRenderProfile({ textureOptions: this._textureOptions() });
+    this._datasetManager.setRenderProfile({ textureOptions: this._styles.textureOptions() });
     this._requestRepaint();
   }
 
@@ -2653,22 +2284,8 @@ export class S3MViewer {
   /* ------------------------------------------------- 交互期暂缓提交（瓦片进场景） */
 
   /**
-   * 提交闸门：手势进行中且开了 `calmWhileInteracting` 时，瓦片建好也先排队。
-   *
-   * 和 `pauseRefine` / 切片预算的区别：那两个管的是「少做新工作」，这里管的是
-   * 「已经做好的工作不要落在手势的某一帧里」。进场景那一步（纹理上传、
-   * program 首次编译、棱线生成）是同步且不可切分的，实测加载期拖拽时
-   * 有过 638ms 的单帧停顿 —— 就是它。
-   */
-  /**
    * 提交闸门：**相机在动就关**——用户手势和程序镜头（演出 flyTo / easeTo）都算。
-   *
-   * 之前只认 `interacting`（用户手势），结果演出自己推镜头时瓦片照常进场，
-   * 每次 LOD 跨档都是一批瓦片同时上传纹理 / 首次编译，尖峰正好压在动画最显眼的时候
-   * （实测每 2~3 秒一次 60~130ms，最长 880ms，全部 `mapIsMoving: 1`）。
-   *
-   * 相机在动时画面本来就在快速变化，晚几帧补细节几乎看不出来；停住（幕间停留）
-   * 时再按帧放闸，观感是「停下来就清晰」而不是「一动就一顿」。
+   * 相机在动时画面本来就在快速变化，晚几帧补细节几乎看不出来；停住时再按帧放闸。
    */
   private readonly _commitGateFn = (): boolean =>
     this._calmWhileInteracting && (this._interacting || this._cameraMoving);
@@ -2767,23 +2384,11 @@ export class S3MViewer {
    */
   setLodRangeScale(scale: number, datasetId?: string): void {
     if (scale <= 0) return;
-    if (datasetId) {
-      const entry = this.datasets.get(datasetId);
-      if (entry?.tileset) entry.tileset.lodRangeScale = scale;
-    } else {
-      this._lodRangeScale = scale;
-      for (const entry of this.datasets.values()) {
-        if (entry.tileset) entry.tileset.lodRangeScale = scale;
-      }
-    }
+    if (!datasetId) this._lodRangeScale = scale;
+    this._forEachTileset(datasetId, (ts) => { ts.lodRangeScale = scale; });
     this._requestRepaint();
   }
 
-  /**
-   * 泼溅实例按视深 back-to-front 重排：alpha 混合是顺序相关的，
-   * 乱序混合就是满屏彩色噪点。相机没动且没有新瓦片时整个跳过；
-   * 单个瓦片顺序本来就对时 sortSplatMesh 内部也会跳过重写。
-   */
   /** @internal 泼溅按视深重排，见 viewer/SplatLayer.ts */
   _sortSplats(): void {
     this._splats.sort(this.camera, this._pointClouds);
@@ -3200,24 +2805,7 @@ export class S3MViewer {
 
   /** 所有数据集合并后的经纬度包围盒 */
   getBounds(): [[number, number], [number, number]] | null {
-    let minLon = Infinity;
-    let minLat = Infinity;
-    let maxLon = -Infinity;
-    let maxLat = -Infinity;
-    for (const entry of this.datasets.values()) {
-      // 同 DatasetManager.getBounds：退化 / 越界的 geoBounds 不参与，避免视角甩到 (0,0)
-      const b = usableGeoBounds(entry.tileset?.config?.geoBounds);
-      if (!b) continue;
-      minLon = Math.min(minLon, b.left);
-      maxLon = Math.max(maxLon, b.right);
-      minLat = Math.min(minLat, b.bottom);
-      maxLat = Math.max(maxLat, b.top);
-    }
-    if (!isFinite(minLon)) return null;
-    return [
-      [minLon, minLat],
-      [maxLon, maxLat],
-    ];
+    return this._datasetManager.getBounds(false);
   }
 
   dispose(): void {

@@ -23,7 +23,7 @@
  * 这样换专题字段时全部命中缓存，不再发请求。
  */
 
-import { resolveAuthRequest, type AuthenticateFn } from './AuthFetch.js';
+import { authFetch, type AuthenticateFn } from './AuthFetch.js';
 
 const DEFAULT_ID_FIELD = 'SmID';
 const DEFAULT_CHUNK_SIZE = 200;
@@ -129,18 +129,9 @@ export class AttributeQuery {
     return `${this.dataServiceUrl}/datasources/name/${encodeURIComponent(this.datasourceName)}/datasets/name/${encodeURIComponent(this.datasetName)}`;
   }
 
-  /**
-   * 带鉴权的请求：先过 `authenticate` 钩子改写 URL / 追加 header，再走本查询的
-   * 传输层（`fetchImpl` 或全局 fetch，自定义传输不被绕过）。未配置鉴权时与旧版
-   * 行为逐字一致（参数原样透传）。
-   */
-  private async _request(url: string, init?: RequestInit): Promise<Response> {
-    const resolved = await resolveAuthRequest(url, this._authenticate, 'attributes');
-    const hookHeaders = resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : null;
-    if (!hookHeaders) return init === undefined ? this._fetch(resolved.url) : this._fetch(resolved.url, init);
-    // 钩子头在前，init 头在后：调用方显式给的头（如 Content-Type）不被覆盖
-    const headers = { ...hookHeaders, ...init?.headers } as Record<string, string>;
-    return this._fetch(resolved.url, { ...init, headers });
+  /** 带鉴权的请求：走本查询的传输层（`fetchImpl` 或全局 fetch，未配鉴权时参数原样透传） */
+  private _request(url: string, init?: RequestInit): Promise<Response> {
+    return authFetch(url, this._authenticate, 'attributes', init, this._fetch);
   }
 
   /** 累计的请求代价（不清零，用来观察整体开销） */

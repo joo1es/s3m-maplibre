@@ -93,10 +93,9 @@ abstract class Track {
     this.dim = channel.dim;
   }
 
-  /** 推进到 now 并写入通道；返回是否已结束 */
+  /** 推进到 now 并写入通道 */
   abstract advance(now: number): void;
   abstract retarget(to: Float32Array, now: number, opts: TransitionOptions): void;
-  abstract get progress(): number;
 }
 
 /** 时间驱动的补间：from → to，按缓动曲线映射进度 */
@@ -109,11 +108,6 @@ class TweenTrack extends Track {
   private _retarget: 'proportional' | 'fixed' = 'proportional';
   /** 本次补间的原始总距离，用来做等比缩时长 */
   private _span = 0;
-  private _progress = 0;
-
-  get progress(): number {
-    return this._progress;
-  }
 
   start(now: number, opts: TransitionOptions, from?: Float32Array): void {
     if (from) this._from.set(from.subarray(0, this.dim));
@@ -124,14 +118,12 @@ class TweenTrack extends Track {
     this._ease = opts.easing ? easing(opts.easing) : easing('linear');
     this._retarget = opts.retarget ?? 'proportional';
     this._span = maxDist(this._from, this.to, this.dim);
-    this._progress = 0;
     this.done = false;
   }
 
   advance(now: number): void {
     const elapsed = now - this._start - this._delay;
     const t = this._duration <= 0 ? 1 : clamp01(elapsed / this._duration);
-    this._progress = t;
     const k = this._ease(t);
     for (let i = 0; i < this.dim; i++) {
       this._cur[i] = this._from[i] + (this.to[i] - this._from[i]) * k;
@@ -149,8 +141,7 @@ class TweenTrack extends Track {
     let duration = base;
     if ((opts.retarget ?? this._retarget) !== 'fixed' && this._span > EPS) {
       const remain = maxDist(this._from, this.to, this.dim);
-      const ratio = remain / this._span;
-      duration = Math.min(base, Math.max(base * MIN_DURATION_RATIO, base * ratio));
+      duration = Math.min(base, Math.max(base * MIN_DURATION_RATIO, base * (remain / this._span)));
     }
 
     this._start = now;
@@ -158,31 +149,21 @@ class TweenTrack extends Track {
     this._duration = duration;
     this._ease = opts.easing ? easing(opts.easing) : this._ease;
     this._span = maxDist(this._from, this.to, this.dim);
-    this._progress = 0;
     this.done = false;
   }
 }
 
 /**
  * 弹簧：没有时长概念，靠物理收敛。
- *
- * 用**解析解**而不是逐帧欧拉积分：帧率抖动、切标签页回来、单帧 dt 很大，
- * 结果都一样，且不累积误差。中断时只换 target，位置和速度天然连续。
+ * 用解析解而非欧拉积分：帧率抖动、切标签页回来结果一致且不累积误差。
  */
 class SpringTrack extends Track {
   private readonly _x0 = new Float32Array(3);
   private readonly _v0 = new Float32Array(3);
-  private readonly _vel = new Float32Array(3);
   private _start = 0;
   private _k = 120;
   private _c = 14;
   private _eps = 1e-3;
-  private _progress = 0;
-
-  get progress(): number {
-    // 弹簧没有天然进度，用「距离收敛比例」近似，仅用于调试展示
-    return this._progress;
-  }
 
   start(now: number, opts: TransitionOptions, from?: Float32Array): void {
     const sp = opts.spring ?? { stiffness: 120, damping: 14 };
@@ -193,10 +174,8 @@ class SpringTrack extends Track {
     if (from) this._x0.set(from.subarray(0, this.dim));
     else this.channel.read(this._x0);
     this._v0.fill(0);
-    this._vel.fill(0);
     this._start = now;
     this.done = false;
-    this._progress = 0;
   }
 
   advance(now: number): void {
@@ -205,7 +184,6 @@ class SpringTrack extends Track {
     for (let i = 0; i < this.dim; i++) {
       const { x, v } = springAt(this._x0[i] - this.to[i], this._v0[i], this._k, this._c, t);
       this._cur[i] = this.to[i] + x;
-      this._vel[i] = v;
       if (Math.abs(x) > this._eps || Math.abs(v) > this._eps) settled = false;
     }
     this.channel.write(this._cur);
@@ -213,7 +191,6 @@ class SpringTrack extends Track {
       for (let i = 0; i < this.dim; i++) this._cur[i] = this.to[i];
       this.channel.write(this._cur);
       this.done = true;
-      this._progress = 1;
     }
   }
 
@@ -376,19 +353,15 @@ export class Animator {
 
     const now = Math.max(this._now(), this._lastTick);
     let track = this._tracks.get(key);
-    const wantSpring = isSpring;
-    const isSpringTrack = track instanceof SpringTrack;
-    const kindChanged = track != null && isSpringTrack !== wantSpring;
-
-    if (track && kindChanged) {
+    if (track && (track instanceof SpringTrack) !== isSpring) {
       this._tracks.delete(key);
       track = undefined;
     }
 
-    // 新建 track = 动画真正启动，必须把空闲的帧循环踢起来，否则第一帧等不来
-    if (!track) this.onActive?.();
     if (!track) {
-      const created = wantSpring ? new SpringTrack(key, channel) : new TweenTrack(key, channel);
+      // 新建 track = 动画真正启动，必须把空闲的帧循环踢起来，否则第一帧等不来
+      this.onActive?.();
+      const created = isSpring ? new SpringTrack(key, channel) : new TweenTrack(key, channel);
       created.to.set(to.subarray(0, channel.dim));
       created.onComplete = opts.onComplete;
       created.start(now, opts);

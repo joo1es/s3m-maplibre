@@ -19,6 +19,7 @@
  */
 import * as THREE from 'three';
 import { supportsFragDepth } from './viewer/gpuCaps.js';
+import { QUAD_VERT, createPostTarget, FullscreenQuad } from './postPass.js';
 
 /** 描边参数（全部来自 style，每帧传一次） */
 export interface GpuEdgeParams {
@@ -33,15 +34,6 @@ export interface GpuEdgeParams {
   /** 相对深度差阈值：深度突变（几何轮廓 / 前后遮挡）也算棱 */
   depthThreshold: number;
 }
-
-const QUAD_VERT = /* glsl */ `
-  out vec2 vUv;
-  void main() {
-    vUv = uv;
-    // 直接给裁剪空间坐标，不走任何矩阵 —— 全屏 quad 没有相机语义
-    gl_Position = vec4( position.xy, 0.0, 1.0 );
-  }
-`;
 
 const QUAD_FRAG = /* glsl */ `
   precision highp float;
@@ -113,8 +105,7 @@ export class GpuEdgePass {
   private height = 0;
   /** 法线通道用的覆盖材质：视空间法线编码进颜色，深度走深度纹理 */
   private readonly normalMaterial = new THREE.MeshNormalMaterial();
-  private readonly quadScene = new THREE.Scene();
-  private readonly quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private readonly quad: FullscreenQuad;
   readonly material: THREE.ShaderMaterial;
 
   constructor() {
@@ -138,17 +129,10 @@ export class GpuEdgePass {
       side: THREE.DoubleSide,
       blending: THREE.NormalBlending,
     });
-    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.material);
-    quad.frustumCulled = false;
-    quad.raycast = () => {};
-    this.quadScene.add(quad);
+    this.quad = new FullscreenQuad(this.material);
   }
 
-  /**
-   * 只依赖 `gl_FragDepth`（RT 是 `RGBA8`，不吃半精度扩展）。
-   * 判据仍要保留 `isWebGL2` 那一半：`peerDependencies` 允许 three >= 0.155，
-   * r155–r162 上 WebGL1 上下文是真会出现的，那时这个 pass 必须不参与。
-   */
+  /** 只依赖 gl_FragDepth（RT 是 RGBA8），见 viewer/gpuCaps.ts */
   supported(renderer: THREE.WebGLRenderer): boolean {
     return supportsFragDepth(renderer);
   }
@@ -157,17 +141,11 @@ export class GpuEdgePass {
   private ensureTarget(width: number, height: number): THREE.WebGLRenderTarget {
     if (this.rt && this.width === width && this.height === height) return this.rt;
     this.disposeTarget();
-    const rt = new THREE.WebGLRenderTarget(Math.max(1, width), Math.max(1, height), {
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-      format: THREE.RGBAFormat,
+    const rt = createPostTarget(width, height, {
       type: THREE.UnsignedByteType,
-      depthBuffer: true,
-      stencilBuffer: false,
-      generateMipmaps: false,
+      filter: THREE.NearestFilter,
+      depth: true,
     });
-    rt.texture.generateMipmaps = false;
-    rt.depthTexture = new THREE.DepthTexture(Math.max(1, width), Math.max(1, height), THREE.UnsignedIntType);
     this.rt = rt;
     this.width = width;
     this.height = height;
@@ -176,9 +154,6 @@ export class GpuEdgePass {
 
   /**
    * 渲一遍法线 + 深度，再把描边叠加到当前 framebuffer（调用方已画完主场景）。
-   *
-   * 注意顺序：主场景必须先画完 —— 描边 quad 要参与宿主的深度测试，
-   * 依赖主场景已经写好的深度。
    */
   render(
     renderer: THREE.WebGLRenderer,
@@ -191,7 +166,6 @@ export class GpuEdgePass {
     if (!this.supported(renderer) || width <= 0 || height <= 0) return;
     const rt = this.ensureTarget(width, height);
 
-    // ---- 1. 法线 + 深度到 RT（覆盖材质，无贴图无光照） ----
     const prevOverride = scene.overrideMaterial;
     const prevClear = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
@@ -201,10 +175,8 @@ export class GpuEdgePass {
     renderer.clear(true, true, true);
     renderer.render(scene, camera);
     scene.overrideMaterial = prevOverride;
-    renderer.setRenderTarget(null);
     renderer.setClearColor(prevClear, prevClearAlpha);
 
-    // ---- 2. 全屏描边叠加 ----
     const u = this.material.uniforms;
     u.tNormal.value = rt.texture;
     u.tDepth.value = rt.depthTexture;
@@ -215,9 +187,7 @@ export class GpuEdgePass {
     (u.uColor.value as THREE.Color).copy(params.color);
     u.uOpacity.value = params.opacity;
 
-    renderer.setViewport(0, 0, width, height);
-    renderer.resetState();
-    renderer.render(this.quadScene, this.quadCamera);
+    this.quad.render(renderer, this.material, null, width, height);
   }
 
   private disposeTarget(): void {
@@ -233,9 +203,6 @@ export class GpuEdgePass {
     this.disposeTarget();
     this.material.dispose();
     this.normalMaterial.dispose();
-    this.quadScene.traverse((o) => {
-      const mesh = o as THREE.Mesh;
-      mesh.geometry?.dispose?.();
-    });
+    this.quad.dispose();
   }
 }

@@ -47,6 +47,8 @@
  * - 纯函数、零依赖：不引 XML 库，Worker / Node / 浏览器同一份实现。
  */
 
+import { xmlAllTags, xmlBlocks, xmlTag } from '../core/BinaryReader.js';
+
 /** 解析出来的水面参数。字段名与 `.water` 里的 uniform 同名，方便对照原始文件 */
 export interface WaterEffect {
   /**
@@ -106,26 +108,23 @@ export const DEFAULT_WATER_EFFECT: Omit<WaterEffect, 'averageHeight' | 'samplers
 /** `ConstType` 里代表采样器的值（Ogre `GCT_SAMPLER2D`） */
 const CONST_TYPE_SAMPLER2D = 23;
 
-/** 抓一个 <Tag>…</Tag> 的文本内容（允许 XML 命名空间前缀） */
-function tagText(xml: string, tag: string): string | null {
-  const m = new RegExp(`<(?:[\\w.-]+:)?${tag}\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?${tag}\\s*>`, 'i').exec(xml);
-  return m ? m[1]!.trim() : null;
-}
-
 /** 归一化数字：非有限值 / 空串一律返回 null，`-0` 归一成 `+0` */
 function finiteOrNull(raw: string | null | undefined): number | null {
-  if (raw === null || raw === undefined) return null;
+  if (raw == null) return null;
   const t = raw.trim();
   if (!t) return null;
   const v = Number(t);
-  if (!Number.isFinite(v)) return null;
-  // -0 会让快照 / 断言出现「看起来相等但不 Object.is 相等」的幽灵差异
-  return v === 0 ? 0 : v;
+  return Number.isFinite(v) ? (v === 0 ? 0 : v) : null;
+}
+
+/** 向量按分量数校验：少一个分量或含非法值就回退默认副本 */
+function vecOrDefault<T extends number[]>(floats: Array<number | null>, fallback: readonly number[]): T {
+  if (floats.length !== fallback.length || floats.some((v) => v === null)) return [...fallback] as T;
+  return floats as T;
 }
 
 /**
  * 解析一份 `.water` 文本。
- *
  * 不是水面特效配置（无 `WaterEffect` 标记）时返回 `null` —— 调用方据此保持旧路径。
  */
 export function parseWaterEffect(text: string): WaterEffect | null {
@@ -137,7 +136,7 @@ export function parseWaterEffect(text: string): WaterEffect | null {
   if (!/<(?:[\w.-]+:)?WaterEffect\b/i.test(xml)) return null;
 
   const out: WaterEffect = {
-    averageHeight: finiteOrNull(tagText(xml, 'AverageHeight')),
+    averageHeight: finiteOrNull(xmlTag(xml, 'AverageHeight')),
     ...DEFAULT_WATER_EFFECT,
     // 元组要复制，否则所有实例共享同一个数组引用，改一个全变
     waterColour: [...DEFAULT_WATER_EFFECT.waterColour] as WaterEffect['waterColour'],
@@ -147,52 +146,20 @@ export function parseWaterEffect(text: string): WaterEffect | null {
   };
 
   // 逐个 GpuConstantDefinition 收集：顶点段与片元段的常量名不重复，合并成一张表
-  const defs = xml.matchAll(
-    /<(?:[\w.-]+:)?GpuConstantDefinition\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?GpuConstantDefinition\s*>/gi
-  );
-  for (const m of defs) {
-    const body = m[1]!;
-    const name = tagText(body, 'Name');
+  for (const body of xmlBlocks(xml, 'GpuConstantDefinition')) {
+    const name = xmlTag(body, 'Name');
     if (!name) continue;
 
-    const constType = finiteOrNull(tagText(body, 'ConstType'));
-    const floats = [...body.matchAll(/<(?:[\w.-]+:)?Float\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?Float\s*>/gi)].map((f) =>
-      finiteOrNull(f[1])
-    );
-
-    if (constType === CONST_TYPE_SAMPLER2D) {
+    if (finiteOrNull(xmlTag(body, 'ConstType')) === CONST_TYPE_SAMPLER2D) {
       if (!out.samplers.includes(name)) out.samplers.push(name);
       continue;
     }
 
-    // 向量按分量数校验：少一个分量就整体丢弃，半个颜色比没有颜色更糟
-    const vec4 = (fallback: [number, number, number, number]): [number, number, number, number] => {
-      if (floats.length !== 4 || floats.some((v) => v === null)) return fallback;
-      return floats as [number, number, number, number];
-    };
-
-    switch (name) {
-      case 'waterColour':
-        out.waterColour = vec4([...DEFAULT_WATER_EFFECT.waterColour] as WaterEffect['waterColour']);
-        break;
-      case 'tintColour':
-        out.tintColour = vec4([...DEFAULT_WATER_EFFECT.tintColour] as WaterEffect['tintColour']);
-        break;
-      case 'bumpSpeed': {
-        const ok = floats.length === 2 && floats.every((v) => v !== null);
-        out.bumpSpeed = ok
-          ? [floats[0]!, floats[1]!]
-          : ([...DEFAULT_WATER_EFFECT.bumpSpeed] as WaterEffect['bumpSpeed']);
-        break;
-      }
-      default: {
-        // 标量：只认第一个有限值
-        const v = floats[0];
-        if (v === null || v === undefined) break;
-        if (name in DEFAULT_WATER_EFFECT) {
-          (out as unknown as Record<string, number>)[name] = v;
-        }
-      }
+    const floats = xmlAllTags(body, 'Float').map(finiteOrNull);
+    if (name === 'waterColour' || name === 'tintColour' || name === 'bumpSpeed') {
+      (out as unknown as Record<string, number[]>)[name] = vecOrDefault(floats, DEFAULT_WATER_EFFECT[name]);
+    } else if (floats[0] != null && name in DEFAULT_WATER_EFFECT) {
+      (out as unknown as Record<string, number>)[name] = floats[0];
     }
   }
 
