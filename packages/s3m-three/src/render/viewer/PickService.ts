@@ -28,17 +28,9 @@ import {
 import type { InstanceFeature } from '../../core/FeatureInfo.js';
 import { resolveRotationMatrix } from '../FeatureStyleManager.js';
 import { splatCenterBounds } from '../SplatMaterial.js';
-import type { GeoPackageEntry, SegmentBox } from '../../core/types.js';
-import type { PickResult, PickableRef } from '../S3MViewer.js';
-
-interface MeshUserData {
-  pickId?: number;
-  datasetId?: string;
-  skeletonName?: string;
-  isGaussianSplat?: boolean;
-  geoRef?: GeoPackageEntry;
-  [key: string]: unknown;
-}
+import type { GeoPackageEntry, PickSegment, SegmentBox } from '../../core/types.js';
+import type { SceneAnchorLike } from '../tilePlacement.js';
+import type { MeshUserData, PickResult, PickableRef } from './types.js';
 
 /** 拾取 ID 只有 2 个字节（RG 两个通道），65534 是安全上限 */
 export const MAX_PICK_ID = 65534;
@@ -49,15 +41,7 @@ export interface PickHost {
   readonly scene: THREE.Scene | null;
   readonly canvas: HTMLCanvasElement | null;
   readonly style: { floorHeight: number };
-  readonly sceneAnchor: {
-    x: number;
-    y: number;
-    z: number;
-    meterInMercatorEast?: number;
-    meterInMercatorNorth?: number;
-    meterInMercator: number;
-    altitude?: number;
-  } | null;
+  readonly sceneAnchor: SceneAnchorLike | null;
   readonly datasets: Map<string, { name: string }>;
   readonly featureStyleManager: FeatureStyleManager;
   readonly smidMeshes: Map<number, Set<THREE.Mesh>>;
@@ -84,6 +68,54 @@ export class PickService {
   private readonly _freePickIds: number[] = [];
 
   constructor(private readonly host: PickHost) {}
+
+  /** 规范场景 ENU (x, y) → 经纬度 */
+  private _enuToLngLat(x: number, y: number): [number, number] {
+    const a = this.host.sceneAnchor!;
+    const sEast = a.meterInMercatorEast ?? a.meterInMercator;
+    const sNorth = a.meterInMercatorNorth ?? a.meterInMercator;
+    return this.host.lngLatFromWorld(x * sEast + a.x, -y * sNorth + a.y);
+  }
+
+  /** 祖先链全部可见的可拾取网格（排除隐藏层/隐藏瓦片，避免撞到看不见的墙） */
+  private _visiblePickableMeshes(): THREE.Mesh[] {
+    const out: THREE.Mesh[] = [];
+    for (const p of this.pickables.values()) {
+      let curr: THREE.Object3D | null = p.mesh;
+      let vis = true;
+      while (curr) {
+        if (!curr.visible) { vis = false; break; }
+        curr = curr.parent;
+      }
+      if (vis) out.push(p.mesh);
+    }
+    return out;
+  }
+
+  /** 先按单体顶点区间测盒，测不出时退回几何整体包围盒 */
+  private _measureOrGeoBox(geometry: THREE.BufferGeometry | undefined, segments: PickSegment[]): SegmentBox | null {
+    const box = measureSegments(geometry, segments);
+    if (box || !geometry) return box;
+    if (!geometry.boundingBox) geometry.computeBoundingBox();
+    const bb = geometry.boundingBox;
+    return bb
+      ? { minX: bb.min.x, maxX: bb.max.x, minY: bb.min.y, maxY: bb.max.y, minZ: bb.min.z, maxZ: bb.max.z, count: 0, triangles: 0 }
+      : null;
+  }
+
+  /** 把单体自定义旋转解析成 Matrix3 + pivot（无旋转时返回 null） */
+  private _resolveRotation(off: { rotation?: unknown; pivot?: [number, number, number] }): {
+    m3: THREE.Matrix3;
+    piv: THREE.Vector3;
+  } | null {
+    if (!off.rotation) return null;
+    const r = resolveRotationMatrix(off.rotation as Parameters<typeof resolveRotationMatrix>[0]);
+    if (!r) return null;
+    return {
+      m3: new THREE.Matrix3().set(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]),
+      piv: off.pivot ? new THREE.Vector3(off.pivot[0], off.pivot[1], off.pivot[2]) : new THREE.Vector3(0, 0, 0),
+    };
+  }
 
   /** 分配一个 pickId（优先复用回收的） */
   allocPickId(): number {
@@ -211,25 +243,7 @@ export class PickService {
       }
     }
 
-    if (!box) {
-      box = measureSegments(ref.mesh.geometry, segments);
-      if (!box && ref.mesh.geometry) {
-        if (!ref.mesh.geometry.boundingBox) ref.mesh.geometry.computeBoundingBox();
-        const bb = ref.mesh.geometry.boundingBox;
-        if (bb) {
-          box = {
-            minX: bb.min.x,
-            maxX: bb.max.x,
-            minY: bb.min.y,
-            maxY: bb.max.y,
-            minZ: bb.min.z,
-            maxZ: bb.max.z,
-            count: 0,
-            triangles: 0,
-          };
-        }
-      }
-    }
+    if (!box) box = this._measureOrGeoBox(ref.mesh.geometry, segments);
     const geometry = ref.mesh.geometry;
     const triangles = totalTriangles > 0 ? totalTriangles : (geometry.index ? Math.round(geometry.index.count / 3) : 0);
     const attributes = buildAttributes({ smid, box, triangles, floorHeight: this.host.style.floorHeight });
@@ -239,9 +253,7 @@ export class PickService {
       const v = new THREE.Vector3((box.minX + box.maxX) / 2, (box.minY + box.maxY) / 2, (box.minZ + box.maxZ) / 2);
       v.applyMatrix4(ref.mesh.matrixWorld);
       const c = this.host.toCanonicalScene(v, ref.mesh);
-      const sEast = this.host.sceneAnchor.meterInMercatorEast ?? this.host.sceneAnchor.meterInMercator;
-      const sNorth = this.host.sceneAnchor.meterInMercatorNorth ?? this.host.sceneAnchor.meterInMercator;
-      centerLngLat = this.host.lngLatFromWorld(c.x * sEast + this.host.sceneAnchor.x, -c.y * sNorth + this.host.sceneAnchor.y);
+      centerLngLat = this._enuToLngLat(c.x, c.y);
     }
 
     // 精确命中点求交计算
@@ -261,26 +273,14 @@ export class PickService {
       // 先反解瓦片级放置，再叠单体位移 —— 位移是「米」，必须落在规范 ENU 里
       const finalPos = this.host.toCanonicalScene(hitPoint, ref.mesh).clone();
 
-      if (off.rotation) {
-        const rotMat = resolveRotationMatrix(off.rotation);
-        if (rotMat) {
-          const m3 = new THREE.Matrix3().set(
-            rotMat[0], rotMat[1], rotMat[2],
-            rotMat[3], rotMat[4], rotMat[5],
-            rotMat[6], rotMat[7], rotMat[8]
-          );
-          const piv = off.pivot ? new THREE.Vector3(off.pivot[0], off.pivot[1], off.pivot[2]) : new THREE.Vector3(0, 0, 0);
-          finalPos.sub(piv).applyMatrix3(m3).add(piv);
-        }
-      }
+      const rot = this._resolveRotation(off);
+      if (rot) finalPos.sub(rot.piv).applyMatrix3(rot.m3).add(rot.piv);
 
       if (trans) finalPos.add(new THREE.Vector3(trans[0], trans[1], trans[2]));
       else if (elev) finalPos.z += elev;
 
       point = [finalPos.x, finalPos.y, finalPos.z];
-      const sEast = this.host.sceneAnchor.meterInMercatorEast ?? this.host.sceneAnchor.meterInMercator;
-      const sNorth = this.host.sceneAnchor.meterInMercatorNorth ?? this.host.sceneAnchor.meterInMercator;
-      lngLat = this.host.lngLatFromWorld(finalPos.x * sEast + this.host.sceneAnchor.x, -finalPos.y * sNorth + this.host.sceneAnchor.y);
+      lngLat = this._enuToLngLat(finalPos.x, finalPos.y);
       altitude = finalPos.z + (this.host.sceneAnchor.altitude ?? 0);
     } else if (centerLngLat && box && this.host.sceneAnchor) {
       lngLat = centerLngLat;
@@ -344,8 +344,6 @@ export class PickService {
       floorHeight: this.host.style.floorHeight,
     });
 
-    const sEast = anchor.meterInMercatorEast ?? anchor.meterInMercator;
-    const sNorth = anchor.meterInMercatorNorth ?? anchor.meterInMercator;
     let point: [number, number, number] | null = null;
     let lngLat: [number, number] | null = null;
     let altitude: number | null = null;
@@ -354,7 +352,7 @@ export class PickService {
     if (hitPoint) {
       const c = this.host.toCanonicalScene(hitPoint, mesh);
       point = [c.x, c.y, c.z];
-      lngLat = this.host.lngLatFromWorld(c.x * sEast + anchor.x, -c.y * sNorth + anchor.y);
+      lngLat = this._enuToLngLat(c.x, c.y);
       altitude = c.z + (anchor.altitude ?? 0);
       // 泼溅命中的就是一个高斯，没有「单体中心」可言，用命中点当中心
       centerLngLat = lngLat;
@@ -365,7 +363,7 @@ export class PickService {
         (box.minZ + box.maxZ) / 2
       ).applyMatrix4(mesh.matrixWorld);
       const c = this.host.toCanonicalScene(v, mesh);
-      centerLngLat = this.host.lngLatFromWorld(c.x * sEast + anchor.x, -c.y * sNorth + anchor.y);
+      centerLngLat = this._enuToLngLat(c.x, c.y);
       altitude = c.z + (anchor.altitude ?? 0);
     }
 
@@ -421,13 +419,9 @@ export class PickService {
     const target = new THREE.Vector3();
     const intersect = ray.intersectPlane(groundPlane, target);
     if (intersect) {
-      const sEast = this.host.sceneAnchor.meterInMercatorEast ?? this.host.sceneAnchor.meterInMercator;
-      const sNorth = this.host.sceneAnchor.meterInMercatorNorth ?? this.host.sceneAnchor.meterInMercator;
-      const lngLat = this.host.lngLatFromWorld(intersect.x * sEast + this.host.sceneAnchor.x, -intersect.y * sNorth + this.host.sceneAnchor.y);
-      const altitude = intersect.z + (this.host.sceneAnchor.altitude ?? 0);
       return {
-        lngLat,
-        altitude,
+        lngLat: this._enuToLngLat(intersect.x, intersect.y),
+        altitude: intersect.z + (this.host.sceneAnchor.altitude ?? 0),
         point: [intersect.x, intersect.y, intersect.z],
       };
     }
@@ -451,17 +445,7 @@ export class PickService {
     maxDistance: number
   ): { distance: number; point: [number, number, number] } | null {
     if (!this.host.scene) return null;
-    const meshes = [...this.pickables.values()]
-      .map((p) => p.mesh)
-      .filter((m) => {
-        // 被隐藏的单体所在网格、以及整层隐藏的都要排除，否则会「撞到看不见的墙」
-        let curr: THREE.Object3D | null = m;
-        while (curr) {
-          if (!curr.visible) return false;
-          curr = curr.parent;
-        }
-        return true;
-      });
+    const meshes = this._visiblePickableMeshes();
     if (!meshes.length) return null;
 
     const raycaster = new THREE.Raycaster();
@@ -492,17 +476,7 @@ export class PickService {
     const raycaster = new THREE.Raycaster();
     raycaster.ray.copy(ray);
 
-    const meshes = [...this.pickables.values()]
-      .map((p) => p.mesh)
-      .filter((m) => {
-        let curr: THREE.Object3D | null = m;
-        while (curr) {
-          if (!curr.visible) return false;
-          curr = curr.parent;
-        }
-        return true;
-      });
-    const hits = raycaster.intersectObjects(meshes, false);
+    const hits = raycaster.intersectObjects(this._visiblePickableMeshes(), false);
     if (!hits.length) return [];
 
     const results: PickResult[] = [];
@@ -598,23 +572,7 @@ export class PickService {
         if (entry) {
           const bId = pickEntryId(entry);
           const resolved = resolveFeature(geoRef, bId);
-          box = measureSegments(mesh.geometry, resolved.segments);
-          if (!box && mesh.geometry) {
-            if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
-            const bb = mesh.geometry.boundingBox;
-            if (bb) {
-              box = {
-                minX: bb.min.x,
-                maxX: bb.max.x,
-                minY: bb.min.y,
-                maxY: bb.max.y,
-                minZ: bb.min.z,
-                maxZ: bb.max.z,
-                count: 0,
-                triangles: 0,
-              };
-            }
-          }
+          box = this._measureOrGeoBox(mesh.geometry, resolved.segments);
         }
       }
 
@@ -634,18 +592,7 @@ export class PickService {
         const off = smid != null ? this.host.featureStyleManager.getFeatureEffectiveOffset(smid) : {};
         const trans = off.translation;
         const elev = off.elevation;
-
-        const rotMat = off.rotation ? resolveRotationMatrix(off.rotation) : null;
-        let rotM3: THREE.Matrix3 | null = null;
-        let rotPiv: THREE.Vector3 | null = null;
-        if (rotMat) {
-          rotM3 = new THREE.Matrix3().set(
-            rotMat[0], rotMat[1], rotMat[2],
-            rotMat[3], rotMat[4], rotMat[5],
-            rotMat[6], rotMat[7], rotMat[8]
-          );
-          rotPiv = off.pivot ? new THREE.Vector3(off.pivot[0], off.pivot[1], off.pivot[2]) : new THREE.Vector3(0, 0, 0);
-        }
+        const rot = this._resolveRotation(off);
 
         // GPU 路径：位移发生在顶点着色器里，包围盒要按同一套公式在 CPU 复算，
         // 否则「运动中的车」的包围盒会停在路径原点（相机 fitBounds / 属性过滤都会错）。
@@ -660,9 +607,9 @@ export class PickService {
         }
 
         for (const c of corners) {
-          if (rotM3 && rotPiv) c.sub(rotPiv).applyMatrix3(rotM3).add(rotPiv);
+          if (rot) c.sub(rot.piv).applyMatrix3(rot.m3).add(rot.piv);
           if (headM3) {
-            const piv = rotPiv ?? new THREE.Vector3(0, 0, 0);
+            const piv = rot?.piv ?? new THREE.Vector3(0, 0, 0);
             c.sub(piv).applyMatrix3(headM3).add(piv);
           }
           if (trans) c.add(new THREE.Vector3(trans[0], trans[1], trans[2]));
@@ -670,9 +617,7 @@ export class PickService {
           if (gpuPose) c.add(new THREE.Vector3(gpuPose.pos[0], gpuPose.pos[1], gpuPose.pos[2]));
 
           c.applyMatrix4(mesh.matrixWorld);
-          const sEast = this.host.sceneAnchor.meterInMercatorEast ?? this.host.sceneAnchor.meterInMercator;
-          const sNorth = this.host.sceneAnchor.meterInMercatorNorth ?? this.host.sceneAnchor.meterInMercator;
-          const [lng, lat] = this.host.lngLatFromWorld(c.x * sEast + this.host.sceneAnchor.x, -c.y * sNorth + this.host.sceneAnchor.y);
+          const [lng, lat] = this._enuToLngLat(c.x, c.y);
           if (lng < minLng) minLng = lng;
           if (lng > maxLng) maxLng = lng;
           if (lat < minLat) minLat = lat;
@@ -721,6 +666,4 @@ export class PickService {
       triangles: geometry.index ? Math.round(geometry.index.count / 3) : 0,
     };
   }
-
-  /** 选中/取消选中单体。`silent` 为 true 时不回调 onPick。 */
 }

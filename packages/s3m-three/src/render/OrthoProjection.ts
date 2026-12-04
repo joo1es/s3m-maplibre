@@ -155,37 +155,7 @@ export function extractFovRadians(arg: unknown, fallback?: number | null): numbe
  * 调用方应保持透视并记一次告警。
  */
 export function buildOrthoMVP(input: OrthoInput, params: OrthoParams): OrthoMVP | null {
-  const p = input.projectionMatrix;
-  if (!p || p.length < 16) return null;
-
-  const pMat = new THREE.Matrix4().fromArray(Array.from(p));
-  const mvp = new THREE.Matrix4().fromArray(Array.from(input.mvp));
-  if (pMat.determinant() === 0) return null;
-  // 投影矩阵必须和本帧 fov 对得上，否则两个输入矩阵不同源
-  if (!matchesFov(pMat, params.fov)) return null;
-
-  const view = pMat.clone().invert().multiply(mvp);
-  // 数值健全性：P × (P⁻¹ × MVP) 必须还原 MVP（NaN / 溢出会在这里现形）
-  if (!closeTo(pMat.clone().multiply(view), Array.from(input.mvp))) return null;
-  // 同源性：反推结果必须是仿射变换（带投影分量说明两个矩阵不同源）
-  if (!isAffine(view)) return null;
-  // fov 校验：输入的投影矩阵必须与本帧要求的 fov 一致
-  if (!matchesFov(pMat, params.fov)) return null;
-
-  const { distance, fov, aspect } = params;
-  if (!(distance > 0) || !(fov > 0) || !(aspect > 0)) return null;
-
-  const halfH = distance * Math.tan(fov / 2);
-  const halfW = halfH * aspect;
-
-  // 裁剪面沿用 MapLibre 给的， clipping 行为和透视一致；缺失时用兜底值
-  let near = input.nearZ != null && input.nearZ > 0 ? input.nearZ : 1;
-  let far = input.farZ != null && input.farZ > near ? input.farZ : distance * 4 + 1000;
-  if (!(far > near)) far = near + 1000;
-
-  const ortho = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, near, far);
-  ortho.updateProjectionMatrix();
-  return { matrix: ortho.projectionMatrix.clone().multiply(view), view };
+  return buildBlendedMVP(input, params, 1);
 }
 
 /**

@@ -42,6 +42,7 @@
  */
 import * as THREE from 'three';
 import { supportsHalfFloatTargets } from './viewer/gpuCaps.js';
+import { QUAD_VERT, createPostTarget, FullscreenQuad } from './postPass.js';
 
 /** 公共选项（S3MViewerOptions.motionBlur 的形状） */
 export interface MotionBlurOptions {
@@ -120,13 +121,12 @@ export interface MotionBlurParams {
   mvpInverse: THREE.Matrix4;
 }
 
-const QUAD_VERT = /* glsl */ `
-  out vec2 vUv;
-  void main() {
-    vUv = uv;
-    // 直接给裁剪空间坐标，不走任何矩阵 —— 全屏 quad 没有相机语义（同 GpuEdgePass）
-    gl_Position = vec4( position.xy, 0.0, 1.0 );
-  }
+/** GLSL3 上屏补偿：toneMapping + linearToOutputTexel（不能用含 gl_FragColor 的内置 chunk） */
+const GLSL3_OUTPUT_TAIL = /* glsl */ `
+    #if defined( TONE_MAPPING )
+      fragColor.rgb = toneMapping( fragColor.rgb );
+    #endif
+    fragColor = linearToOutputTexel( fragColor );
 `;
 
 /** afterimage 累积：new = cur×(1-damp) + prev×damp，premultiplied 颜色直接线性混合 */
@@ -145,10 +145,7 @@ const BLEND_FRAG = /* glsl */ `
   }
 `;
 
-/**
- * 上屏合成：把 RT 的线性 premultiplied 结果转回宿主 framebuffer。
- * 色调映射 + linear→sRGB 必须在这里补（three 只对渲染到屏幕的片元做这两步）。
- */
+/** 上屏合成：把 RT 的线性 premultiplied 结果转回宿主 framebuffer */
 const COMPOSITE_FRAG = /* glsl */ `
   uniform sampler2D tSrc;
   uniform sampler2D tDepth;
@@ -157,30 +154,16 @@ const COMPOSITE_FRAG = /* glsl */ `
 
   void main() {
     float d = texture( tDepth, vUv ).x;
-    // 没有几何（天空 / 底图）不画也不写深度：与直渲「这里没画过」完全一致
     if ( d >= 0.999999 ) discard;
     vec4 c = texture( tSrc, vUv );
     if ( c.a <= 0.004 ) discard;
-    // 写回本帧几何的深度：后画的宿主图层照旧能被 S3M 建筑挡住
     gl_FragDepth = d;
     fragColor = c;
-    // 色调映射 + linear→输出色彩空间，必须自己补：three 只在渲染到屏幕时自动做，
-    // 走 RT 中转的合成拿到的仍是线性值。这里没有用那两段现成的 chunk ——
-    // 它们内部硬写 gl_FragColor，而 GLSL3 下 three 不再注入对应别名
-    // （WebGLProgram 里 glslVersion === GLSL3 的分支取空串），展开必然编译失败。
-    // toneMapping() 与 linearToOutputTexel() 都由 three 的 prefixFragment 提供，
-    // 跟着 renderer.toneMapping / outputColorSpace 走，逻辑与原 chunk 等价。
-    #if defined( TONE_MAPPING )
-      fragColor.rgb = toneMapping( fragColor.rgb );
-    #endif
-    fragColor = linearToOutputTexel( fragColor );
+    ${GLSL3_OUTPUT_TAIL}
   }
 `;
 
-/**
- * velocity：用上一帧 MVP 反推每像素裁剪空间速度，沿速度 8 tap 采样求平均。
- * 速度是相机运动的（地图场景的主要运动源）；单体动画不在其内。
- */
+/** velocity：用上一帧 MVP 反推每像素裁剪空间速度，沿速度 8 tap 采样求平均 */
 const VELOCITY_FRAG = /* glsl */ `
   uniform sampler2D tCur;
   uniform sampler2D tDepth;
@@ -194,16 +177,13 @@ const VELOCITY_FRAG = /* glsl */ `
     float d = texture( tDepth, vUv ).x;
     if ( d >= 0.999999 ) discard;
 
-    // ndc → 上一帧 ndc：相机没动 → 速度为 0；快速平移 → 沿运动方向拉丝
     vec4 ray = uCurInv * vec4( vUv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0 );
     vec4 prevClip = uPrevMvp * ray;
     vec2 prevUv = ( prevClip.xy / prevClip.w ) * 0.5 + 0.5;
     vec2 vel = prevUv - vUv;
-    // 拖影上限（屏幕宽度的百分比）：瞬移 / 视角跳变时不整屏拉丝
     float len = length( vel );
     if ( len > uMaxOffset ) vel *= uMaxOffset / len;
 
-    // premultiplied 颜色的平均仍是 premultiplied —— alpha 通道一起被平均
     vec4 acc = vec4( 0.0 );
     for ( int i = 0; i < 8; i++ ) {
       float t = ( float( i ) + 0.5 ) / 8.0 - 0.5;
@@ -214,13 +194,21 @@ const VELOCITY_FRAG = /* glsl */ `
 
     gl_FragDepth = d;
     fragColor = acc;
-    // 同合成 pass：这两个 chunk 内部写 gl_FragColor，GLSL3 下不能用，只能内联
-    #if defined( TONE_MAPPING )
-      fragColor.rgb = toneMapping( fragColor.rgb );
-    #endif
-    fragColor = linearToOutputTexel( fragColor );
+    ${GLSL3_OUTPUT_TAIL}
   }
 `;
+
+const PREMULT_SCREEN_BLEND = {
+  transparent: true,
+  blending: THREE.CustomBlending,
+  blendSrc: THREE.OneFactor,
+  blendDst: THREE.OneMinusSrcAlphaFactor,
+  blendSrcAlpha: THREE.OneFactor,
+  blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+  depthTest: true,
+  depthWrite: true,
+  side: THREE.DoubleSide,
+} as const;
 
 export class MotionBlurPass {
   /** 本帧场景（线性颜色 + 深度纹理，两种模式共用） */
@@ -237,27 +225,17 @@ export class MotionBlurPass {
   private width = 0;
   private height = 0;
 
-  /** afterimage 累积材质（渲染进 RT，无混合、无色彩转换） */
   readonly blendMat: THREE.ShaderMaterial;
-  /** 上屏合成材质（premultiplied 混合 + gl_FragDepth + tone map / sRGB 补偿） */
   private readonly compositeMat: THREE.ShaderMaterial;
-  /** velocity 一步上屏材质（同为 premultiplied + gl_FragDepth） */
   readonly velocityMat: THREE.ShaderMaterial;
-
-  private readonly quadScene = new THREE.Scene();
-  private readonly quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private readonly quad: FullscreenQuad;
 
   constructor() {
     this.blendMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
-      uniforms: {
-        tCur: { value: null },
-        tPrev: { value: null },
-        uDamp: { value: 0.55 },
-      },
+      uniforms: { tCur: { value: null }, tPrev: { value: null }, uDamp: { value: 0.55 } },
       vertexShader: QUAD_VERT,
       fragmentShader: BLEND_FRAG,
-      // 直写累积 RT：混合发生在 shader 里，不能让 fixed-function blending 再叠一次
       blending: THREE.NoBlending,
       depthTest: false,
       depthWrite: false,
@@ -265,22 +243,10 @@ export class MotionBlurPass {
     });
     this.compositeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
-      uniforms: {
-        tSrc: { value: null },
-        tDepth: { value: null },
-      },
+      uniforms: { tSrc: { value: null }, tDepth: { value: null } },
       vertexShader: QUAD_VERT,
       fragmentShader: COMPOSITE_FRAG,
-      transparent: true,
-      // RT 里是 premultiplied 颜色（场景以 NormalBlending 渲进透明底必然如此）
-      blending: THREE.CustomBlending,
-      blendSrc: THREE.OneFactor,
-      blendDst: THREE.OneMinusSrcAlphaFactor,
-      blendSrcAlpha: THREE.OneFactor,
-      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
-      depthTest: true,
-      depthWrite: true,
-      side: THREE.DoubleSide,
+      ...PREMULT_SCREEN_BLEND,
     });
     this.velocityMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -293,27 +259,12 @@ export class MotionBlurPass {
       },
       vertexShader: QUAD_VERT,
       fragmentShader: VELOCITY_FRAG,
-      transparent: true,
-      blending: THREE.CustomBlending,
-      blendSrc: THREE.OneFactor,
-      blendDst: THREE.OneMinusSrcAlphaFactor,
-      blendSrcAlpha: THREE.OneFactor,
-      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
-      depthTest: true,
-      depthWrite: true,
-      side: THREE.DoubleSide,
+      ...PREMULT_SCREEN_BLEND,
     });
-    // 一个 quad 换材质复用：blend / composite / velocity 都是全屏、无相机语义
-    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.blendMat);
-    quad.frustumCulled = false;
-    quad.raycast = () => {};
-    this.quadScene.add(quad);
+    this.quad = new FullscreenQuad(this.blendMat);
   }
 
-  /**
-   * 拖影要两个能力：写 `gl_FragDepth`（合成时把深度写回）+ 半精度颜色附件（RT 存线性值）。
-   * 缺任何一个都回退直渲 —— 判据见 `viewer/gpuCaps.ts`，别退回 `capabilities.isWebGL2`。
-   */
+  /** 拖影需要 gl_FragDepth + 半精度颜色附件，见 viewer/gpuCaps.ts */
   supported(renderer: THREE.WebGLRenderer): boolean {
     return supportsHalfFloatTargets(renderer);
   }
@@ -323,51 +274,16 @@ export class MotionBlurPass {
     this.disposeTargets();
     const w = Math.max(1, width);
     const h = Math.max(1, height);
-    // 场景 RT：颜色 + 深度纹理（深度既用于 velocity 反推，也用于合成时写回 gl_FragDepth）。
-    // HalfFloatType 是必须的：RT 里存的是 tone map 之前的线性值，UnsignedByteType 会把
-    // 高光 / 自发光（>1）clamp 到 [0,1]，合成 tone map 后与直渲有可感知色差；代价是显存 ×2。
-    this.rtScene = new THREE.WebGLRenderTarget(w, h, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      type: THREE.HalfFloatType,
-      depthBuffer: true,
-      stencilBuffer: false,
-      generateMipmaps: false,
-    });
-    this.rtScene.texture.generateMipmaps = false;
-    this.rtScene.depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
+    this.rtScene = createPostTarget(w, h, { depth: true });
     this.width = w;
     this.height = h;
   }
 
-  /** afterimage 才需要累积 RT；velocity 用不到就不建（省两份全屏 RGBA） */
+  /** afterimage 才需要累积 RT；velocity 用不到就不建 */
   private ensurePrevTargets(width: number, height: number): void {
     if (this.rtPrevRead && this.rtPrevWrite) return;
-    const w = Math.max(1, width);
-    const h = Math.max(1, height);
-    const mk = () => {
-      // WebGL 保证新分配纹理零初始化，配合「首帧 damp=0」不需要显式 clear。
-      // 与场景 RT 同为 HalfFloat：累积链的中间值同样在线性空间，clamp 会逐帧劣化高光
-      const rt = new THREE.WebGLRenderTarget(w, h, {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        format: THREE.RGBAFormat,
-        type: THREE.HalfFloatType,
-        depthBuffer: false,
-        stencilBuffer: false,
-        generateMipmaps: false,
-      });
-      rt.texture.generateMipmaps = false;
-      return rt;
-    };
-    this.rtPrevRead = mk();
-    this.rtPrevWrite = mk();
-  }
-
-  private setQuadMaterial(mat: THREE.Material): void {
-    const quad = this.quadScene.children[0] as THREE.Mesh;
-    quad.material = mat;
+    this.rtPrevRead = createPostTarget(width, height, { depth: false });
+    this.rtPrevWrite = createPostTarget(width, height, { depth: false });
   }
 
   /**
@@ -387,7 +303,7 @@ export class MotionBlurPass {
     const rtScene = this.rtScene;
     if (!rtScene) return;
 
-    // ---- 1. 场景 → RT（线性空间，透明底。clear color 状态要还原，宿主没让我们改它） ----
+    // ---- 1. 场景 → RT（线性空间，透明底） ----
     const prevClearColor = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
     renderer.setRenderTarget(rtScene);
@@ -398,52 +314,30 @@ export class MotionBlurPass {
 
     // ---- 2. 模糊 + 上屏 ----
     if (params.mode === 'velocity') {
-      // velocity：无需累积，沿速度 8 tap 采样直接上屏
       const u = this.velocityMat.uniforms;
       u.tCur.value = rtScene.texture;
       u.tDepth.value = rtScene.depthTexture;
       (u.uCurInv.value as THREE.Matrix4).copy(params.mvpInverse);
-      // 首帧（或刚从 afterimage 切过来还没 prev）prev = cur → 零速度，纯透传
       (u.uPrevMvp.value as THREE.Matrix4).copy(this._hasPrev ? this._prevMvp : params.mvp);
       u.uMaxOffset.value = params.maxOffset;
-      this.setQuadMaterial(this.velocityMat);
-      renderer.setRenderTarget(null);
-      renderer.setViewport(0, 0, width, height);
-      renderer.resetState();
-      renderer.render(this.quadScene, this.quadCamera);
+      this.quad.render(renderer, this.velocityMat, null, width, height);
     } else {
       this.ensurePrevTargets(width, height);
       if (!this.rtPrevRead || !this.rtPrevWrite) return;
-      // 累积链刚起步（首帧 / 尺寸重建 / 从 velocity 切回来）：damp 按 0，
-      // 本帧只写当前帧 —— 旧残影不该从别的模式或上一段会话里冒出来
-      const firstAccum = this._lastMode !== 'afterimage';
       const u = this.blendMat.uniforms;
       u.tCur.value = rtScene.texture;
       u.tPrev.value = this.rtPrevRead.texture;
-      // damp 由 normalizeMotionBlur 钳过、auto 已由 viewer 解析成数值，这里直传
-      u.uDamp.value = firstAccum ? 0 : params.damp;
-      this.setQuadMaterial(this.blendMat);
-      renderer.setRenderTarget(this.rtPrevWrite);
-      renderer.setViewport(0, 0, width, height);
-      renderer.render(this.quadScene, this.quadCamera);
+      u.uDamp.value = this._lastMode !== 'afterimage' ? 0 : params.damp;
+      this.quad.render(renderer, this.blendMat, this.rtPrevWrite, width, height, false);
 
       const cu = this.compositeMat.uniforms;
       cu.tSrc.value = this.rtPrevWrite.texture;
       cu.tDepth.value = rtScene.depthTexture;
-      this.setQuadMaterial(this.compositeMat);
-      renderer.setRenderTarget(null);
-      renderer.setViewport(0, 0, width, height);
-      renderer.resetState();
-      renderer.render(this.quadScene, this.quadCamera);
-      // ping-pong：本帧的累积结果成为下一帧的 prev
-      const t = this.rtPrevRead;
-      this.rtPrevRead = this.rtPrevWrite;
-      this.rtPrevWrite = t;
+      this.quad.render(renderer, this.compositeMat, null, width, height);
+      [this.rtPrevRead, this.rtPrevWrite] = [this.rtPrevWrite, this.rtPrevRead];
     }
 
     renderer.setClearColor(prevClearColor, prevClearAlpha);
-
-    // 帧末滚动：下一帧的「上一帧」就是本帧
     this._prevMvp.copy(params.mvp);
     this._hasPrev = true;
     this._lastMode = params.mode;
@@ -469,9 +363,6 @@ export class MotionBlurPass {
     this.blendMat.dispose();
     this.compositeMat.dispose();
     this.velocityMat.dispose();
-    this.quadScene.traverse((o) => {
-      const mesh = o as THREE.Mesh;
-      mesh.geometry?.dispose?.();
-    });
+    this.quad.dispose();
   }
 }

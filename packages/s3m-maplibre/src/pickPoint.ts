@@ -181,11 +181,15 @@ function probeQuad(host: Element, doc: Document, w: number, h: number, bx: numbe
  * `offsetLeft/offsetTop`（这两个偏移本来就是相对 offsetParent 量的）再试一次。
  * 两次都对不上就放弃，由调用方退回标量换算。
  */
-function measureQuad(canvas: HTMLCanvasElement, w: number, h: number): Quad | null {
+function measureQuad(
+  canvas: HTMLCanvasElement,
+  w: number,
+  h: number,
+  rect: { left: number; top: number; width: number; height: number }
+): Quad | null {
   const doc = canvas.ownerDocument as Document | undefined;
   const parent = canvas.parentElement;
   if (!doc?.createElement || !parent) return null;
-  const rect = canvas.getBoundingClientRect();
 
   const first = probeQuad(parent, doc, w, h, 0, 0);
   if (first && quadMatchesRect(first, rect)) return first;
@@ -231,8 +235,8 @@ export function canvasPointFromClient(
   const h = canvas.offsetHeight || canvas.clientHeight;
 
   if (hasTransform(canvas)) {
-    const quad = measureQuad(canvas, w, h);
-    if (quad && quadMatchesRect(quad, rect)) {
+    const quad = measureQuad(canvas, w, h, rect);
+    if (quad) {
       const inv = quadInverse(w, h, quad);
       const p = inv?.(clientX, clientY);
       if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p;

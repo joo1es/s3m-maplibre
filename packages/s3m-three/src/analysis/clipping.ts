@@ -90,24 +90,16 @@ export function planeClipping(opt: Omit<ClipPlaneOptions, 'type'>): PlaneLike[] 
 }
 
 export function boxClipping(opt: Omit<ClipBoxOptions, 'type'>): PlaneLike[] {
-  const min: Vec3 = [
-    Math.min(opt.a[0], opt.b[0]),
-    Math.min(opt.a[1], opt.b[1]),
-    Math.min(opt.a[2], opt.b[2]),
-  ];
-  const max: Vec3 = [
-    Math.max(opt.a[0], opt.b[0]),
-    Math.max(opt.a[1], opt.b[1]),
-    Math.max(opt.a[2], opt.b[2]),
-  ];
+  const min = [0, 1, 2].map((i) => Math.min(opt.a[i]!, opt.b[i]!));
+  const max = [0, 1, 2].map((i) => Math.max(opt.a[i]!, opt.b[i]!));
   // 六个面，法线一律朝盒内 —— 六个半空间求交就是「盒内」
   return [
-    { normal: [1, 0, 0], constant: -min[0] },
-    { normal: [-1, 0, 0], constant: max[0] },
-    { normal: [0, 1, 0], constant: -min[1] },
-    { normal: [0, -1, 0], constant: max[1] },
-    { normal: [0, 0, 1], constant: -min[2] },
-    { normal: [0, 0, -1], constant: max[2] },
+    { normal: [1, 0, 0], constant: -min[0]! },
+    { normal: [-1, 0, 0], constant: max[0]! },
+    { normal: [0, 1, 0], constant: -min[1]! },
+    { normal: [0, -1, 0], constant: max[1]! },
+    { normal: [0, 0, 1], constant: -min[2]! },
+    { normal: [0, 0, -1], constant: max[2]! },
   ];
 }
 

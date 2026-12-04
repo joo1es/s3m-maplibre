@@ -26,6 +26,15 @@ export interface GPUPathInfo {
   path: Path;
 }
 
+function createPathDataTexture(data: Float32Array, height: number): THREE.DataTexture {
+  const tex = new THREE.DataTexture(data, SAMPLES_PER_PATH, height, THREE.RGBAFormat, THREE.FloatType);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
 export class GPUPathManager {
   private _paths: Map<number, GPUPathInfo> = new Map();
   private _nextId = 0;
@@ -35,17 +44,16 @@ export class GPUPathManager {
 
   /** 默认空纹理，防止 WebGL 未绑定报错 */
   static readonly DUMMY_PATH_TEX: THREE.DataTexture = (() => {
-    const data = new Float32Array(SAMPLES_PER_PATH * 1 * 4);
-    const tex = new THREE.DataTexture(data, SAMPLES_PER_PATH, 1, THREE.RGBAFormat, THREE.FloatType);
-    tex.minFilter = THREE.LinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.wrapS = THREE.ClampToEdgeWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
+    const tex = createPathDataTexture(new Float32Array(SAMPLES_PER_PATH * 4), 1);
     tex.needsUpdate = true;
     return tex;
   })();
 
-  constructor() {}
+  private _disposeTexture(): void {
+    if (this._texture && this._texture !== GPUPathManager.DUMMY_PATH_TEX) {
+      this._texture.dispose();
+    }
+  }
 
   /**
    * 注册一条路径到 GPU 路径库
@@ -159,9 +167,7 @@ export class GPUPathManager {
   private _bake(): void {
     this._dirty = false;
     if (this._paths.size === 0) {
-      if (this._texture && this._texture !== GPUPathManager.DUMMY_PATH_TEX) {
-        this._texture.dispose();
-      }
+      this._disposeTexture();
       this._texture = GPUPathManager.DUMMY_PATH_TEX;
       this._data = null;
       return;
@@ -169,25 +175,12 @@ export class GPUPathManager {
 
     const maxId = this._getMaxPathId();
     const height = Math.max(maxId + 1, 1);
-    const totalPixels = SAMPLES_PER_PATH * height;
-    const bufferLength = totalPixels * 4;
+    const bufferLength = SAMPLES_PER_PATH * height * 4;
 
     if (!this._data || this._data.length !== bufferLength) {
-      if (this._texture && this._texture !== GPUPathManager.DUMMY_PATH_TEX) {
-        this._texture.dispose();
-      }
+      this._disposeTexture();
       this._data = new Float32Array(bufferLength);
-      this._texture = new THREE.DataTexture(
-        this._data,
-        SAMPLES_PER_PATH,
-        height,
-        THREE.RGBAFormat,
-        THREE.FloatType
-      );
-      this._texture.minFilter = THREE.LinearFilter;
-      this._texture.magFilter = THREE.LinearFilter;
-      this._texture.wrapS = THREE.ClampToEdgeWrapping;
-      this._texture.wrapT = THREE.ClampToEdgeWrapping;
+      this._texture = createPathDataTexture(this._data, height);
     } else {
       this._data.fill(0);
     }
@@ -296,10 +289,8 @@ export class GPUPathManager {
    * 释放纹理与显存
    */
   dispose(): void {
-    if (this._texture && this._texture !== GPUPathManager.DUMMY_PATH_TEX) {
-      this._texture.dispose();
-      this._texture = null;
-    }
+    this._disposeTexture();
+    this._texture = null;
     this._data = null;
     this._paths.clear();
   }

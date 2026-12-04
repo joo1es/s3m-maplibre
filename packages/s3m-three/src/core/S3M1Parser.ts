@@ -60,7 +60,15 @@
  *
  * 几何里**没有法线数组**，交给 GeometryBuilder 在绑定索引后 computeVertexNormals()。
  */
-import { BinaryReader } from './BinaryReader.js';
+import {
+  BinaryReader,
+  defaultInflate,
+  isIdentity4,
+  xmlAllTags as allTags,
+  xmlBlock,
+  xmlBlocks,
+  xmlTag as tag,
+} from './BinaryReader.js';
 import type {
   Geode,
   GeoPackageEntry,
@@ -99,20 +107,6 @@ export function isS3M1Buffer(buffer: ArrayBuffer): boolean {
   return v >>> 24 <= S3M_V1_MAX_VERSION;
 }
 
-async function defaultInflate(bytes: Uint8Array): Promise<Uint8Array> {
-  const DS = (globalThis as { DecompressionStream?: unknown }).DecompressionStream as
-    | (new (format: string) => TransformStream)
-    | undefined;
-  if (!DS) throw new Error('[s3m] 当前环境无 DecompressionStream，请通过 options.inflate 注入解压实现');
-  const stream = new Blob([bytes as unknown as BlobPart])
-    .stream()
-    .pipeThrough(new DS('deflate') as unknown as TransformStream);
-  const out = await new Response(stream).arrayBuffer();
-  return new Uint8Array(out);
-}
-
-const align4 = (n: number): number => (n % 4 === 0 ? n : n + (4 - (n % 4)));
-
 /* ------------------------------------------------------------------ XML */
 
 interface XmlMaterial {
@@ -141,20 +135,17 @@ export interface XmlLod {
   radius: number;
 }
 
+const IDENTITY_16 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
 function num(text: string | null | undefined, fallback = 0): number {
   const v = parseFloat(text ?? '');
   return Number.isFinite(v) ? v : fallback;
 }
 
-/** 抓 <Tag>value</Tag>（带命名空间前缀，取第一个） */
-function tag(scope: string, name: string): string | null {
-  const m = new RegExp(`<(?:[A-Za-z0-9_-]+:)?${name}[^>]*>([^<]*)<\\/(?:[A-Za-z0-9_-]+:)?${name}>`, 'i').exec(scope);
-  return m ? m[1].trim() : null;
-}
-
-function allTags(scope: string, name: string): string[] {
-  const re = new RegExp(`<(?:[A-Za-z0-9_-]+:)?${name}[^>]*>([^<]*)<\\/(?:[A-Za-z0-9_-]+:)?${name}>`, 'gi');
-  return [...scope.matchAll(re)].map((m) => m[1].trim());
+function parseMatrix16(text: string | null): number[] {
+  if (!text) return IDENTITY_16.slice();
+  const vals = text.split(',').map((x) => parseFloat(x.trim())).filter(Number.isFinite);
+  return vals.length === 16 ? vals : IDENTITY_16.slice();
 }
 
 /** RangeMode 文本 → 数值（规范：0 = 视点距离，1 = 屏幕像素） */
@@ -166,52 +157,32 @@ function rangeModeOf(text: string | null): number {
 }
 
 export function parseXmlLods(xml: string): XmlLod[] {
-  const blocks = [...xml.matchAll(/<(?:[A-Za-z0-9_-]+:)?PagedLOD[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?PagedLOD>/gi)];
-  const out: XmlLod[] = [];
-  for (const b of blocks) {
-    const s = b[1];
-    const matrix = (tag(s, 'GeoDeModMatrix') ?? '1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1')
-      .split(',')
-      .map((x) => parseFloat(x.trim()))
-      .filter((x) => Number.isFinite(x));
+  const out: XmlLod[] = xmlBlocks(xml, 'PagedLOD').map((s) => {
     // 中心/半径只在 <BoundingSphere> 作用域里取，否则 <x> 会误吃到别处的同名标签
-    const sphere =
-      /<(?:[A-Za-z0-9_-]+:)?BoundingSphere[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?BoundingSphere>/i.exec(s)?.[1] ?? '';
-    out.push({
+    const sphere = xmlBlock(s, 'BoundingSphere') ?? '';
+    return {
       geoNames: allTags(s, 'GeoName'),
-      matrix: matrix.length === 16 ? matrix : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+      matrix: parseMatrix16(tag(s, 'GeoDeModMatrix')),
       childTile: tag(s, 'RangeDataList') ?? '',
       rangeMode: rangeModeOf(tag(s, 'RangeMode')),
       rangeValue: num(tag(s, 'RangeList')),
       center: { x: num(tag(sphere, 'x')), y: num(tag(sphere, 'y')), z: num(tag(sphere, 'z')) },
       radius: num(tag(sphere, 'radius')),
-    });
-  }
+    };
+  });
   // 兜底：S3M 1.x 叶子瓦片没有 <PagedLOD>，<PageLods> 内部直接是 <Geode>
   if (out.length === 0) {
-    const pageLodsBlock = /<(?:[A-Za-z0-9_-]+:)?PageLods[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?PageLods>/i.exec(xml);
-    const scope = pageLodsBlock ? pageLodsBlock[1] : xml;
-    const geodeBlocks = [...scope.matchAll(/<(?:[A-Za-z0-9_-]+:)?Geode[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?Geode>/gi)];
-    if (geodeBlocks.length > 0) {
-      const geodes: XmlGeode[] = [];
-      for (const gb of geodeBlocks) {
-        const gs = gb[1];
-        const gName = tag(gs, "GeoName") ?? "";
-        const matStr = tag(gs, "GeoDeModMatrix");
-        const mat = (matStr ?? "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1")
-          .split(",")
-          .map((x) => parseFloat(x.trim()))
-          .filter((x) => Number.isFinite(x));
-        geodes.push({
-          geoName: gName,
-          matrix: mat.length === 16 ? mat : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-        });
-      }
+    const scope = xmlBlock(xml, 'PageLods') ?? xml;
+    const geodes: XmlGeode[] = xmlBlocks(scope, 'Geode').map((gs) => ({
+      geoName: tag(gs, 'GeoName') ?? '',
+      matrix: parseMatrix16(tag(gs, 'GeoDeModMatrix')),
+    }));
+    if (geodes.length > 0) {
       out.push({
         geoNames: geodes.map((g) => g.geoName).filter(Boolean),
-        matrix: geodes[0]?.matrix ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        matrix: geodes[0]?.matrix ?? IDENTITY_16.slice(),
         geodes,
-        childTile: "",
+        childTile: '',
         rangeMode: rangeModeOf(null), // 1 = 屏幕像素
         rangeValue: 0,
         center: { x: 0, y: 0, z: 0 },
@@ -219,42 +190,28 @@ export function parseXmlLods(xml: string): XmlLod[] {
       });
     }
   }
-
   return out;
 }
 
 function parseXmlMaterials(xml: string): XmlMaterial[] {
-  const blocks = [...xml.matchAll(/<(?:[A-Za-z0-9_-]+:)?material[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?material>/gi)];
-  const out: XmlMaterial[] = [];
-  for (const b of blocks) {
-    const s = b[1];
+  return xmlBlocks(xml, 'material').map((s) => {
     const rgba = (name: string) => {
-      const inner = new RegExp(`<(?:[A-Za-z0-9_-]+:)?${name}[^>]*>([\\s\\S]*?)<\\/(?:[A-Za-z0-9_-]+:)?${name}>`, 'i').exec(s);
-      if (!inner) return { r: 1, g: 1, b: 1, a: 1 };
-      const t = inner[1];
-      // 1.x 的取值键名实测是小写 r/g/b/a，个别版本写 A/R/G/B
+      const t = xmlBlock(s, name);
+      if (!t) return { r: 1, g: 1, b: 1, a: 1 };
       return { r: num(tag(t, 'r'), 1), g: num(tag(t, 'g'), 1), b: num(tag(t, 'b'), 1), a: num(tag(t, 'a'), 1) };
     };
-    out.push({
+    const tex = xmlBlock(s, 'texture');
+    const am = tex ? xmlBlock(tex, 'AddressMode') : null;
+    return {
       name: tag(s, 'name') ?? '',
       diffuse: rgba('Diffuse'),
       shininess: num(tag(s, 'Shininess')),
       cullMode: tag(s, 'CullMode') ?? tag(s, 'cullmode') ?? 'none',
       transparentSorting: (tag(s, 'TransparentSorting') ?? 'false').toLowerCase() === 'true',
-      textureName: undefined,
-      addressMode: undefined,
-    });
-    // 纹理单元：<texture><name>纹理号</name><AddressMode><u><v>…</texture>
-    const tex = /<(?:[A-Za-z0-9_-]+:)?texture[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?texture>/i.exec(s);
-    if (tex) {
-      const t = tex[1];
-      const last = out[out.length - 1];
-      last.textureName = tag(t, 'name') ?? undefined;
-      const am = /<(?:[A-Za-z0-9_-]+:)?AddressMode[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?AddressMode>/i.exec(t);
-      if (am) last.addressMode = { u: num(tag(am[1], 'u')), v: num(tag(am[1], 'v')) };
-    }
-  }
-  return out;
+      textureName: tex ? (tag(tex, 'name') ?? undefined) : undefined,
+      addressMode: am ? { u: num(tag(am, 'u')), v: num(tag(am, 'v')) } : undefined,
+    };
+  });
 }
 
 /* ------------------------------------------------------------------ 几何 */
@@ -283,26 +240,29 @@ interface MeshRecord {
  *     byte 3: reserved (恒 0)
  * 校验紧随其后的索引数据（4 字节对齐）之后，记录尾标记恒为 1。
  */
+function unpackIndexMark(mark: number) {
+  const indexType = mark & 0xff;
+  return {
+    indexType,
+    useIndex: (mark >> 8) & 0xff,
+    primitiveType: (mark >> 16) & 0xff,
+    reserved: (mark >> 24) & 0xff,
+    wide: indexType === 1 || indexType === 3,
+  };
+}
+
 function isValidIndexHeader(view: DataView, p: number): boolean {
   if (view.getUint32(p, true) !== 1) return false;
   const count = view.getUint32(p + 4, true);
   if (count === 0 || count > 10_000_000) return false;
-  const mark = view.getUint32(p + 8, true);
-  const indexType = mark & 0xff;
-  const useIndex = (mark >> 8) & 0xff;
-  const primitiveType = (mark >> 16) & 0xff;
-  const reserved = (mark >> 24) & 0xff;
+  const { indexType, useIndex, primitiveType, reserved, wide } = unpackIndexMark(view.getUint32(p + 8, true));
   if (useIndex !== 1 || reserved !== 0) return false;
-  if (indexType !== 0 && indexType !== 1 && indexType !== 3) return false;
+  if (indexType !== 0 && !wide) return false;
   if (![1, 2, 3, 4, 5, 6, 13].includes(primitiveType)) return false;
-  if (primitiveType === 4 && count % 3 !== 0) return false;
-  if (primitiveType === 2 && count % 2 !== 0) return false;
+  if ((primitiveType === 4 && count % 3 !== 0) || (primitiveType === 2 && count % 2 !== 0)) return false;
 
-  const wide = indexType === 1 || indexType === 3;
-  const indexBytes = count * (wide ? 4 : 2);
-  const tailOffset = (p + 12 + indexBytes + 3) & ~3;
-  if (tailOffset + 8 > view.byteLength) return false;
-  return view.getUint32(tailOffset, true) === 1;
+  const tailOffset = (p + 12 + count * (wide ? 4 : 2) + 3) & ~3;
+  return tailOffset + 8 <= view.byteLength && view.getUint32(tailOffset, true) === 1;
 }
 
 /**
@@ -580,9 +540,7 @@ function readGeometry(
     const idxKind = br.u32();
     const indexCount = br.u32();
     const mark = br.u32();
-    const indexType = mark & 0xff;
-    const useIndex = (mark >> 8) & 0xff;
-    const primitiveType = (mark >> 16) & 0xff;
+    const { useIndex, primitiveType, wide } = unpackIndexMark(mark);
     if (idxKind !== 1 || indexCount === 0 || useIndex !== 1) {
       throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} kind=${idxKind} count=${indexCount} mark=0x${mark.toString(16)}`);
     }
@@ -592,13 +550,8 @@ function readGeometry(
     if (primitiveType === 2 && indexCount % 2 !== 0) {
       throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} 线段索引数 ${indexCount} 非 2 的倍数`);
     }
-    const wide = indexType === 1 || indexType === 3;
     const indices = wide ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
-    if (wide) {
-      for (let i = 0; i < indexCount; i++) indices[i] = br.u32();
-    } else {
-      for (let i = 0; i < indexCount; i++) indices[i] = br.u16();
-    }
+    for (let i = 0; i < indexCount; i++) indices[i] = wide ? br.u32() : br.u16();
     if (br.offset > geoSize) throw new Error(`[s3m] S3M 1.x 索引越界：网格 ${geoName}`);
     br.align4();
 
@@ -694,6 +647,35 @@ let warnedQuantBox = false;
  * 曾经怀疑粗模下沉是球心缺高程，改过这里，结果对真数据完全无效（真因见
  * TileRegistry.registerTile：锚点晚于首块根瓦片就位）。
  */
+function forEachGeodePoint(
+  geodes: { matrix: number[]; skeletonNames: string[] }[],
+  meshMap: Map<string, MeshRecord>,
+  fn: (x: number, y: number, z: number) => void
+): number {
+  let count = 0;
+  for (const geode of geodes) {
+    const mat = isIdentity4(geode.matrix) ? null : geode.matrix;
+    for (const name of geode.skeletonNames) {
+      const pos = meshMap.get(name)?.position;
+      if (!pos) continue;
+      count += pos.length / 3;
+      for (let i = 0; i < pos.length; i += 3) {
+        const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!;
+        if (mat) {
+          fn(
+            mat[0]! * x + mat[4]! * y + mat[8]! * z + mat[12]!,
+            mat[1]! * x + mat[5]! * y + mat[9]! * z + mat[13]!,
+            mat[2]! * x + mat[6]! * y + mat[10]! * z + mat[14]!
+          );
+        } else {
+          fn(x, y, z);
+        }
+      }
+    }
+  }
+  return count;
+}
+
 function computeLodBoundingSphere(
   geodes: { matrix: number[]; skeletonNames: string[] }[],
   meshes: MeshRecord[]
@@ -702,98 +684,24 @@ function computeLodBoundingSphere(
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
   let minZ = Infinity, maxZ = -Infinity;
-  let totalPoints = 0;
 
-  for (const geode of geodes) {
-    const mat = geode.matrix;
-    const isIdentity =
-      !mat ||
-      (mat[0] === 1 && mat[1] === 0 && mat[2] === 0 && mat[3] === 0 &&
-       mat[4] === 0 && mat[5] === 1 && mat[6] === 0 && mat[7] === 0 &&
-       mat[8] === 0 && mat[9] === 0 && mat[10] === 1 && mat[11] === 0 &&
-       mat[12] === 0 && mat[13] === 0 && mat[14] === 0 && mat[15] === 1);
-
-    for (const name of geode.skeletonNames) {
-      const mesh = meshMap.get(name);
-      if (!mesh || !mesh.position) continue;
-      const pos = mesh.position;
-      totalPoints += pos.length / 3;
-
-      if (isIdentity) {
-        for (let i = 0; i < pos.length; i += 3) {
-          const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!;
-          if (x < minX) minX = x; if (x > maxX) maxX = x;
-          if (y < minY) minY = y; if (y > maxY) maxY = y;
-          if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
-        }
-      } else {
-        const m0 = mat[0]!, m1 = mat[1]!, m2 = mat[2]!;
-        const m4 = mat[4]!, m5 = mat[5]!, m6 = mat[6]!;
-        const m8 = mat[8]!, m9 = mat[9]!, m10 = mat[10]!;
-        const m12 = mat[12]!, m13 = mat[13]!, m14 = mat[14]!;
-        for (let i = 0; i < pos.length; i += 3) {
-          const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!;
-          const tx = m0 * x + m4 * y + m8 * z + m12;
-          const ty = m1 * x + m5 * y + m9 * z + m13;
-          const tz = m2 * x + m6 * y + m10 * z + m14;
-          if (tx < minX) minX = tx; if (tx > maxX) maxX = tx;
-          if (ty < minY) minY = ty; if (ty > maxY) maxY = ty;
-          if (tz < minZ) minZ = tz; if (tz > maxZ) maxZ = tz;
-        }
-      }
-    }
-  }
-
+  const totalPoints = forEachGeodePoint(geodes, meshMap, (x, y, z) => {
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  });
   if (totalPoints === 0 || !Number.isFinite(minX)) return null;
 
-  const cx = (minX + maxX) * 0.5;
-  const cy = (minY + maxY) * 0.5;
-  const cz = (minZ + maxZ) * 0.5;
-
+  const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
   let maxR2 = 0;
-  for (const geode of geodes) {
-    const mat = geode.matrix;
-    const isIdentity =
-      !mat ||
-      (mat[0] === 1 && mat[1] === 0 && mat[2] === 0 && mat[3] === 0 &&
-       mat[4] === 0 && mat[5] === 1 && mat[6] === 0 && mat[7] === 0 &&
-       mat[8] === 0 && mat[9] === 0 && mat[10] === 1 && mat[11] === 0 &&
-       mat[12] === 0 && mat[13] === 0 && mat[14] === 0 && mat[15] === 1);
-
-    for (const name of geode.skeletonNames) {
-      const mesh = meshMap.get(name);
-      if (!mesh || !mesh.position) continue;
-      const pos = mesh.position;
-
-      if (isIdentity) {
-        for (let i = 0; i < pos.length; i += 3) {
-          const dx = pos[i]! - cx, dy = pos[i + 1]! - cy, dz = pos[i + 2]! - cz;
-          const r2 = dx * dx + dy * dy + dz * dz;
-          if (r2 > maxR2) maxR2 = r2;
-        }
-      } else {
-        const m0 = mat[0]!, m1 = mat[1]!, m2 = mat[2]!;
-        const m4 = mat[4]!, m5 = mat[5]!, m6 = mat[6]!;
-        const m8 = mat[8]!, m9 = mat[9]!, m10 = mat[10]!;
-        const m12 = mat[12]!, m13 = mat[13]!, m14 = mat[14]!;
-        for (let i = 0; i < pos.length; i += 3) {
-          const x = pos[i]!, y = pos[i + 1]!, z = pos[i + 2]!;
-          const tx = m0 * x + m4 * y + m8 * z + m12;
-          const ty = m1 * x + m5 * y + m9 * z + m13;
-          const tz = m2 * x + m6 * y + m10 * z + m14;
-          const dx = tx - cx, dy = ty - cy, dz = tz - cz;
-          const r2 = dx * dx + dy * dy + dz * dz;
-          if (r2 > maxR2) maxR2 = r2;
-        }
-      }
-    }
-  }
+  forEachGeodePoint(geodes, meshMap, (x, y, z) => {
+    const dx = x - cx, dy = y - cy, dz = z - cz;
+    const r2 = dx * dx + dy * dy + dz * dz;
+    if (r2 > maxR2) maxR2 = r2;
+  });
 
   const radius = Math.sqrt(maxR2);
-  return {
-    center: { x: cx, y: cy, z: cz },
-    radius: radius > 0 ? radius : 0.001,
-  };
+  return { center: { x: cx, y: cy, z: cz }, radius: radius > 0 ? radius : 0.001 };
 }
 
 export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Options = {}): Promise<ParsedTile> {
@@ -810,14 +718,10 @@ export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Opti
   const xmlSize = br.u32();
   if (xmlSize <= 0 || xmlSize > raw.byteLength) throw new Error(`[s3m] S3M 1.x XML 段长度异常：${xmlSize}`);
   const xml = new TextDecoder('utf-8').decode(br.bytes(xmlSize));
-  br.offset = align4(br.offset);
+  br.align4();
 
   const geoSize = br.u32();
-  const geoStart = br.offset;
-  const { meshes, skippedAttrs, quantized } = readGeometry(
-    new BinaryReader(br.buffer, br.base + geoStart, geoSize),
-    geoSize
-  );
+  const { meshes, skippedAttrs, quantized } = readGeometry(br.subReader(geoSize), geoSize);
   if (quantized && !warnedQuantBox) {
     warnedQuantBox = true;
     console.warn(
@@ -831,15 +735,11 @@ export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Opti
         `若该数据集带纹理，贴图会取到同一像素（本进程只提示一次）。`
     );
   }
-  br.offset = geoStart + geoSize;
 
   const smallSize = br.u32();
   br.skip(smallSize);
   const texSize = br.u32();
-  const textures = readTextures(
-    new BinaryReader(br.buffer, br.base + br.offset, texSize),
-    texSize
-  );
+  const textures = readTextures(br.subReader(texSize), texSize);
 
   /* ---- 组装成与 parseS3MB 一致的结构 ---- */
   const geoPackage: Record<string, GeoPackageEntry> = {};
@@ -990,7 +890,7 @@ export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Opti
     materials,
     pickInfo: null,
     extensions: { s3m1: true },
-    bytesRead: br.offset + texSize,
+    bytesRead: br.offset,
     bytesTotal: raw.byteLength,
   };
 }

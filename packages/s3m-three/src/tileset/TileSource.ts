@@ -167,50 +167,35 @@ export class TileSource {
     return this._workerClient ?? null;
   }
 
-  /**
-   * 经典 `.s3mb` 瓦片解析：优先走 Worker（inflate / Draco / MeshOpt / 几何组装
-   * 全在 Worker 做，一次往返带回 tile + 纯数据几何），Worker 不可用或已崩溃时
-   * 主线程兜底，两条路径输出完全一致。
-   */
-  async parseClassicTile(buffer: ArrayBuffer): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
+  /** 优先走 Worker，脚本加载失败/崩溃时永久降级回主线程；瓦片字节错误照常抛出 */
+  private async _withWorker<T>(run: (client: S3MWorkerClient) => Promise<T>, fallback: () => Promise<T>): Promise<T> {
     const client = this._worker();
     if (client) {
       try {
-        return await client.parseTile(buffer, true, true, this.host.vertexAttributeDescript());
+        return await run(client);
       } catch (e) {
-        if (e instanceof WorkerDeadError) {
-          // 脚本加载失败 / 崩溃属于环境问题，永久退回主线程；瓦片本身的问题照常抛
-          this._workerClient = null;
-        } else {
-          throw e;
-        }
+        if (e instanceof WorkerDeadError) this._workerClient = null;
+        else throw e;
       }
     }
-    return { tile: await parseS3MB(buffer, { vertexAttributeDescript: this.host.vertexAttributeDescript() }) };
+    return fallback();
   }
 
-  /**
-   * S3MBLOCK 容器解析（#35）：容器 + 逐组 inflate + 段目录 + 内嵌图集解码
-   * 整块在 Worker 里跑，主线程只接 S3MBlockGroupSet 纯数据结果。
-   * 一个块最多 4096 组，之前这段全压在主线程，加载新块时会顿一下。
-   *
-   * Worker 不可用 / 崩溃时退回主线程，与经典路径共用同一套永久降级语义：
-   * 脚本问题降级，瓦片字节问题原样抛给上层重试。
-   */
+  /** 经典 `.s3mb` 瓦片解析（优先 Worker 一次往返带回 tile + 纯数据几何） */
+  async parseClassicTile(buffer: ArrayBuffer): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
+    const desc = this.host.vertexAttributeDescript();
+    return this._withWorker(
+      (c) => c.parseTile(buffer, true, true, desc),
+      async () => ({ tile: await parseS3MB(buffer, { vertexAttributeDescript: desc }) })
+    );
+  }
+
+  /** S3MBLOCK 容器解析（#35，优先 Worker） */
   async parseBlockGroups(buffer: ArrayBuffer): Promise<S3MBlockGroupSet> {
-    const client = this._worker();
-    if (client) {
-      try {
-        return await client.parseBlock(buffer);
-      } catch (e) {
-        if (e instanceof WorkerDeadError) {
-          this._workerClient = null;
-        } else {
-          throw e;
-        }
-      }
-    }
-    return parseS3MBlockGroups(buffer);
+    return this._withWorker(
+      (c) => c.parseBlock(buffer),
+      () => parseS3MBlockGroups(buffer)
+    );
   }
 
   /**

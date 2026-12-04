@@ -89,20 +89,13 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
   try {
     if (msg.type === 'parse') {
       const tile = await parseS3MB(msg.buffer, { vertexAttributeDescript: msg.vertexAttributeDescript });
-      if (msg.assemble) {
-        // 解析 + 组装一起做，避免 tile 回主线程后再整块克隆回来一次
-        const geometry = assembleTileGeometry(tile, {
-          batching: msg.batching,
-          vertexAttributeDescript: msg.vertexAttributeDescript,
-        });
-        ctx.postMessage(
-          { id, ok: true, tile, geometry } satisfies ParseResponse,
-          [...collectTransferables(tile), ...collectTransferables(geometry)]
-        );
-      } else {
-        // 响应整体过线（零拷贝）；请求 buffer 是主线程 structured clone 过来的副本，无需回传
-        ctx.postMessage({ id, ok: true, tile } satisfies ParseResponse, collectTransferables(tile));
-      }
+      const geometry = msg.assemble
+        ? assembleTileGeometry(tile, { batching: msg.batching, vertexAttributeDescript: msg.vertexAttributeDescript })
+        : undefined;
+      const transfer = geometry
+        ? [...collectTransferables(tile), ...collectTransferables(geometry)]
+        : collectTransferables(tile);
+      ctx.postMessage({ id, ok: true, tile, ...(geometry ? { geometry } : {}) } satisfies ParseResponse, transfer);
     } else if (msg.type === 'block') {
       // 整个 .s3mblock 容器在这里解析：inflate（DecompressionStream）+ 逐组段目录 +
       // 图集解码全在 Worker，主线程只接纯数据结果。

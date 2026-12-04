@@ -44,18 +44,7 @@ import {
 import { mergeVerticesByPosition } from '../MergeVertices.js';
 import { GpuEdgePass } from '../GpuEdgePass.js';
 import type { S3MDatasetEntry } from '../DatasetManager.js';
-
-/** 取网格上的 styled 材质（与 S3MViewer 里那份逐字一致） */
-function styledMaterialOf(mesh: THREE.Mesh): StyledMaterial | null {
-  const m = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-  return (m as StyledMaterial | undefined)?.userData?.isStyled ? (m as StyledMaterial) : null;
-}
-
-/** 与 S3MViewer 里同名的工具（保持逐字一致，避免两处口径漂移） */
-function clampOpacity(v: number | null | undefined): number {
-  const n = v ?? 1;
-  return n < 0 ? 0 : n > 1 ? 1 : n;
-}
+import { clampOpacity, isPointCloudObject as isPointCloud, styledMaterialOf } from './materialHelpers.js';
 
 /** 地形 / 绿地 / 道路 / 地面铺装等不参与自动描边（数据自带棱线包另说） */
 const EDGE_SKIP_KEYWORDS = [
@@ -191,16 +180,7 @@ export class EdgeDecorator {
     if (this._shouldSkipAutoEdges(ud, entry.name)) return;
     // 数据集强制开启时全局画法可能还是关的，退回默认折边线；gpu 画法本来就不建几何
     if (this._modes.line || this._modes.hull) this._ensureEdgeDecoration(mesh);
-    else if (!this._modes.gpu) this._ensureEdges(mesh);
-  }
-
-  /** 释放全部装饰与后处理资源（unmount 时调） */
-  disposeAll(): void {
-    for (const p of this.host.pickables.values()) this._removeEdges(p.mesh);
-    this._gpuEdge?.dispose();
-    this._gpuEdge = null;
-    this.edgeMaterial.dispose();
-    this.selectionEdgeMaterial.dispose();
+    else if (!this._modes.gpu) this.ensureEdges(mesh);
   }
 
   /** @internal GPU 描边实例，单测会替换成假对象观察 dispose */
@@ -313,7 +293,7 @@ export class EdgeDecorator {
       lines.visible = nativeVisible;
       this._styleEdgeLine(lines);
     }
-    this._syncEdgeStyle();
+    this.syncStyle();
 
     // 关掉 gpu 画法就把后处理资源还回去（整屏 RT 白占显存没意义）。
     // 必须放在「整体关闭」的早退之前，否则关棱线时永远轮不到它。
@@ -327,20 +307,20 @@ export class EdgeDecorator {
         this.host.animator.to('style.edgeFade', 0, {
           ...transition,
           onComplete: () => {
-            this._disposeEdges();
+            this.disposeEdgeGeometry();
             this.host.requestRepaint();
             transition?.onComplete?.();
           },
         });
       } else {
         this._setEdgeFade(1);
-        this._disposeEdges();
+        this.disposeEdgeGeometry();
       }
       this.host.requestRepaint();
       return;
     }
 
-    if (modesChanged) this._disposeEdges();
+    if (modesChanged) this.disposeEdgeGeometry();
 
     const pending = [...this.host.pickables.values()]
       .map((p) => p.mesh)
@@ -374,12 +354,12 @@ export class EdgeDecorator {
   /** 直接写棱线淡入乘子（不走动画通道） */
   private _setEdgeFade(v: number): void {
     if (this.host.uniforms.uEdgeFade) this.host.uniforms.uEdgeFade.value = v;
-    this._syncEdgeStyle();
+    this.syncStyle();
   }
 
-  /** 释放所有现算棱线几何 */
-  private _disposeEdges(): void {
-    for (const p of this.host.pickables.values()) this._removeEdges(p.mesh);
+  /** 释放所有现算棱线几何（临界角 / 画法变了要重建，见 setEdges） */
+  disposeEdgeGeometry(): void {
+    for (const p of this.host.pickables.values()) this.removeEdges(p.mesh);
   }
 
   /**
@@ -435,7 +415,7 @@ export class EdgeDecorator {
    * + 一批共享外观对象的轮廓壳，所以棱线淡入淡出只要改一个 uniform，
    * 新建瓦片自动继承当前进度。
    */
-  private _syncEdgeStyle(): void {
+  syncStyle(): void {
     const s = this.host.style;
     const fade = this.host.uniforms.uEdgeFade?.value ?? 1;
     const opacity =
@@ -480,20 +460,16 @@ export class EdgeDecorator {
   }
 
   /**
-   * 刷新所有棱线外观。
-   *
-   * 数据自带的棱线是逐对象的 LineBasicMaterial，改颜色只能一个个写；但原来每次都要
-   * 遍历整个数据集树（几千个节点），颜色动画逐帧跑就是灾难。改成只刷注册时收集好的
-   * 那批 LineSegments，复杂度降到 O(棱线条数)。
+   * 刷新所有棱线外观：共享材质 + 数据自带的那批 LineSegments。
+   * 只刷注册时收集好的那批 LineSegments，复杂度 O(棱线条数)。
    */
-  private _refreshEdgeLines(): void {
-    this._syncEdgeStyle();
+  refreshLines(): void {
+    this.syncStyle();
     for (const lines of this._nativeLines) {
       if (lines.parent) this._styleEdgeLine(lines);
     }
   }
 
-  /** 地形 / 绿地 / 道路 / 地面铺装等不参与自动描边（数据自带棱线包另说） */
   /** 数据集级别的棱线开关：enableEdges 优先，否则跟随全局 style.edges */
   private _datasetEdgesEnabled(entry: S3MDatasetEntry): boolean {
     const opt = entry.options?.enableEdges;
@@ -521,11 +497,12 @@ export class EdgeDecorator {
 
   /** 按当前画法补齐这块网格的棱线装饰 */
   private _ensureEdgeDecoration(mesh: THREE.Mesh): void {
-    if (this._modes.line) this._ensureEdges(mesh);
+    if (this._modes.line) this.ensureEdges(mesh);
     if (this._modes.hull) this._ensureHull(mesh);
   }
 
-  private _ensureEdges(mesh: THREE.Mesh): void {
+  /** @internal 给一块网格补折边线（单测直接调，观察顶点焊合 / 临界角） */
+  ensureEdges(mesh: THREE.Mesh): void {
     const ud = mesh.userData as EdgeUserData;
     if (ud.edges || ud.nativeEdges || !mesh.geometry) return;
     // 地形 / 绿地 / 道路等不参与自动描边（即使全局开棱线也要跳过）
@@ -634,34 +611,13 @@ export class EdgeDecorator {
     mesh.add(hull); // 作为子节点，自动继承 mesh 的世界变换
   }
 
-  /**
-   * 给一块网格造专属的棱线材质。
-   *
-   * 棱线材质必须逐网格一份，因为它要绑定**这个网格**的单体状态纹理；但外观
-   * （颜色 / 粗细 / 透明度）必须全局统一——所以外观 uniform 直接复用
-   * `_edgeStyleUniforms` 里的对象，`_syncEdgeStyle()` 改一次全部生效，
-   * program 也因为着色器相同而只编译一次。
-   */
-  /** 选中棱线的逐网格材质，道理同上 */
-  private _createSelectionEdgeMaterial(mesh: THREE.Mesh): ThickLineMaterial {
-    const styled = styledMaterialOf(mesh);
-    const batch = styled?.userData?.uBatchTex
-      ? {
-          uBatchTex: styled.userData.uBatchTex,
-          uBatchTex2: styled.userData.uBatchTex2,
-          uBatchMix: this.host.uniforms.uBatchMix,
-          uBatchTexWidth: styled.userData.uBatchTexWidth,
-          uBatchTexActive: styled.userData.uBatchTexActive,
-          uPathTex: this.host.uniforms.uPathTex,
-          uPathCount: this.host.uniforms.uPathCount,
-          uPathTexActive: this.host.uniforms.uPathTexActive,
-          uPathTime: this.host.uniforms.uPathTime,
-        }
-      : undefined;
-    return createThickLineMaterial(this.lineShared, {}, this._selEdgeStyleUniforms, batch);
+  /** 选中棱线的逐网格材质 */
+  createSelectionEdgeMaterial(mesh: THREE.Mesh): ThickLineMaterial {
+    return this.createPerMeshEdgeMaterial(mesh, true);
   }
 
-  private _removeEdges(mesh: THREE.Mesh): void {
+  /** 拆掉一块网格的棱线与外扩壳（瓦片淘汰时调） */
+  removeEdges(mesh: THREE.Mesh): void {
     const ud = mesh.userData as EdgeUserData;
 
     const lines = ud.edges;
@@ -688,38 +644,4 @@ export class EdgeDecorator {
       ud.edgeHull = null;
     }
   }
-
-  /** 让全局棱线材质跟上当前 style（颜色 / 粗细 / 透明度 / 外推距离），O(1) */
-  syncStyle(): void {
-    this._syncEdgeStyle();
-  }
-
-  /** 刷新所有棱线外观：共享材质 + 数据自带的那批 LineSegments */
-  refreshLines(): void {
-    this._refreshEdgeLines();
-  }
-
-  /** 释放所有现算棱线几何（临界角 / 画法变了要重建，见 setEdges） */
-  disposeEdgeGeometry(): void {
-    this._disposeEdges();
-  }
-
-  /** @internal 给一块网格补折边线（单测直接调，观察顶点焊合 / 临界角） */
-  ensureEdges(mesh: THREE.Mesh): void {
-    this._ensureEdges(mesh);
-  }
-
-  /** 拆掉一块网格的棱线与外扩壳（瓦片淘汰时调） */
-  removeEdges(mesh: THREE.Mesh): void {
-    this._removeEdges(mesh);
-  }
-
-  /** 选中棱线的逐网格材质 */
-  createSelectionEdgeMaterial(mesh: THREE.Mesh): ThickLineMaterial {
-    return this._createSelectionEdgeMaterial(mesh);
-  }
-}
-
-function isPointCloud(o: THREE.Object3D): boolean {
-  return (o as THREE.Points).isPoints === true;
 }

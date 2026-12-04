@@ -64,6 +64,23 @@ function toMat4(m: Matrix4): Float64Array {
   return Float64Array.from(m.elements);
 }
 
+/** 读取 MapLibre v5 (_helper) / v6 (_cameraState) 统一的视锥与尺寸参数 */
+function readTransformMetrics(t: AnyTransform) {
+  const st = (t._cameraState ?? t._helper) as Record<string, any> | undefined;
+  return {
+    st,
+    width: (st?.width ?? st?._width) as number,
+    height: (st?.height ?? st?._height) as number,
+    near: (st?.nearZ ?? st?._nearZ ?? t.nearZ ?? t._nearZ) as number,
+    far: (st?.farZ ?? st?._farZ ?? t.farZ ?? t._farZ) as number,
+    camDist: (st?.cameraToCenterDistance ?? t.cameraToCenterDistance) as number,
+    ppm: (st?.pixelsPerMeter ?? st?._pixelPerMeter) as number,
+    clipToPixels: t.clipSpaceToPixelsMatrix ?? st?.clipSpaceToPixelsMatrix,
+    center: t.center ?? st?.center,
+    worldSize: (t.worldSize ?? st?.worldSize) as number,
+  };
+}
+
 /**
  * 把 transform 上已有的矩阵链按正交重算一遍。返回 false = 本帧条件不满足，
  * 保持原始（透视）结果。
@@ -71,16 +88,8 @@ function toMat4(m: Matrix4): Float64Array {
  * 结构完整复刻 `MercatorTransform._calcMatrices`，唯一区别是第一步的 n。
  */
 export function applyOrthoMatrices(t: AnyTransform): boolean {
-  const st = t._cameraState ?? t._helper;
-  const width: number = st?.width ?? st?._width;
-  const height: number = st?.height ?? st?._height;
-  const near: number = st?.nearZ ?? st?._nearZ ?? t.nearZ ?? t._nearZ;
-  const far: number = st?.farZ ?? st?._farZ ?? t.farZ ?? t._farZ;
-  const camDist: number = st?.cameraToCenterDistance ?? t.cameraToCenterDistance;
-  const ppm: number = st?.pixelsPerMeter ?? st?._pixelPerMeter;
-  const clipToPixels = t.clipSpaceToPixelsMatrix ?? st?.clipSpaceToPixelsMatrix;
-  const center = t.center ?? st?.center;
-  const worldSize = (t.worldSize ?? st?.worldSize) as number;
+  const { st, width, height, near, far, camDist, ppm, clipToPixels, center, worldSize } =
+    readTransformMetrics(t);
 
   if (
     !st ||
@@ -226,20 +235,13 @@ export function enableMapLibreOrtho(
       const dbg = (this as any).__s3mOrtho;
       if (on && options.debug && !dbg.reported) {
         dbg.reported = true;
-        const dbgSt = (this._cameraState ?? this._helper) as Record<string, any> | undefined;
-        const w = dbgSt?.width ?? dbgSt?._width;
-        const h = dbgSt?.height ?? dbgSt?._height;
-        const cDist = dbgSt?.cameraToCenterDistance ?? this.cameraToCenterDistance;
-        const pMeter = dbgSt?.pixelsPerMeter ?? dbgSt?._pixelPerMeter;
-        const nZ = dbgSt?.nearZ ?? dbgSt?._nearZ ?? this.nearZ ?? this._nearZ;
-        const fZ = dbgSt?.farZ ?? dbgSt?._farZ ?? this.farZ ?? this._farZ;
-        const hasClip = !!(this.clipSpaceToPixelsMatrix ?? dbgSt?.clipSpaceToPixelsMatrix);
+        const m = readTransformMetrics(this);
         // 只在首次生效/失败时打一行，方便确认接管是否真的装上
         console.info(
-          `[s3m] MapLibre 正交接管 ${ok ? '已生效' : '未生效'} · helper=${!!dbgSt} ` +
-            `ws=${this.worldSize} size=${w}x${h} ` +
-            `camDist=${cDist} ppm=${pMeter} ` +
-            `near=${nZ} far=${fZ} clip=${hasClip}`
+          `[s3m] MapLibre 正交接管 ${ok ? '已生效' : '未生效'} · helper=${!!m.st} ` +
+            `ws=${this.worldSize} size=${m.width}x${m.height} ` +
+            `camDist=${m.camDist} ppm=${m.ppm} ` +
+            `near=${m.near} far=${m.far} clip=${!!m.clipToPixels}`
         );
       }
     };

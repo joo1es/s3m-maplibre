@@ -288,9 +288,7 @@ let materialQuality: MaterialQuality = 'pbr';
  * 表示「没指定，去读模块级默认」。
  */
 export function normalizeMaterialQuality(q: unknown): MaterialQuality | undefined {
-  if (q === 'lambert') return 'lambert';
-  if (q === 'pbr') return 'pbr';
-  return undefined;
+  return q === 'lambert' || q === 'pbr' ? q : undefined;
 }
 
 /**
@@ -334,9 +332,7 @@ export function getColorPipeline(): ColorPipeline {
 
 /** 归一颜色管线：只认 'linear' / 'direct'，其余返回 undefined（= 去读模块级默认） */
 export function normalizeColorPipeline(p: unknown): ColorPipeline | undefined {
-  if (p === 'direct') return 'direct';
-  if (p === 'linear') return 'linear';
-  return undefined;
+  return p === 'direct' || p === 'linear' ? p : undefined;
 }
 
 export type StyledMaterial = (THREE.MeshStandardMaterial | THREE.MeshLambertMaterial) & {
@@ -445,6 +441,136 @@ export function createSharedUniforms(): StyleUniforms {
     uFlatShading: { value: 1 },
   };
 }
+/** 跨主着色器 / 描边 / 棱线 / 拾取共用的 6 行单体状态与 GPU 路径 uniform 声明 */
+export const GLSL_BATCH_PATH_UNIFORMS = /* glsl */ `
+  uniform sampler2D uBatchTex;
+  uniform sampler2D uBatchTex2;
+  uniform float uBatchMix;
+  uniform float uBatchTexWidth;
+  uniform int uBatchTexActive;
+  uniform sampler2D uPathTex;
+  uniform float uPathCount;
+  uniform float uPathTime;
+  uniform int uPathTexActive;
+`;
+
+export const GLSL_SAMPLE_BATCH = /* glsl */ `
+  vec4 s3mSampleBatch( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
+    vec4 vA = texture2D( texA, uv );
+    if ( mixVal <= 0.0001 ) return vA;
+    vec4 vB = texture2D( texB, uv );
+    return mix( vA, vB, mixVal );
+  }
+`;
+
+const GLSL_BATCH_ROW_SAMPLERS = /* glsl */ `
+  vec4 s3mSampleBatchRow0( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
+    vec4 vA = texture2D( texA, uv );
+    if ( mixVal <= 0.0001 ) return vA;
+    vec4 vB = texture2D( texB, uv );
+    vec4 res = mix( vA, vB, mixVal );
+    if ( vA.r < 0.0 && vB.r >= 0.0 ) res.rgb = vB.rgb;
+    else if ( vA.r >= 0.0 && vB.r < 0.0 ) res.rgb = vA.rgb;
+    if ( vA.a < -0.5 || vB.a < -0.5 ) res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
+    return res;
+  }
+
+  vec4 s3mSampleBatchRow1( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
+    vec4 vA = texture2D( texA, uv );
+    if ( mixVal <= 0.0001 ) return vA;
+    vec4 vB = texture2D( texB, uv );
+    vec4 res = mix( vA, vB, mixVal );
+    if ( vA.a == 0.0 && vB.a > 0.0 ) res.a = mix( 1.0, vB.a, mixVal );
+    else if ( vA.a > 0.0 && vB.a == 0.0 ) res.a = mix( vA.a, 1.0, mixVal );
+    return res;
+  }
+`;
+
+/** 构造 6 行单体状态 + GPU 路径动画的顶点变换 GLSL 片段（4 处着色器共用同一套语义） */
+export function glslBatchPathTransform(opts: {
+  batchVar: string;
+  headingMat3: string;
+  row0Fn?: string;
+  row1Fn?: string;
+  rotVar?: string;
+  pivotVar?: string;
+  offsetVar?: string;
+  onHidden?: string;
+}): string {
+  const r0 = opts.row0Fn ?? 's3mSampleBatch';
+  const r1 = opts.row1Fn ?? 's3mSampleBatch';
+  const rot = opts.rotVar ?? 's3mRot';
+  const piv = opts.pivotVar ?? 's3mPivot';
+  const off = opts.offsetVar ?? 's3mCustomOffset';
+  const body = /* glsl */ `
+      vec4 bOffset = ${r1}( uBatchTex, uBatchTex2, vec2( s3mU, 0.25 ), uBatchMix );
+      ${off} = bOffset.xyz;
+      if ( ${off}.z == 0.0 && bState.a > 0.0 ) ${off}.z = bState.a;
+      vec4 r2 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.41666667 ), uBatchMix );
+      vec4 r3 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.58333333 ), uBatchMix );
+      vec4 r4 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.75 ), uBatchMix );
+      ${rot} = mat3( vec3( r2.x, r3.x, r4.x ), vec3( r2.y, r3.y, r4.y ), vec3( r2.z, r3.z, r4.z ) );
+      ${piv} = vec3( r2.w, r3.w, r4.w );
+      if ( uPathTexActive > 0 ) {
+        vec4 r5 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.91666667 ), uBatchMix );
+        float pathId = r5.x;
+        float speed = r5.y;
+        float phase = r5.z;
+        float mode = r5.w;
+        if ( pathId >= 0.0 && mode > 0.5 && uPathCount > 0.0 ) {
+          float t = phase + uPathTime * speed;
+          bool autoHeading = true;
+          if ( mode >= 4.0 ) { autoHeading = false; mode -= 3.0; }
+          if ( mode < 1.5 ) t = fract( t );
+          else if ( mode < 2.5 ) t = clamp( t, 0.0, 1.0 );
+          else { t = mod( t, 2.0 ); t = ( t > 1.0 ) ? ( 2.0 - t ) : t; }
+          vec4 pathSample = texture2D( uPathTex, vec2( ( t * 255.0 + 0.5 ) / 256.0, ( pathId + 0.5 ) / uPathCount ) );
+          if ( autoHeading ) {
+            float c = cos( pathSample.w );
+            float s = sin( pathSample.w );
+            ${rot} = ${opts.headingMat3} * ${rot};
+          }
+          ${off} += pathSample.xyz;
+        }
+      }
+  `;
+  const branch = opts.onHidden
+    ? `if ( bState.a < -0.5 ) { ${opts.onHidden} } else { ${body} }`
+    : `if ( bState.a >= -0.5 ) { ${body} }`;
+  return /* glsl */ `
+    if ( uBatchTexActive > 0 && ${opts.batchVar} >= 0.0 ) {
+      float s3mU = ( ${opts.batchVar} + 0.5 ) / uBatchTexWidth;
+      vec4 bState = ${r0}( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
+      ${branch}
+    }
+  `;
+}
+
+/** 构造 6 行单体状态 + GPU 路径的默认 / 共享 uniform 集合 */
+export function createBatchPathUniforms(src?: {
+  uBatchTex?: { value: THREE.Texture };
+  uBatchTex2?: { value: THREE.Texture };
+  uBatchMix?: { value: number };
+  uBatchTexWidth?: { value: number };
+  uBatchTexActive?: { value: number };
+  uPathTex?: { value: unknown };
+  uPathCount?: { value: number };
+  uPathTexActive?: { value: number };
+  uPathTime?: { value: number };
+}) {
+  return {
+    uBatchTex: src?.uBatchTex ?? { value: DUMMY_BATCH_TEX },
+    uBatchTex2: src?.uBatchTex2 ?? { value: DUMMY_BATCH_TEX },
+    uBatchMix: src?.uBatchMix ?? { value: 0 },
+    uBatchTexWidth: src?.uBatchTexWidth ?? { value: 1.0 },
+    uBatchTexActive: src?.uBatchTexActive ?? { value: 0 },
+    uPathTex: src?.uPathTex ?? { value: GPUPathManager.DUMMY_PATH_TEX },
+    uPathCount: src?.uPathCount ?? { value: 1 },
+    uPathTexActive: src?.uPathTexActive ?? { value: 0 },
+    uPathTime: src?.uPathTime ?? { value: 0 },
+  };
+}
+
 const VERT_PARS = /* glsl */ `
   #ifdef S3M_BAKED_MERCATOR
     attribute vec3 aMercatorOffset;
@@ -480,15 +606,7 @@ const VERT_PARS = /* glsl */ `
   uniform float uSelBatch;
   uniform float uSelWhole;
   uniform float uSelElevation;
-  uniform sampler2D uBatchTex;
-  uniform sampler2D uBatchTex2;
-  uniform float uBatchMix;
-  uniform float uBatchTexWidth;
-  uniform int uBatchTexActive;
-  uniform sampler2D uPathTex;
-  uniform float uPathCount;
-  uniform float uPathTime;
-  uniform int uPathTexActive;
+  ${GLSL_BATCH_PATH_UNIFORMS}
   varying float vBatchId;
   varying vec4 vVertColor;
   varying float vWorldZ;
@@ -511,49 +629,8 @@ const VERT_PARS = /* glsl */ `
     #endif
   }
 
-  vec4 s3mSampleBatch( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    if ( mixVal <= 0.0001 ) return vA;
-    vec4 vB = texture2D( texB, uv );
-    return mix( vA, vB, mixVal );
-  }
-
-  vec4 s3mSampleBatchRow0( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    vec4 res;
-    if ( mixVal <= 0.0001 ) {
-      res = vA;
-    } else {
-      vec4 vB = texture2D( texB, uv );
-      res = mix( vA, vB, mixVal );
-      if ( vA.r < 0.0 && vB.r >= 0.0 ) {
-        res.rgb = vB.rgb;
-      } else if ( vA.r >= 0.0 && vB.r < 0.0 ) {
-        res.rgb = vA.rgb;
-      }
-      if ( vA.a < -0.5 || vB.a < -0.5 ) {
-        res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
-      }
-    }
-    return res;
-  }
-
-  vec4 s3mSampleBatchRow1( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    vec4 res;
-    if ( mixVal <= 0.0001 ) {
-      res = vA;
-    } else {
-      vec4 vB = texture2D( texB, uv );
-      res = mix( vA, vB, mixVal );
-      if ( vA.a == 0.0 && vB.a > 0.0 ) {
-        res.a = mix( 1.0, vB.a, mixVal );
-      } else if ( vA.a > 0.0 && vB.a == 0.0 ) {
-        res.a = mix( vA.a, 1.0, mixVal );
-      }
-    }
-    return res;
-  }
+  ${GLSL_SAMPLE_BATCH}
+  ${GLSL_BATCH_ROW_SAMPLERS}
 `;
 
 const VERT_SETUP = /* glsl */ `
@@ -561,70 +638,13 @@ const VERT_SETUP = /* glsl */ `
   s3mRot = mat3( 1.0 );
   s3mPivot = vec3( 0.0 );
   float s3mBatchSetup = s3mBatchRaw();
-  if ( uBatchTexActive > 0 && s3mBatchSetup >= 0.0 ) {
-    float s3mU = ( s3mBatchSetup + 0.5 ) / uBatchTexWidth;
-    vec4 bState = s3mSampleBatchRow0( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-    if ( bState.a >= -0.5 ) {
-      vec4 bOffset = s3mSampleBatchRow1( uBatchTex, uBatchTex2, vec2( s3mU, 0.25 ), uBatchMix );
-      s3mCustomOffset = bOffset.xyz;
-      if ( s3mCustomOffset.z == 0.0 && bState.a > 0.0 ) {
-        s3mCustomOffset.z = bState.a;
-      }
-      vec4 r2 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.41666667 ), uBatchMix );
-      vec4 r3 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.58333333 ), uBatchMix );
-      vec4 r4 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.75 ), uBatchMix );
-      s3mRot = mat3(
-        vec3( r2.x, r3.x, r4.x ),
-        vec3( r2.y, r3.y, r4.y ),
-        vec3( r2.z, r3.z, r4.z )
-      );
-      s3mPivot = vec3( r2.w, r3.w, r4.w );
-
-      // Row 5: GPU 路径动画计算
-      if ( uPathTexActive > 0 ) {
-        vec4 r5 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.91666667 ), uBatchMix );
-        float pathId = r5.x;
-        float speed = r5.y;
-        float phase = r5.z;
-        float mode = r5.w;
-        if ( pathId >= 0.0 && mode > 0.5 && uPathCount > 0.0 ) {
-          float t = phase + uPathTime * speed;
-          bool autoHeading = true;
-          if ( mode >= 4.0 ) {
-            autoHeading = false;
-            mode -= 3.0;
-          }
-          if ( mode < 1.5 ) {
-            t = fract( t );
-          } else if ( mode < 2.5 ) {
-            t = clamp( t, 0.0, 1.0 );
-          } else {
-            t = mod( t, 2.0 );
-            t = ( t > 1.0 ) ? ( 2.0 - t ) : t;
-          }
-          float pathU = ( t * 255.0 + 0.5 ) / 256.0;
-          float pathV = ( pathId + 0.5 ) / uPathCount;
-          vec4 pathSample = texture2D( uPathTex, vec2( pathU, pathV ) );
-          vec3 pathPos = pathSample.xyz;
-          float pathYaw = pathSample.w;
-          if ( autoHeading ) {
-            float c = cos( pathYaw );
-            float s = sin( pathYaw );
-
-            // GLSL 的 mat3 是列优先：下面两行是「第 0 列 = (c, s)」，等价于绕 Z 转 +yaw，
-            // 把模型 +X 朝向对到切线方向（yaw = atan2(dy, dx)）。写成 (c,-s; s,c) 会左右镜像。
-            mat3 rotHeading = mat3(
-              c,  s, 0.0,
-              -s, c, 0.0,
-              0.0, 0.0, 1.0
-            );
-            s3mRot = rotHeading * s3mRot;
-          }
-          s3mCustomOffset += pathPos;
-        }
-      }
-    }
-  }
+  // GLSL mat3 列优先：(c, s) 为第 0 列即绕 Z 转 +yaw（模型 +X 对齐路径切线）
+  ${glslBatchPathTransform({
+    batchVar: 's3mBatchSetup',
+    row0Fn: 's3mSampleBatchRow0',
+    row1Fn: 's3mSampleBatchRow1',
+    headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
+  })}
   objectNormal = normalize( s3mRot * objectNormal );
 `;
 
@@ -875,43 +895,7 @@ const FRAG_PARS = /* glsl */ `
   varying vec3 vWorldPos;
   varying vec3 vS3MViewPos;
   uniform float uFlatShading;
-
-  vec4 s3mSampleBatchRow0( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    vec4 res;
-    if ( mixVal <= 0.0001 ) {
-      res = vA;
-    } else {
-      vec4 vB = texture2D( texB, uv );
-      res = mix( vA, vB, mixVal );
-      if ( vA.r < 0.0 && vB.r >= 0.0 ) {
-        res.rgb = vB.rgb;
-      } else if ( vA.r >= 0.0 && vB.r < 0.0 ) {
-        res.rgb = vA.rgb;
-      }
-      if ( vA.a < -0.5 || vB.a < -0.5 ) {
-        res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
-      }
-    }
-    return res;
-  }
-
-  vec4 s3mSampleBatchRow1( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    vec4 res;
-    if ( mixVal <= 0.0001 ) {
-      res = vA;
-    } else {
-      vec4 vB = texture2D( texB, uv );
-      res = mix( vA, vB, mixVal );
-      if ( vA.a == 0.0 && vB.a > 0.0 ) {
-        res.a = mix( 1.0, vB.a, mixVal );
-      } else if ( vA.a > 0.0 && vB.a == 0.0 ) {
-        res.a = mix( vA.a, 1.0, mixVal );
-      }
-    }
-    return res;
-  }
+  ${GLSL_BATCH_ROW_SAMPLERS}
 
   float s3mHash( float p ) {
     p = fract( p * 0.1031 );
@@ -958,14 +942,12 @@ const FRAG_COLOR = /* glsl */ `
   // 法线：优先使用顶点插值法线；若退化或为平面着色，使用屏幕导数精确计算真实几何法线
   vec3 s3mNorm = length( vWorldNormal ) > 0.1 ? normalize( vWorldNormal ) : normalize( cross( dFdx( vWorldPos ), dFdy( vWorldPos ) ) );
 
-  if ( uMode == 0 ) {
-    // 白膜：丢掉贴图，只留光照
+  if ( uMode == 0 || uMode == 2 ) {
+    // 白膜 / 单色：丢掉贴图，只留光照
     diffuseColor.rgb = uColorA;
   } else if ( uMode == 1 ) {
     // 原色：贴图 × 顶点色
     diffuseColor.rgb = s3mBase * vVertColor.rgb;
-  } else if ( uMode == 2 ) {
-    diffuseColor.rgb = uColorA;
   } else if ( uMode == 3 ) {
     // 按高度连续渐变
     diffuseColor.rgb = mix( uColorA, uColorB, s3mH );
@@ -982,18 +964,12 @@ const FRAG_COLOR = /* glsl */ `
     float scan = fract( uTime * 0.18 );
     float glow = smoothstep( 0.10, 0.0, abs( s3mH - scan ) );
     diffuseColor.rgb = mix( uColorA, uColorB, s3mH ) + uColorC * glow * 1.2;
-  } else if ( uMode == 7 ) {
-    // 顶面/侧面分色：uColorA 为顶面（屋顶），uColorB 为侧面（立面）
-    // 局部 ENU 坐标系以 Z 为朝天方向，abs(s3mNorm.z) 接近 1 为顶面/底面，接近 0 为立面
-    float th = uRoofThreshold > 0.0 ? uRoofThreshold : 0.65;
-    float isRoof = smoothstep( th - 0.08, th + 0.08, abs( s3mNorm.z ) );
-    diffuseColor.rgb = mix( uColorB, uColorA, isRoof );
   } else {
-    // 自定义复合模式：顶面使用 uColorA，侧面叠加高度渐变（uColorB 到 uColorC）
+    // 模式 7（顶/侧分色）与模式 8（顶面分色 + 侧面高度渐变）：局部 ENU 以 Z 朝天
     float th = uRoofThreshold > 0.0 ? uRoofThreshold : 0.65;
     float isRoof = smoothstep( th - 0.08, th + 0.08, abs( s3mNorm.z ) );
-    vec3 sideGrad = mix( uColorB, uColorC, s3mH );
-    diffuseColor.rgb = mix( sideGrad, uColorA, isRoof );
+    vec3 sideCol = ( uMode == 7 ) ? uColorB : mix( uColorB, uColorC, s3mH );
+    diffuseColor.rgb = mix( sideCol, uColorA, isRoof );
   }
 
   // 叠加在原色贴图上：保留窗框、玻璃幕墙、材质纹理与顶点色
@@ -1162,10 +1138,6 @@ export interface StyledMaterialOptions {
 }
 
 /**
- * 创建一个带样式的 PBR 材质。
- * 每个 Mesh 独享一个材质实例，但 uniform 对象是全局共享的。
- */
-/**
  * 片元法线覆盖：平面着色时用屏幕导数算真实几何法线。
  *
  * 注入在 `<normal_fragment_begin>` 之后——此时 three 已按平滑路径算好 `normal`
@@ -1257,14 +1229,15 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // atlas 优先——S3MBLOCK 图集的 aAtlasRect 已经表达了子区域，两者不会同时出现。
   const texCoordZ = !atlas && !!opts.texCoordZ && !!opts.map;
   const secMap = atlas ? (opts.secMap ?? null) : null;
-  if (atlas) mat.defines = { ...(mat.defines as Record<string, string>), S3M_ATLAS: '' };
-  if (texCoordZ) mat.defines = { ...(mat.defines as Record<string, string>), S3M_TEXCOORD_Z: '' };
-  if (secMap) mat.defines = { ...mat.defines, S3M_ATLAS_SEC: '' };
-  // supermap 完整版：官方 sRGB 直乘管线（配合 setSrgbTextureDecode(false)）
   const direct = (opts.colorPipeline ?? colorPipeline) === 'direct';
-  if (direct) mat.defines = { ...mat.defines, S3M_DIRECT_COLOR: '' };
   const bakeMercator = !!opts.bakeMercator;
-  if (bakeMercator) mat.defines = { ...(mat.defines as Record<string, string>), S3M_BAKED_MERCATOR: '' };
+  const defs: Record<string, string> = {};
+  if (atlas) defs.S3M_ATLAS = '';
+  if (texCoordZ) defs.S3M_TEXCOORD_Z = '';
+  if (secMap) defs.S3M_ATLAS_SEC = '';
+  if (direct) defs.S3M_DIRECT_COLOR = '';
+  if (bakeMercator) defs.S3M_BAKED_MERCATOR = '';
+  if (Object.keys(defs).length > 0) mat.defines = { ...(mat.defines as Record<string, string>), ...defs };
   // 官方 uTextureDim = (base宽, base高, bake宽, bake高)，取实际绑定纹理的像素尺寸
   const uAtlasDim = { value: new THREE.Vector2(opts.map?.image?.width || 1, opts.map?.image?.height || 1) };
   const uAtlasDim1 = { value: new THREE.Vector2(secMap?.image?.width || 1, secMap?.image?.height || 1) };
@@ -1356,30 +1329,28 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   mat.customProgramCacheKey = () =>
     `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? '-bake' : ''}${direct ? '-direct' : ''}`;
 
-  mat.userData.uSelBatch = uSelBatch;
-  mat.userData.uSelWhole = uSelWhole;
-  // 拾取材质要读这些共享 uniform 的当前值：挂引用而不是拷数值，主材质更新后拾取自动跟上
-  // （单测里可能不传共享 uniforms，这里按可选处理）
-  mat.userData.uSelElevation = uniforms?.uSelElevation;
-  mat.userData.uBatchMix = uniforms?.uBatchMix;
-  mat.userData.uPathTex = uniforms?.uPathTex;
-  mat.userData.uPathCount = uniforms?.uPathCount;
-  mat.userData.uPathTime = uniforms?.uPathTime;
-  mat.userData.uPathTexActive = uniforms?.uPathTexActive;
-  mat.userData.uBatchTex = uBatchTex;
-  mat.userData.uBatchTex2 = uBatchTex2;
-  mat.userData.uBatchTexWidth = uBatchTexWidth;
-  mat.userData.uBatchTexActive = uBatchTexActive;
-  mat.userData.uTileFade = uTileFade;
-  // 平面 / 平滑着色开关：S3MViewer._applyShading 翻它，不触发重编译
-  mat.userData.uFlatShading = uFlatShading;
-  mat.userData.uTilePivot = uTilePivot;
-  mat.userData.uInvTileScale = uInvTileScale;
-  // 记录创建参数：materialQuality 运行时切换时按原参数重建材质（换类不换外观）
-  mat.userData.s3mOpts = opts;
-  // 记录实际生效的档位：重建 / 排查时不用再猜当时读的是哪一层设置
-  mat.userData.s3mQuality = quality;
-  mat.userData.isStyled = true;
+  Object.assign(mat.userData, {
+    uSelBatch,
+    uSelWhole,
+    // 拾取材质挂共享 uniform 引用而不是拷数值，主材质更新后拾取自动跟上
+    uSelElevation: uniforms?.uSelElevation,
+    uBatchMix: uniforms?.uBatchMix,
+    uPathTex: uniforms?.uPathTex,
+    uPathCount: uniforms?.uPathCount,
+    uPathTime: uniforms?.uPathTime,
+    uPathTexActive: uniforms?.uPathTexActive,
+    uBatchTex,
+    uBatchTex2,
+    uBatchTexWidth,
+    uBatchTexActive,
+    uTileFade,
+    uFlatShading,
+    uTilePivot,
+    uInvTileScale,
+    s3mOpts: opts,
+    s3mQuality: quality,
+    isStyled: true,
+  });
   return mat;
 }
 
@@ -1415,94 +1386,20 @@ const OUTLINE_VERT = /* glsl */ `
   uniform float uSelWhole;
   uniform float uWidth;
   uniform float uElevation;
-  uniform sampler2D uBatchTex;
-  uniform sampler2D uBatchTex2;
-  uniform float uBatchMix;
-  uniform float uBatchTexWidth;
-  uniform int uBatchTexActive;
-  uniform sampler2D uPathTex;
-  uniform float uPathCount;
-  uniform float uPathTime;
-  uniform int uPathTexActive;
+  ${GLSL_BATCH_PATH_UNIFORMS}
   varying float vSel;
-
-  vec4 s3mSampleBatch( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    if ( mixVal <= 0.0001 ) return vA;
-    vec4 vB = texture2D( texB, uv );
-    return mix( vA, vB, mixVal );
-  }
+  ${GLSL_SAMPLE_BATCH}
 
   void main() {
     vSel = max( step( 0.0, uSelBatch ) * step( abs( aBatchId - uSelBatch ), 0.5 ), uSelWhole );
     vec3 s3mCustomOffset = vec3( 0.0 );
     mat3 s3mRot = mat3( 1.0 );
     vec3 s3mPivot = vec3( 0.0 );
-    if ( uBatchTexActive > 0 && aBatchId >= 0.0 ) {
-      float s3mU = ( aBatchId + 0.5 ) / uBatchTexWidth;
-      vec4 bState = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-      if ( bState.a < -0.5 ) {
-        vSel = 0.0; // 过滤隐藏的单体不显示描边
-      } else {
-        vec4 bOffset = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.25 ), uBatchMix );
-        s3mCustomOffset = bOffset.xyz;
-        if ( s3mCustomOffset.z == 0.0 && bState.a > 0.0 ) {
-          s3mCustomOffset.z = bState.a;
-        }
-        vec4 r2 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.41666667 ), uBatchMix );
-        vec4 r3 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.58333333 ), uBatchMix );
-        vec4 r4 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.75 ), uBatchMix );
-        s3mRot = mat3(
-          vec3( r2.x, r3.x, r4.x ),
-          vec3( r2.y, r3.y, r4.y ),
-          vec3( r2.z, r3.z, r4.z )
-        );
-        s3mPivot = vec3( r2.w, r3.w, r4.w );
-
-        if ( uPathTexActive > 0 ) {
-          vec4 r5 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.91666667 ), uBatchMix );
-          float pathId = r5.x;
-          float speed = r5.y;
-          float phase = r5.z;
-          float mode = r5.w;
-          if ( pathId >= 0.0 && mode > 0.5 && uPathCount > 0.0 ) {
-            float t = phase + uPathTime * speed;
-            bool autoHeading = true;
-            if ( mode >= 4.0 ) {
-              autoHeading = false;
-              mode -= 3.0;
-            }
-            if ( mode < 1.5 ) {
-              t = fract( t );
-            } else if ( mode < 2.5 ) {
-              t = clamp( t, 0.0, 1.0 );
-            } else {
-              t = mod( t, 2.0 );
-              t = ( t > 1.0 ) ? ( 2.0 - t ) : t;
-            }
-            float pathU = ( t * 255.0 + 0.5 ) / 256.0;
-            float pathV = ( pathId + 0.5 ) / uPathCount;
-            vec4 pathSample = texture2D( uPathTex, vec2( pathU, pathV ) );
-            vec3 pathPos = pathSample.xyz;
-            float pathYaw = pathSample.w;
-            if ( autoHeading ) {
-              float c = cos( pathYaw );
-              float s = sin( pathYaw );
-
-              // GLSL 的 mat3 是列优先：下面两行是「第 0 列 = (c, s)」，等价于绕 Z 转 +yaw，
-              // 把模型 +X 朝向对到切线方向（yaw = atan2(dy, dx)）。写成 (c,-s; s,c) 会左右镜像。
-              mat3 rotHeading = mat3(
-                c,  s, 0.0,
-                -s, c, 0.0,
-                0.0, 0.0, 1.0
-              );
-              s3mRot = rotHeading * s3mRot;
-            }
-            s3mCustomOffset += pathPos;
-          }
-        }
-      }
-    }
+    ${glslBatchPathTransform({
+      batchVar: 'aBatchId',
+      onHidden: 'vSel = 0.0;',
+      headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
+    })}
     vec3 p = position + ( s3mRot * normal ) * uWidth * vSel;
     p = s3mRot * ( p - s3mPivot ) + s3mPivot + s3mCustomOffset;
     p.z += vSel * uElevation;
@@ -1583,15 +1480,13 @@ export function createOutlineMaterial(
       uWidth: style.uWidth,
       uOpacity: style.uOpacity,
       uElevation: { value: 0 },
-      uBatchTex: { value: DUMMY_BATCH_TEX },
-      uBatchTex2: { value: DUMMY_BATCH_TEX },
-      uBatchMix: shared.uBatchMix ?? { value: 0 },
-      uBatchTexWidth: { value: 1.0 },
-      uBatchTexActive: { value: 0 },
-      uPathTex: shared.uPathTex ?? { value: GPUPathManager.DUMMY_PATH_TEX },
-      uPathCount: shared.uPathCount ?? { value: 1 },
-      uPathTexActive: shared.uPathTexActive ?? { value: 0 },
-      uPathTime: shared.uPathTime ?? { value: 0 },
+      ...createBatchPathUniforms({
+        uBatchMix: shared.uBatchMix,
+        uPathTex: shared.uPathTex,
+        uPathCount: shared.uPathCount,
+        uPathTexActive: shared.uPathTexActive,
+        uPathTime: shared.uPathTime,
+      }),
       uColor: style.uColor,
     },
     vertexShader: OUTLINE_VERT,

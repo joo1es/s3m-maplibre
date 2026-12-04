@@ -13,8 +13,14 @@
  * B 端算出来的法线正好和 A 端相反，反号一次才能拼成同一个四边形。
  */
 import * as THREE from 'three';
-import { DUMMY_BATCH_TEX } from './StyleMaterial.js';
-import { GPUPathManager } from './GPUPathManager.js';
+import {
+  GLSL_BATCH_PATH_UNIFORMS,
+  GLSL_SAMPLE_BATCH,
+  glslBatchPathTransform,
+  createBatchPathUniforms,
+} from './StyleMaterial.js';
+import { positionQuantKey } from './MergeVertices.js';
+export { positionQuantKey };
 
 /** 所有等宽线材质共享的分辨率 uniform（每帧更新一次即可） */
 export interface LineSharedUniforms {
@@ -103,102 +109,22 @@ const VERT = /* glsl */ `
   uniform float uElevation;
   uniform float uOffset;
   uniform vec3 uTranslation;
-  uniform sampler2D uBatchTex;
-  uniform sampler2D uBatchTex2;
-  uniform float uBatchMix;
-  uniform float uBatchTexWidth;
-  uniform int uBatchTexActive;
-  uniform sampler2D uPathTex;
-  uniform float uPathCount;
-  uniform float uPathTime;
-  uniform int uPathTexActive;
-
-  vec4 s3mSampleBatch( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
-    vec4 vA = texture2D( texA, uv );
-    if ( mixVal <= 0.0001 ) return vA;
-    vec4 vB = texture2D( texB, uv );
-    return mix( vA, vB, mixVal );
-  }
+  ${GLSL_BATCH_PATH_UNIFORMS}
+  ${GLSL_SAMPLE_BATCH}
 
   void main() {
-    // 单体平移 / 旋转 / 拔高 / 隐藏：与主着色器同一份 6 行状态纹理、同一套变换口径。
-    // 不采样的话，单体一动或一转棱线就留在原地——这正是「棱线跟随」要解决的。
-    // 外推画法：整段沿「边法线」挪出去 uOffset 米（aNormal 全 0 时等于没挪，
-    // 普通折边线走的还是原来那条路径）。必须在旋转 / 拔高之前做，才是物体空间里的外扩。
+    // 外推画法：整段沿「边法线」挪出去 uOffset 米，必须在旋转 / 拔高之前做
     vec3 s3mEdgeOffset = aNormal * uOffset;
     vec3 s3mA = position + s3mEdgeOffset;
     vec3 s3mB = aOther + s3mEdgeOffset;
     vec3 s3mCustomOffset = vec3( 0.0 );
     mat3 s3mRot = mat3( 1.0 );
     vec3 s3mPivot = vec3( 0.0 );
-
-    if ( uBatchTexActive > 0 && aBatchId >= 0.0 ) {
-      float s3mU = ( aBatchId + 0.5 ) / uBatchTexWidth;
-      vec4 bState = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-      if ( bState.a < -0.5 ) {
-        // 该单体被隐藏：顶点着色器不能 discard，扔到裁剪空间外
-        gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
-        return;
-      }
-      vec4 bOffset = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.25 ), uBatchMix );
-      s3mCustomOffset = bOffset.xyz;
-      if ( s3mCustomOffset.z == 0.0 && bState.a > 0.0 ) {
-        s3mCustomOffset.z = bState.a;
-      }
-      vec4 r2 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.41666667 ), uBatchMix );
-      vec4 r3 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.58333333 ), uBatchMix );
-      vec4 r4 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.75 ), uBatchMix );
-      s3mRot = mat3(
-        vec3( r2.x, r3.x, r4.x ),
-        vec3( r2.y, r3.y, r4.y ),
-        vec3( r2.z, r3.z, r4.z )
-      );
-      s3mPivot = vec3( r2.w, r3.w, r4.w );
-
-      // Row 5: GPU 路径动画计算
-      if ( uPathTexActive > 0 ) {
-        vec4 r5 = s3mSampleBatch( uBatchTex, uBatchTex2, vec2( s3mU, 0.91666667 ), uBatchMix );
-        float pathId = r5.x;
-        float speed = r5.y;
-        float phase = r5.z;
-        float mode = r5.w;
-        if ( pathId >= 0.0 && mode > 0.5 && uPathCount > 0.0 ) {
-          float t = phase + uPathTime * speed;
-          bool autoHeading = true;
-          if ( mode >= 4.0 ) {
-            autoHeading = false;
-            mode -= 3.0;
-          }
-          if ( mode < 1.5 ) {
-            t = fract( t );
-          } else if ( mode < 2.5 ) {
-            t = clamp( t, 0.0, 1.0 );
-          } else {
-            t = mod( t, 2.0 );
-            t = ( t > 1.0 ) ? ( 2.0 - t ) : t;
-          }
-          float pathU = ( t * 255.0 + 0.5 ) / 256.0;
-          float pathV = ( pathId + 0.5 ) / uPathCount;
-          vec4 pathSample = texture2D( uPathTex, vec2( pathU, pathV ) );
-          vec3 pathPos = pathSample.xyz;
-          float pathYaw = pathSample.w;
-          if ( autoHeading ) {
-            float c = cos( pathYaw );
-            float s = sin( pathYaw );
-
-            // GLSL 的 mat3 是列优先：下面两行是「第 0 列 = (c, s)」，等价于绕 Z 转 +yaw，
-            // 把模型 +X 朝向对到切线方向（yaw = atan2(dy, dx)）。写成 (c,-s; s,c) 会左右镜像。
-            mat3 rotHeading = mat3(
-              c,  s, 0.0,
-              -s, c, 0.0,
-              0.0, 0.0, 1.0
-            );
-            s3mRot = rotHeading * s3mRot;
-          }
-          s3mCustomOffset += pathPos;
-        }
-      }
-    }
+    ${glslBatchPathTransform({
+      batchVar: 'aBatchId',
+      onHidden: 'gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 ); return;',
+      headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
+    })}
 
     s3mA = s3mRot * ( s3mA - s3mPivot ) + s3mPivot + s3mCustomOffset;
     s3mB = s3mRot * ( s3mB - s3mPivot ) + s3mPivot + s3mCustomOffset;
@@ -269,18 +195,6 @@ export function createThickLineMaterial(
   if (opts.opacity !== undefined && styleUniforms) style.uOpacity.value = opts.opacity;
   if (opts.width !== undefined && styleUniforms) style.uWidth.value = opts.width;
 
-  const batch: Required<ThickLineBatchUniforms> = {
-    uBatchTex: batchUniforms?.uBatchTex ?? { value: DUMMY_BATCH_TEX },
-    uBatchTex2: batchUniforms?.uBatchTex2 ?? { value: DUMMY_BATCH_TEX },
-    uBatchMix: batchUniforms?.uBatchMix ?? { value: 0 },
-    uBatchTexWidth: batchUniforms?.uBatchTexWidth ?? { value: 1 },
-    uBatchTexActive: batchUniforms?.uBatchTexActive ?? { value: 0 },
-    uPathTex: batchUniforms?.uPathTex ?? { value: GPUPathManager.DUMMY_PATH_TEX },
-    uPathCount: batchUniforms?.uPathCount ?? { value: 1 },
-    uPathTexActive: batchUniforms?.uPathTexActive ?? { value: 0 },
-    uPathTime: batchUniforms?.uPathTime ?? { value: 0 },
-  };
-
   const mat = new THREE.ShaderMaterial({
     uniforms: {
       uResolution: shared.uResolution,
@@ -291,15 +205,7 @@ export function createThickLineMaterial(
       uElevation: style.uElevation ?? { value: opts.elevation ?? 0 },
       uOffset: style.uOffset ?? { value: 0 },
       uTranslation: { value: new THREE.Vector3(0, 0, 0) },
-      uBatchTex: batch.uBatchTex,
-      uBatchTex2: batch.uBatchTex2,
-      uBatchMix: batch.uBatchMix,
-      uBatchTexWidth: batch.uBatchTexWidth,
-      uBatchTexActive: batch.uBatchTexActive,
-      uPathTex: batch.uPathTex,
-      uPathCount: batch.uPathCount,
-      uPathTexActive: batch.uPathTexActive,
-      uPathTime: batch.uPathTime,
+      ...createBatchPathUniforms(batchUniforms),
       ...(extras?.uniforms ?? {}),
     },
     vertexShader: patchVertex(VERT, extras),
@@ -316,47 +222,28 @@ export function createThickLineMaterial(
   return mat;
 }
 
-/** 在锚点之后插入代码；锚点不存在时 warn，不静默吞掉 */
-function insertAfter(src: string, anchor: string, text: string): string {
+/** 在锚点之前或之后插入代码；锚点不存在时 warn，不静默吞掉 */
+function insertAt(src: string, anchor: string, text: string, before: boolean): string {
   const i = src.indexOf(anchor);
   if (i < 0) {
     console.warn(`[s3m] 等宽线着色器注入失败：找不到锚点「${anchor}」，注入被忽略`);
     return src;
   }
-  return `${src.slice(0, i + anchor.length)}\n  ${text}${src.slice(i + anchor.length)}`;
-}
-
-/** 在锚点之前插入代码；锚点不存在时 warn */
-function insertBefore(src: string, anchor: string, text: string): string {
-  const i = src.indexOf(anchor);
-  if (i < 0) {
-    console.warn(`[s3m] 等宽线着色器注入失败：找不到锚点「${anchor}」，注入被忽略`);
-    return src;
-  }
-  return `${src.slice(0, i)}  ${text}\n  ${src.slice(i)}`;
+  return before
+    ? `${src.slice(0, i)}  ${text}\n  ${src.slice(i)}`
+    : `${src.slice(0, i + anchor.length)}\n  ${text}${src.slice(i + anchor.length)}`;
 }
 
 /**
  * 按注入点拼顶点着色器。
- *
- * 不传 extras 时**原样返回** —— 默认路径必须与改动前逐字一致，
- * 这是 AGENTS.md 不变式①的要求，也让「没用到注入的使用者」完全不受影响。
+ * 不传 extras 时原样返回（默认路径逐字不变）。
  */
 function patchVertex(src: string, extras?: ThickLineShaderExtras): string {
   if (!extras) return src;
   let out = src;
-
-  if (extras.attributeDeclarations) {
-    out = insertAfter(out, 'attribute vec3 aNormal;', extras.attributeDeclarations);
-  }
-  if (extras.varyingDeclarations) {
-    // 放在全局区：varying 声明必须在 main 之前
-    out = insertBefore(out, 'void main() {', extras.varyingDeclarations);
-  }
-  if (extras.vertexTail) {
-    // 放在 gl_Position 之后：此时 vAlong 之类的量已经有了确定的取值
-    out = insertAfter(out, 'gl_Position = vec4( ndc * clipA.w, clipA.z, clipA.w );', extras.vertexTail);
-  }
+  if (extras.attributeDeclarations) out = insertAt(out, 'attribute vec3 aNormal;', extras.attributeDeclarations, false);
+  if (extras.varyingDeclarations) out = insertAt(out, 'void main() {', extras.varyingDeclarations, true);
+  if (extras.vertexTail) out = insertAt(out, 'gl_Position = vec4( ndc * clipA.w, clipA.z, clipA.w );', extras.vertexTail, false);
   return out;
 }
 
@@ -476,11 +363,6 @@ export function buildPositionBatchMap(
   return map.size > 0 ? map : null;
 }
 
-/** 位置量化 key：与 mergeVerticesByPosition 同一套网格，保证焊过的顶点对得上 */
-export function positionQuantKey(x: number, y: number, z: number, inv: number): string {
-  return `${Math.round(x * inv)},${Math.round(y * inv)},${Math.round(z * inv)}`;
-}
-
 /* ------------------------------------------------------------------ 单体棱线提取 */
 
 export interface EdgeVertexRange {
@@ -536,7 +418,7 @@ export function buildFeatureEdgeSegments(
     rep = new Uint32Array(total);
     let n = 0;
     for (let i = 0; i < total; i++) {
-      const k = `${Math.round(px[i] * QUANT)},${Math.round(py[i] * QUANT)},${Math.round(pz[i] * QUANT)}`;
+      const k = positionQuantKey(px[i], py[i], pz[i], QUANT);
       let id = lookup.get(k);
       if (id === undefined) {
         id = n++;

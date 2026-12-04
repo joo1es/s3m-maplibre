@@ -183,7 +183,6 @@ export class TileBudget {
 
     const parentUrl = victim.parentUrl ?? this.host.parentOf.get(victim.url);
     const childUrls = getNodeChildUrls(victim);
-    const isLeaf = !childUrls.some((u) => u !== victim.url && this.host.nodes.has(u));
 
     const fp = this.evictTileNode(victim);
     onEvicted?.(fp);
@@ -213,10 +212,6 @@ export class TileBudget {
       }
     }
 
-    // 删的是最细一级、而上一级又不在内存里 → 把上一级排回去，别让那块地空着
-    if (false as boolean && isLeaf && parentUrl && !this.host.nodes.has(parentUrl) && !this.host.pending.has(parentUrl)) {
-      // 淘汰阶段不再重新入队父瓦，防止预算满载时引发父子死循环震荡（thrashing loop）
-    }
     return true;
   }
 
@@ -270,11 +265,6 @@ export class TileBudget {
     let guard = 0;
     // 在途的也算进"预期驻留数"：不然一批瓦片同时落地时会先把画面撑爆再疯狂裁
     const overTiles = () => this.host.nodes.size + this.host.pending.size > this.host.maxTiles();
-    const overTriangles = () =>
-      Number.isFinite(this.host.maxTriangles()) && this.residentTriangles() > this.host.maxTriangles();
-    const overMemory = () =>
-      Number.isFinite(this.host.maxMemory()) && this.residentMemory() > this.host.maxMemory();
-    // 预算生效时可能要连踢多块，迭代上限跟着驻留规模走；不生效时根本进不了循环
     const iterationCap = this.host.nodes.size + this.host.maxTiles() + 16;
 
     const triangleCap = this.host.maxTriangles();
@@ -282,24 +272,15 @@ export class TileBudget {
     const checkTriangles = Number.isFinite(triangleCap);
     const checkMemory = Number.isFinite(memoryCap);
 
-    // 两条可选上限都没开（默认状态）：沿原路径，一次全表统计都不做
-    if (!checkTriangles && !checkMemory) {
-      while ((overTiles() || overTriangles() || overMemory()) && guard++ <= iterationCap) {
-        if (!this.evictOne(this.host.nodes.size + this.host.pending.size > this.host.hardCap())) break;
-        removed = true;
-      }
-      return removed;
-    }
-
-    // 开了有限上限：进循环前各算一次，之后按淘汰的 footprint 增量扣（#30）。
-    // 原来每轮 while 条件都重扫全表 —— 三角形 / 几何字节 / 纹理缓存各一趟，
-    // 连踢 K 块就是 K 轮三四次 O(N)。上限是运行时函数，一次调用内取快照即可。
+    // 有限上限下进循环前只算一次，之后按淘汰 footprint 增量扣（#30）；均未开时一次全表统计都不做
     let triangles = checkTriangles ? this.residentTriangles() : 0;
     let memory = checkMemory ? this.residentMemory() : 0;
-    const onEvicted = (fp: TileFootprint): void => {
-      triangles -= fp.triangles;
-      memory -= fp.geometryBytes + fp.textureBytes;
-    };
+    const onEvicted = checkTriangles || checkMemory
+      ? (fp: TileFootprint): void => {
+          triangles -= fp.triangles;
+          memory -= fp.geometryBytes + fp.textureBytes;
+        }
+      : undefined;
 
     while (
       (overTiles() ||

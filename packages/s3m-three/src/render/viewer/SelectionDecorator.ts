@@ -16,35 +16,14 @@
  * 这时改置 `uSelWhole = 1` 整块高亮，至少让用户看见自己点到了什么。
  */
 import * as THREE from 'three';
-import type { OutlineMaterial, S3MStyle, StyledMaterial } from '../StyleMaterial.js';
+import type { OutlineMaterial, S3MStyle } from '../StyleMaterial.js';
 import type { ThickLineMaterial } from '../EdgeLines.js';
 import type { FeatureStyleManager } from '../FeatureStyleManager.js';
 import type { GeoPackageEntry, StyleUniforms, PickSegment } from '../../core/types.js';
 import { pickEntryId, resolveFeature } from '../../core/FeatureInfo.js';
 import { buildFeatureEdgeSegments, buildThickLineGeometry } from '../EdgeLines.js';
-import type { PickResult } from '../S3MViewer.js';
-
-/** 取网格上的 styled 材质（与 S3MViewer 里那份逐字一致） */
-function styledMaterialOf(mesh: THREE.Mesh): StyledMaterial | null {
-  const m = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-  return (m as StyledMaterial | undefined)?.userData?.isStyled ? (m as StyledMaterial) : null;
-}
-
-function clampOpacity(v: number | null | undefined): number {
-  const n = v ?? 1;
-  return n < 0 ? 0 : n > 1 ? 1 : n;
-}
-
-function isPointCloud(o: THREE.Object3D): boolean {
-  return (o as THREE.Points).isPoints === true;
-}
-
-interface MeshUserData {
-  datasetId?: string;
-  skeletonName?: string;
-  geoRef?: GeoPackageEntry;
-  [key: string]: unknown;
-}
+import type { MeshUserData, PickResult } from './types.js';
+import { clampOpacity, isPointCloudObject as isPointCloud, styledMaterialOf } from './materialHelpers.js';
 
 export interface SelectionHost {
   readonly uniforms: StyleUniforms;

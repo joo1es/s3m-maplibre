@@ -70,13 +70,14 @@ export async function authFetch(
   url: string,
   auth: AuthenticateFn | undefined,
   kind: AuthRequestKind,
-  init?: RequestInit
+  init?: RequestInit,
+  fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
-  if (!auth) return init === undefined ? fetch(url) : fetch(url, init);
+  if (!auth) return init === undefined ? fetchImpl(url) : fetchImpl(url, init);
   const resolved = await resolveAuthRequest(url, auth, kind);
   const hookHeaders = resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : null;
-  if (!hookHeaders) return init === undefined ? fetch(resolved.url) : fetch(resolved.url, init);
+  if (!hookHeaders) return init === undefined ? fetchImpl(resolved.url) : fetchImpl(resolved.url, init);
   // 钩子头在前，init 头在后：调用方显式给的头不被覆盖
   const headers = { ...hookHeaders, ...init?.headers } as Record<string, string>;
-  return fetch(resolved.url, { ...init, headers });
+  return fetchImpl(resolved.url, { ...init, headers });
 }

@@ -80,37 +80,28 @@ export function skylineFromDepth(args: SkylineArgs): SkylineResult {
 
   for (let c = 0; c < cols; c++) {
     const x = Math.min(width - 1, c * step);
+    screen[c * 2] = (x + 0.5) / width;
+    let elevation = 0;
     let found = false;
     for (let y = 0; y < height; y++) {
-      const off = (y * width + x) * 4;
-      const depth = unpackRGBADepth(rgba, off);
+      const depth = unpackRGBADepth(rgba, (y * width + x) * 4);
       if (depth >= skyDepth) continue;
-
       const [ndcX, ndcY] = pixelToNdc(x, y, width, height);
-      const p = unprojectNdc(ndcX, ndcY, depth, inverseViewProj);
-      const { azimuth, elevation } = azimuthElevation(cameraPos, p);
-      azimuths[c] = azimuth;
-      elevations[c] = elevation;
-      // 像素中心归一化：与捕获图同尺度，调用方乘自己的画布尺寸即可
-      screen[c * 2] = (x + 0.5) / width;
+      const res = azimuthElevation(cameraPos, unprojectNdc(ndcX, ndcY, depth, inverseViewProj));
+      azimuths[c] = res.azimuth;
+      elevation = res.elevation;
       screen[c * 2 + 1] = (y + 0.5) / height;
       hasGeometry[c] = 1;
-      if (elevation > maxElevation) maxElevation = elevation;
-      if (elevation < minElevation) minElevation = elevation;
       found = true;
       break;
     }
     if (!found) {
-      // 这一列没有几何：天际线落在水平线上
       open++;
-      azimuths[c] = 0;
-      elevations[c] = 0;
-      screen[c * 2] = (x + 0.5) / width;
       screen[c * 2 + 1] = 1; // 贴到画面底部，画线时按 hasGeometry 断开
-      hasGeometry[c] = 0;
-      if (0 > maxElevation) maxElevation = 0;
-      if (0 < minElevation) minElevation = 0;
     }
+    elevations[c] = elevation;
+    if (elevation > maxElevation) maxElevation = elevation;
+    if (elevation < minElevation) minElevation = elevation;
   }
 
   return {

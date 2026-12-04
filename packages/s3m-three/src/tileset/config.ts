@@ -4,6 +4,7 @@
  * 全部是纯函数（`resolveAnchor` 只在 position 与 geoBounds 冲突时 `console.warn` 一次），
  * 从 `S3MTileset.ts` 原样搬出来（issue #27 的 P1 阶段），行为逐字未变。
  */
+import { xmlAllTags, xmlBlock, xmlBlocks, xmlTag } from '../core/BinaryReader.js';
 import type { Anchor } from '../core/types.js';
 import type { AnchorOverride, DatasetKind, GeoBounds, SpatialReference } from './types.js';
 
@@ -36,10 +37,7 @@ export function usableGeoBounds(b: unknown): GeoBounds | null {
 export function parseConfigText(text: string): Record<string, unknown> {
   const trimmed = text.trim();
   if (trimmed.startsWith('<')) {
-    const tagVal = (tag: string): string | null => {
-      const m = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${tag}[^>]*>([^<]+)<\\/`, 'i').exec(trimmed);
-      return m ? m[1].trim() : null;
-    };
+    const tagVal = (tag: string): string | null => xmlTag(trimmed, tag) || null;
     const num = (tag: string): number => parseFloat(tagVal(tag) ?? '');
     const posX = num('X') || 0;
     const posY = num('Y') || 0;
@@ -50,15 +48,10 @@ export function parseConfigText(text: string): Record<string, unknown> {
     let top = num('Top');
     let bottom = num('Bottom');
 
-    // SuperMapCache（OSGB 转出来的那类 XML）压根不给经纬度范围，只给
-    // 「以 Position 为原点、局部 ENU 米制」的 BoundingBox。不反算的话 geoBounds 就是
-    // 全 0：getBounds() 会把视角甩到几内亚湾，resolveAnchor 还会反过来把正确的
-    // position 判成「与 geoBounds 不一致」而退回 (0,0)，位置错得彻彻底底。
+    // SuperMapCache（OSGB 转出来的那类 XML）只给以 Position 为原点的局部 ENU 米制 BoundingBox，
+    // 不反算的话 geoBounds 为全 0，会同时破坏 fitBounds 与 resolveAnchor。
     if (![left, right, top, bottom].every(Number.isFinite)) {
-      const minX = num('MinX');
-      const maxX = num('MaxX');
-      const minY = num('MinY');
-      const maxY = num('MaxY');
+      const minX = num('MinX'), maxX = num('MaxX'), minY = num('MinY'), maxY = num('MaxY');
       if ([minX, maxX, minY, maxY].every(Number.isFinite) && posX && posY) {
         const kx = METERS_PER_DEG_LON_EQUATOR * Math.cos((posY * Math.PI) / 180);
         if (kx > 1e-6) {
@@ -70,35 +63,23 @@ export function parseConfigText(text: string): Record<string, unknown> {
       }
     }
 
-    // `<Files>` 块里 FileName 与 BoundingSphere 是**配对**的。只抠 FileName 会让 S3M 1.x
-    // 拿不到根瓦片的包围体，`rootVolumeOf` 返回 null → 懒根判定对整类 OSGB 数据静默失效
-    // （索菲亚教堂 `3D-suofeiya_church` 就是这种格式：9 个根文件每个都带 BoundingSphere，
-    // 半径约 74m）。有了它，这类数据也能在远景只加载视野内那几块，而不用把整棵树全下载。
+    // `<Files>` 块里 FileName 与 BoundingSphere 配对，保留包围球以支持 S3M 1.x 懒根加载。
     const tiles: Array<{
       url: string;
       boundingSphere?: { center: { x: number; y: number; z: number }; radius: number };
     }> = [];
     const seenTiles = new Set<string>();
-    const filesBlock = /<(?:[a-zA-Z0-9_-]+:)?Files>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Files>/gi;
-    for (const fm of trimmed.matchAll(filesBlock)) {
-      const body = fm[1] ?? '';
-      const url = /<(?:[a-zA-Z0-9_-]+:)?FileName[^>]*>([^<]+)</i.exec(body)?.[1]?.trim();
+    for (const body of xmlBlocks(trimmed, 'Files')) {
+      const url = xmlTag(body, 'FileName');
       if (!url || seenTiles.has(url)) continue;
       seenTiles.add(url);
 
       const tile: (typeof tiles)[number] = { url };
-      const bs = /<(?:[a-zA-Z0-9_-]+:)?BoundingSphere>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?BoundingSphere>/i.exec(body);
+      const bs = xmlBlock(body, 'BoundingSphere');
       if (bs) {
-        const tagNum = (tag: string): number => {
-          const m = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${tag}[^>]*>([^<]+)<`, 'i').exec(bs[1] ?? '');
-          return parseFloat(m?.[1] ?? '');
-        };
-        const cx = tagNum('CenterX');
-        const cy = tagNum('CenterY');
-        const cz = tagNum('CenterZ');
-        const radius = tagNum('Radius');
-        // CenterZ 是**绝对高程**，position.z 是成果原点高程，先归到数据集局部 ENU。
-        // 差几十米对根瓦片的距离判定无关紧要，但方向不能错。
+        const tagNum = (tag: string): number => parseFloat(xmlTag(bs, tag) ?? '');
+        const cx = tagNum('CenterX'), cy = tagNum('CenterY'), cz = tagNum('CenterZ'), radius = tagNum('Radius');
+        // CenterZ 是绝对高程，position.z 是成果原点高程，先归到数据集局部 ENU。
         if ([cx, cy, cz, radius].every(Number.isFinite) && radius > 0) {
           tile.boundingSphere = { center: { x: cx, y: cy, z: cz - posZ }, radius };
         }
@@ -107,9 +88,8 @@ export function parseConfigText(text: string): Record<string, unknown> {
     }
 
     // 兜底：不带 `<Files>` 包装的老格式只有裸 `<FileName>`，按原口径补进来
-    for (const m of trimmed.matchAll(/<(?:[a-zA-Z0-9_-]+:)?FileName[^>]*>([^<]+)<\//gi)) {
-      const url = m[1]!.trim();
-      if (seenTiles.has(url)) continue;
+    for (const url of xmlAllTags(trimmed, 'FileName')) {
+      if (!url || seenTiles.has(url)) continue;
       seenTiles.add(url);
       tiles.push({ url });
     }

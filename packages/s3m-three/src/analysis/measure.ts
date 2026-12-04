@@ -20,17 +20,12 @@ export interface LngLatAlt {
 }
 
 export function distance3D(a: Vec3, b: Vec3): number {
-  const dx = b[0] - a[0];
-  const dy = b[1] - a[1];
-  const dz = b[2] - a[2];
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  return Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
 }
 
 /** 水平距离（忽略高程差）—— 规划类口径常用 */
 export function distanceHorizontal(a: Vec3, b: Vec3): number {
-  const dx = b[0] - a[0];
-  const dy = b[1] - a[1];
-  return Math.sqrt(dx * dx + dy * dy);
+  return Math.hypot(b[0] - a[0], b[1] - a[1]);
 }
 
 /** 高差（有符号：b 比 a 高为正） */
@@ -38,19 +33,17 @@ export function heightDifference(a: Vec3, b: Vec3): number {
   return b[2] - a[2];
 }
 
-/** 折线长度（逐段求和）；点少于 2 个返回 0 */
-export function polylineLength(points: readonly Vec3[]): number {
+function sumSegments(points: readonly Vec3[], dist: (a: Vec3, b: Vec3) => number): number {
   let total = 0;
-  for (let i = 1; i < points.length; i++) total += distance3D(points[i - 1], points[i]);
+  for (let i = 1; i < points.length; i++) total += dist(points[i - 1], points[i]);
   return total;
 }
 
+/** 折线长度（逐段求和）；点少于 2 个返回 0 */
+export const polylineLength = (points: readonly Vec3[]): number => sumSegments(points, distance3D);
+
 /** 折线水平投影长度 */
-export function polylineLengthHorizontal(points: readonly Vec3[]): number {
-  let total = 0;
-  for (let i = 1; i < points.length; i++) total += distanceHorizontal(points[i - 1], points[i]);
-  return total;
-}
+export const polylineLengthHorizontal = (points: readonly Vec3[]): number => sumSegments(points, distanceHorizontal);
 
 /** 多边形周长（首尾自动闭合，不要重复传首点） */
 export function polygonPerimeter(points: readonly Vec3[]): number {

@@ -31,8 +31,8 @@
  * 官方 SDK 的 `parseDracoSkeleton` 字段顺序不一样（多了 materialCount，且
  * `version === 3` 的判定对 3.01 瓦片不成立），实际解析不了这个服务，所以以实测为准。
  */
-import type { BinaryReader } from './BinaryReader.js';
-import type { AttrDType, IndexPackage, VertexPackage } from './types.js';
+import { type BinaryReader, pushVertexAttr, safeJson } from './BinaryReader.js';
+import type { IndexPackage, VertexPackage } from './types.js';
 import type { DracoMesh, DracoModule, DracoPointAttribute, DracoPointCloud } from '../vendor/draco_decoder.module.js';
 
 /* ------------------------------------------------------------ draco 枚举（本地副本） */
@@ -105,40 +105,78 @@ function readAttribute(
   const comps = Math.max(1, attr.num_components());
   const n = geometry.num_points() * comps;
   let src: DracoScalarArray;
+  let out: Float32Array | Uint8Array | Uint16Array | Uint32Array;
+  let ok: boolean;
 
   switch (attr.data_type()) {
     case DT_FLOAT32:
       src = new draco.DracoFloat32Array();
-      if (!decoder.GetAttributeFloatForAllPoints(geometry, attr, src as never)) return null;
+      ok = decoder.GetAttributeFloatForAllPoints(geometry, attr, src as never);
+      out = new Float32Array(n);
       break;
     case DT_UINT8:
       src = new draco.DracoUInt8Array();
-      if (!decoder.GetAttributeUInt8ForAllPoints(geometry, attr, src as never)) return null;
+      ok = decoder.GetAttributeUInt8ForAllPoints(geometry, attr, src as never);
+      out = new Uint8Array(n);
       break;
     case DT_UINT16:
       src = new draco.DracoUInt16Array();
-      if (!decoder.GetAttributeUInt16ForAllPoints(geometry, attr, src as never)) return null;
+      ok = decoder.GetAttributeUInt16ForAllPoints(geometry, attr, src as never);
+      out = new Uint16Array(n);
       break;
     case DT_UINT32:
       src = new draco.DracoUInt32Array();
-      if (!decoder.GetAttributeUInt32ForAllPoints(geometry, attr, src as never)) return null;
+      ok = decoder.GetAttributeUInt32ForAllPoints(geometry, attr, src as never);
+      out = new Uint32Array(n);
       break;
     default:
-      // int8/int16/int32/float64：真实点云里没见过，对应取值接口也存在，
-      // 需要时按上面同款补一行即可
+      // int8/int16/int32/float64：真实点云里没见过，对应取值接口也存在，需要时按上补一行即可
       return null;
   }
 
-  const size = src.size();
-  const isFloat = attr.data_type() === DT_FLOAT32;
-  let out: Float32Array | Uint8Array | Uint16Array | Uint32Array;
-  if (isFloat) out = new Float32Array(n);
-  else if (attr.data_type() === DT_UINT16) out = new Uint16Array(n);
-  else if (attr.data_type() === DT_UINT32) out = new Uint32Array(n);
-  else out = new Uint8Array(n);
-  for (let i = 0; i < size && i < n; i++) out[i] = src.GetValue(i);
+  if (!ok) {
+    draco.destroy(src);
+    return null;
+  }
+  const size = Math.min(src.size(), n);
+  for (let i = 0; i < size; i++) out[i] = src.GetValue(i);
   // Draco*Array 是 new 出来的，占 wasm 堆；不解引用会一直涨
   draco.destroy(src);
+  return out;
+}
+
+/** 抽取前 3 分量打包成紧密 Float32Array（draco 偶尔按 >3 分量存位置/法线/尺度） */
+function copyVec3(raw: Float32Array, numPoints: number, comps: number): Float32Array {
+  const out = new Float32Array(numPoints * 3);
+  for (let p = 0; p < numPoints; p++) {
+    const o = p * comps;
+    out[p * 3] = raw[o] ?? 0;
+    out[p * 3 + 1] = raw[o + 1] ?? 0;
+    out[p * 3 + 2] = raw[o + 2] ?? 0;
+  }
+  return out;
+}
+
+function decodeColorRgba8(
+  raw: Float32Array | Uint8Array | Uint16Array | Uint32Array,
+  numPoints: number,
+  comps: number
+): Uint8Array {
+  const out = new Uint8Array(numPoints * 4);
+  const isFloat = raw instanceof Float32Array;
+  for (let p = 0; p < numPoints; p++) {
+    const o = p * comps;
+    if (isFloat) {
+      out[p * 4] = clamp255(raw[o] ?? 1);
+      out[p * 4 + 1] = clamp255(raw[o + 1] ?? 1);
+      out[p * 4 + 2] = clamp255(raw[o + 2] ?? 1);
+    } else {
+      out[p * 4] = raw[o] ?? 255;
+      out[p * 4 + 1] = raw[o + 1] ?? 255;
+      out[p * 4 + 2] = raw[o + 2] ?? 255;
+    }
+    out[p * 4 + 3] = comps >= 4 && !isFloat ? (raw[o + 3] ?? 255) : 255;
+  }
   return out;
 }
 
@@ -266,7 +304,7 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
       // 未知几何类型：warn 并降级为空包，避免整层崩溃
       console.warn(`[s3m] Draco 未知几何类型 ${geomType}，跳过该骨架`);
       vp.verticesCount = 0;
-      return [pointPack()];
+      return [makePack(POINT_PRIMITIVE)];
     }
 
     const status = decoder.DecodeArrayToPointCloud(data, data.length, geometry);
@@ -278,7 +316,7 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
     }
     if (numPoints === 0) {
       vp.verticesCount = 0;
-      return [pointPack()];
+      return [makePack(POINT_PRIMITIVE)];
     }
 
     /* ---- 3. 属性装配 ---- */
@@ -296,49 +334,21 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
         }
         const raw = readAttribute(draco, decoder, geometry, attr) as Float32Array | null;
         if (!raw) throw new Error('[s3m] Draco 位置属性读取失败');
-        // draco 偶尔按 3 分量以上的格式存位置，取前 3 个
-        const out = new Float32Array(numPoints * 3);
-        for (let p = 0; p < numPoints; p++) {
-          out[p * 3] = raw[p * comps] ?? 0;
-          out[p * 3 + 1] = raw[p * comps + 1] ?? 0;
-          out[p * 3 + 2] = raw[p * comps + 2] ?? 0;
-        }
-        pushAttr(vp, 'position', new Uint8Array(out.buffer), 3, 12, 0, undefined, 'f32');
+        pushVertexAttr(vp, 'position', new Uint8Array(copyVec3(raw, numPoints, comps).buffer), 3, 12, 0, undefined, 'f32');
         continue;
       }
 
       if (uid === colorUniqueId || attr.attribute_type() === ATTR_COLOR) {
         const raw = readAttribute(draco, decoder, geometry, attr);
-        if (raw) {
-          const out = new Uint8Array(numPoints * 4);
-          const isFloat = raw instanceof Float32Array;
-          for (let p = 0; p < numPoints; p++) {
-            const o = p * comps;
-            if (isFloat) {
-              out[p * 4] = clamp255(raw[o] ?? 1);
-              out[p * 4 + 1] = clamp255(raw[o + 1] ?? 1);
-              out[p * 4 + 2] = clamp255(raw[o + 2] ?? 1);
-            } else {
-              out[p * 4] = raw[o] ?? 255;
-              out[p * 4 + 1] = raw[o + 1] ?? 255;
-              out[p * 4 + 2] = raw[o + 2] ?? 255;
-            }
-            out[p * 4 + 3] = comps >= 4 && !isFloat ? (raw[o + 3] ?? 255) : 255;
-          }
-          pushAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
-        }
+        if (raw) pushVertexAttr(vp, 'color', decodeColorRgba8(raw, numPoints, comps), 4, 4, 0, undefined, 'u8');
         continue;
       }
 
-      if (uid === normalUniqueId || attr.attribute_type() === ATTR_NORMAL) {
-        // 点云不需要法线，八面体编码由 draco 解码时自动还原，这里直接跳过
-        continue;
-      }
+      if (uid === normalUniqueId || attr.attribute_type() === ATTR_NORMAL) continue;
 
       // 自定义属性：分类码给点云着色，3DGS 的两条泼溅流要无损透传到渲染层。
-      // Draco 版本（官方行标 gaussianSplatting/sculpture 样例）里它们是**已解码的
-      // f32 真实值**：GS_Scale 是 3 分量米制半轴，GS_Rotation 是 (w,x,y,z) 单位四元数。
-      // 与 MeshOpt 那套 u8 log 量化不同，不能反量化回去，否则白白多一次精度损失。
+      // Draco 版本里它们是已解码的 f32 真实值（GS_Scale 米制半轴、GS_Rotation (w,x,y,z) 单位四元数），
+      // 与 MeshOpt 的 u8 log 量化不同，不能反量化回去。
       const name = customNames.get(uid);
       if (name === 'PointCloudClassCode' && comps === 1) {
         const raw = readAttribute(draco, decoder, geometry, attr);
@@ -350,14 +360,7 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
         const raw = readAttribute(draco, decoder, geometry, attr);
         if (raw instanceof Float32Array) {
           if (name === 'GS_Scale' && comps >= 3) {
-            const out = new Float32Array(numPoints * 3);
-            for (let p = 0; p < numPoints; p++) {
-              const o = p * comps;
-              out[p * 3] = raw[o] ?? 0;
-              out[p * 3 + 1] = raw[o + 1] ?? 0;
-              out[p * 3 + 2] = raw[o + 2] ?? 0;
-            }
-            pushAttr(vp, 'gsScale', new Uint8Array(out.buffer), 3, 12, 0, undefined, 'f32');
+            pushVertexAttr(vp, 'gsScale', new Uint8Array(copyVec3(raw, numPoints, comps).buffer), 3, 12, 0, undefined, 'f32');
           } else if (name === 'GS_Rotation' && comps >= 4) {
             // 官方内部 (w,x,y,z) → three 的 (x,y,z,w)，与 decodeRotation 的输出契约一致
             const out = new Float32Array(numPoints * 4);
@@ -368,7 +371,7 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
               out[p * 4 + 2] = raw[o + 3] ?? 0;
               out[p * 4 + 3] = raw[o] ?? 0;
             }
-            pushAttr(vp, 'gsRotation', new Uint8Array(out.buffer), 4, 16, 0, undefined, 'f32');
+            pushVertexAttr(vp, 'gsRotation', new Uint8Array(out.buffer), 4, 16, 0, undefined, 'f32');
           }
         }
       }
@@ -388,11 +391,11 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
         out[p * 4 + 2] = c[2];
         out[p * 4 + 3] = 255;
       }
-      pushAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
+      pushVertexAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
     }
 
     vp.verticesCount = numPoints;
-    return [pointPack()];
+    return [makePack(POINT_PRIMITIVE)];
   } finally {
     // embind 对象占的是 wasm 堆，不显式释放会一直涨
     try {
@@ -406,26 +409,24 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
 
 /* ------------------------------------------------------------ 工具 */
 
-/** 点云包：索引只是点序号，交给渲染层走 drawRange */
-function pointPack(): IndexPackage {
+function makePack(
+  primitiveType: number,
+  indicesBytes: Uint8Array | null = null,
+  indexCount = 0,
+  indexType = 0
+): IndexPackage {
   return {
-    indexCount: 0,
-    indexType: 0,
-    useIndex: 0,
-    primitiveType: POINT_PRIMITIVE,
-    indices: null,
+    indexCount,
+    indexType,
+    useIndex: primitiveType === TRIANGLE_PRIMITIVE ? 1 : 0,
+    primitiveType,
+    indices: indexCount > 0 ? indicesBytes : null,
     passNames: [],
   };
 }
 
 /**
  * 解码 Draco TRIANGULAR_MESH 几何体，填充 VertexPackage 并返回带索引的 IndexPackage。
- *
- * 按官方 S3MDracoDecode.js 逻辑（Issue #5 调研）：
- *   - DecodeArrayToMesh → num_faces → 逐面 GetFaceFromMesh → 填入索引缓冲
- *   - primitiveType = TRIANGLE_PRIMITIVE（4），让渲染层走 THREE.Mesh
- *   - 容器头（posUniqueId/normalUniqueId/colorUniqueId）与点云共用，直接复用属性装配代码
- *
  * 调用方负责 destroy(decoder) 和 destroy(mesh)。
  */
 function decodeDracoMesh(
@@ -449,10 +450,8 @@ function decodeDracoMesh(
 
   if (numPoints === 0 || numFaces === 0) {
     vp.verticesCount = 0;
-    return [meshPack(new Uint8Array(0), 0, 0)];
+    return [makePack(TRIANGLE_PRIMITIVE)];
   }
-
-  /* ---- 属性装配（与点云分支共用逻辑，但三角网格有法线） ---- */
 
   for (let i = 0; i < mesh.num_attributes(); i++) {
     const attr = decoder.GetAttribute(mesh, i);
@@ -465,56 +464,16 @@ function decodeDracoMesh(
       }
       const raw = readAttribute(draco, decoder, mesh, attr) as Float32Array | null;
       if (!raw) throw new Error('[s3m] Draco mesh 位置属性读取失败');
-      const out = new Float32Array(numPoints * 3);
-      for (let p = 0; p < numPoints; p++) {
-        out[p * 3] = raw[p * comps] ?? 0;
-        out[p * 3 + 1] = raw[p * comps + 1] ?? 0;
-        out[p * 3 + 2] = raw[p * comps + 2] ?? 0;
-      }
-      pushAttr(vp, 'position', new Uint8Array(out.buffer), 3, 12, 0, undefined, 'f32');
-      continue;
-    }
-
-    if (uid === normalUniqueId || attr.attribute_type() === ATTR_NORMAL) {
+      pushVertexAttr(vp, 'position', new Uint8Array(copyVec3(raw, numPoints, comps).buffer), 3, 12, 0, undefined, 'f32');
+    } else if (uid === normalUniqueId || attr.attribute_type() === ATTR_NORMAL) {
       if (attr.data_type() === DT_FLOAT32) {
         const raw = readAttribute(draco, decoder, mesh, attr) as Float32Array | null;
-        if (raw) {
-          // 法线量化由 draco 解码时自动还原为 float32
-          const out = new Float32Array(numPoints * 3);
-          for (let p = 0; p < numPoints; p++) {
-            out[p * 3] = raw[p * comps] ?? 0;
-            out[p * 3 + 1] = raw[p * comps + 1] ?? 0;
-            out[p * 3 + 2] = raw[p * comps + 2] ?? 0;
-          }
-          pushAttr(vp, 'normal', new Uint8Array(out.buffer), 3, 12, 0, undefined, 'f32');
-        }
+        if (raw) pushVertexAttr(vp, 'normal', new Uint8Array(copyVec3(raw, numPoints, comps).buffer), 3, 12, 0, undefined, 'f32');
       }
-      continue;
-    }
-
-    if (uid === colorUniqueId || attr.attribute_type() === ATTR_COLOR) {
+    } else if (uid === colorUniqueId || attr.attribute_type() === ATTR_COLOR) {
       const raw = readAttribute(draco, decoder, mesh, attr);
-      if (raw) {
-        const out = new Uint8Array(numPoints * 4);
-        const isFloat = raw instanceof Float32Array;
-        for (let p = 0; p < numPoints; p++) {
-          const o = p * comps;
-          if (isFloat) {
-            out[p * 4] = clamp255(raw[o] ?? 1);
-            out[p * 4 + 1] = clamp255(raw[o + 1] ?? 1);
-            out[p * 4 + 2] = clamp255(raw[o + 2] ?? 1);
-          } else {
-            out[p * 4] = raw[o] ?? 255;
-            out[p * 4 + 1] = raw[o + 1] ?? 255;
-            out[p * 4 + 2] = raw[o + 2] ?? 255;
-          }
-          out[p * 4 + 3] = comps >= 4 && !isFloat ? (raw[o + 3] ?? 255) : 255;
-        }
-        pushAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
-      }
-      continue;
+      if (raw) pushVertexAttr(vp, 'color', decodeColorRgba8(raw, numPoints, comps), 4, 4, 0, undefined, 'u8');
     }
-    // 其余属性（texCoord 等）：暂不处理，等真实瓦片来后按需补齐
   }
 
   if (vp.attrLocation.position === undefined) {
@@ -525,14 +484,11 @@ function decodeDracoMesh(
 
   /* ---- 三角面索引构建（按官方逻辑：numPoints <= 65535 用 U16，否则 U32） ---- */
   const useU16 = numPoints <= 65535;
-  const indices = useU16
-    ? new Uint16Array(numFaces * 3)
-    : new Uint32Array(numFaces * 3);
+  const indices = useU16 ? new Uint16Array(numFaces * 3) : new Uint32Array(numFaces * 3);
 
   const face = new draco.DracoInt32Array();
   try {
-    let n = 0;
-    for (let f = 0; f < numFaces; f++) {
+    for (let f = 0, n = 0; f < numFaces; f++) {
       decoder.GetFaceFromMesh(mesh, f, face);
       indices[n++] = face.GetValue(0);
       indices[n++] = face.GetValue(1);
@@ -542,57 +498,9 @@ function decodeDracoMesh(
     draco.destroy(face);
   }
 
-  return [meshPack(new Uint8Array(indices.buffer), numFaces * 3, useU16 ? 0 : 1)];
-}
-
-/**
- * 三角网格索引包。
- *
- * @param indicesBytes - Uint16Array 或 Uint32Array 的字节视图
- * @param indexCount   - 索引总数（numFaces × 3）
- * @param indexType    - 0 = Uint16, 1 = Uint32（与 IndexPackage.indexType 约定一致）
- */
-function meshPack(indicesBytes: Uint8Array, indexCount: number, indexType: number): IndexPackage {
-  return {
-    indexCount,
-    indexType,
-    useIndex: 1,
-    primitiveType: TRIANGLE_PRIMITIVE,
-    indices: indexCount > 0 ? indicesBytes : null,
-    passNames: [],
-  };
-}
-
-function pushAttr(
-  vp: VertexPackage,
-  semantic: string,
-  data: Uint8Array,
-  components: number,
-  stride: number,
-  offset = 0,
-  divisor?: number,
-  dtype: AttrDType = 'f32'
-): void {
-  vp.attrLocation[semantic] = vp.vertexAttributes.length;
-  vp.vertexAttributes.push({
-    semantic,
-    data,
-    components,
-    stride,
-    offsetInBytes: offset,
-    divisor,
-    dtype,
-  });
+  return [makePack(TRIANGLE_PRIMITIVE, new Uint8Array(indices.buffer), numFaces * 3, useU16 ? 0 : 1)];
 }
 
 function clamp255(v: number): number {
   return v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255);
-}
-
-function safeJson(s: string): unknown {
-  try {
-    return JSON.parse(s);
-  } catch {
-    return s;
-  }
 }

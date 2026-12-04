@@ -270,34 +270,5 @@ export function pumpBandedUploads(
  * 不会比改动前更慢；正常情况下这里没有待办，因为空闲帧已经搬完了。
  */
 export function flushBandedUploads(renderer: THREE.WebGLRenderer): number {
-  if (!pending.size || !canUpload(renderer)) return 0;
-  const gl = renderer.getContext();
-  let used = 0;
-  for (const rec of [...pending.values()]) {
-    const img = rec.tex.image as { data?: Uint8Array; width?: number; height?: number } | undefined;
-    if (!img?.data || !img.width || !img.height) {
-      pending.delete(rec.tex);
-      continue;
-    }
-    const props = renderer.properties.get(rec.tex) as TextureProps;
-    let glTex: WebGLTexture | null;
-    try {
-      glTex = props.__webglTexture ?? allocate(renderer, rec.tex, props);
-    } catch {
-      glTex = null;
-    }
-    if (!glTex) {
-      pending.delete(rec.tex);
-      rec.tex.needsUpdate = true;
-      continue;
-    }
-    for (;;) {
-      const bytes = uploadRows(renderer, rec, glTex, Number.POSITIVE_INFINITY);
-      if (!bytes) break;
-      used += bytes;
-    }
-    pending.delete(rec.tex);
-  }
-  renderer.state.bindTexture(gl.TEXTURE_2D, null);
-  return used;
+  return pumpBandedUploads(renderer, Number.POSITIVE_INFINITY);
 }

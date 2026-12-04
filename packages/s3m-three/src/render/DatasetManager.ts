@@ -15,6 +15,7 @@ import type { Anchor } from '../core/types.js';
 import type { StyleUniforms } from '../core/types.js';
 import type { UnsupportedPolicy } from '../core/degradations.js';
 import { worldFromLngLat, type GeoAdapter } from './GeoAdapter.js';
+import type { SceneAnchorLike } from './tilePlacement.js';
 import type { TextureCreateOptions } from './TextureFactory.js';
 import type { S3MStyle } from './StyleMaterial.js';
 import type { DepthMode, S3MViewerOptions } from './viewer/types.js';
@@ -184,16 +185,7 @@ export interface DatasetManagerCallbacks {
 
 export class DatasetManager {
   readonly datasets = new Map<string, S3MDatasetEntry>();
-  sceneAnchor: {
-    x: number;
-    y: number;
-    z: number;
-    meterInMercatorEast?: number;
-    meterInMercatorNorth?: number;
-    meterInMercatorUp?: number;
-    meterInMercator: number;
-    altitude?: number;
-  } | null = null;
+  sceneAnchor: SceneAnchorLike | null = null;
   totalMaxTiles: number = 0;
   /**
    * 图层级默认光照模型档位（`undefined` = 跟随模块级默认）。
@@ -250,12 +242,7 @@ export class DatasetManager {
     return this.datasets.values();
   }
 
-  /**
-   * 同步预注册数据集（用于提前建立条目与预算平衡）
-   */
-  registerDataset(options: S3MDatasetOptions): S3MDatasetEntry {
-    const existing = this.datasets.get(options.id);
-    if (existing) return existing;
+  private _createEntry(options: S3MDatasetOptions, uniforms?: StyleUniforms): S3MDatasetEntry {
     const root = new THREE.Group();
     root.name = `s3m-dataset:${options.id}`;
     root.visible = options.visible !== false;
@@ -272,8 +259,17 @@ export class DatasetManager {
       offset: [0, 0, 0],
       visible: options.visible !== false,
       error: null,
+      ...(uniforms ? { uniforms } : {}),
     };
     this.datasets.set(options.id, entry);
+    return entry;
+  }
+
+  /** 同步预注册数据集（用于提前建立条目与预算平衡） */
+  registerDataset(options: S3MDatasetOptions): S3MDatasetEntry {
+    const existing = this.datasets.get(options.id);
+    if (existing) return existing;
+    const entry = this._createEntry(options);
     this.rebalanceBudgets();
     return entry;
   }
@@ -341,27 +337,9 @@ export class DatasetManager {
     const existing = this.datasets.get(ds.id);
     if (existing) return existing;
 
-    const root = new THREE.Group();
-    root.name = `s3m-dataset:${ds.id}`;
-    root.visible = ds.visible !== false;
+    const entry = this._createEntry(ds, uniforms as StyleUniforms);
+    const root = entry.root;
     scene.add(root);
-
-    const entry: S3MDatasetEntry = {
-      id: ds.id,
-      name: ds.name ?? ds.id,
-      options: ds,
-      root,
-      tileset: null,
-      anchor: null,
-      baseAlignOffset: 0,
-      userOffset: ds.heightOffset ?? 0,
-      heightOffset: ds.heightOffset ?? 0,
-      offset: [0, 0, 0],
-      visible: ds.visible !== false,
-      error: null,
-      uniforms: uniforms as StyleUniforms,
-    };
-    this.datasets.set(ds.id, entry);
 
     const tileset = new S3MTileset({
       configUrl: ds.configUrl,
@@ -431,6 +409,17 @@ export class DatasetManager {
   /**
    * 移除指定数据集
    */
+  private _teardownEntry(
+    entry: S3MDatasetEntry,
+    scene: THREE.Scene,
+    cleanTileMeshes: (entry: S3MDatasetEntry) => void
+  ): void {
+    cleanTileMeshes(entry);
+    entry.tileset?.dispose();
+    scene.remove(entry.root);
+  }
+
+  /** 移除指定数据集 */
   removeDataset(
     id: string,
     scene: THREE.Scene,
@@ -440,29 +429,18 @@ export class DatasetManager {
     const entry = this.datasets.get(id);
     if (!entry) return false;
 
-    cleanTileMeshes(entry);
-    entry.tileset?.dispose();
-    scene.remove(entry.root);
+    this._teardownEntry(entry, scene, cleanTileMeshes);
     this.datasets.delete(id);
     this.rebalanceBudgets();
 
-    if (this.datasets.size > 0) {
-      this.recomputeAnchors(geo);
-    } else {
-      this.sceneAnchor = null;
-    }
+    if (this.datasets.size > 0) this.recomputeAnchors(geo);
+    else this.sceneAnchor = null;
     return true;
   }
 
-  /**
-   * 清空所有数据集
-   */
+  /** 清空所有数据集 */
   clearDatasets(scene: THREE.Scene, cleanTileMeshes: (entry: S3MDatasetEntry) => void): void {
-    for (const entry of this.datasets.values()) {
-      cleanTileMeshes(entry);
-      entry.tileset?.dispose();
-      scene.remove(entry.root);
-    }
+    for (const entry of this.datasets.values()) this._teardownEntry(entry, scene, cleanTileMeshes);
     this.datasets.clear();
     this.sceneAnchor = null;
   }
@@ -550,9 +528,10 @@ export class DatasetManager {
   }
 
   /**
-   * 获取所有可见数据集的经纬度边界包围盒 [[minLon, minLat], [maxLon, maxLat]]
+   * 获取数据集的经纬度边界包围盒 [[minLon, minLat], [maxLon, maxLat]]
+   * @param visibleOnly true（默认）仅统计可见数据集；false 统计全部数据集
    */
-  getBounds(): [[number, number], [number, number]] | null {
+  getBounds(visibleOnly = true): [[number, number], [number, number]] | null {
     let minLon = Infinity;
     let minLat = Infinity;
     let maxLon = -Infinity;
@@ -560,7 +539,7 @@ export class DatasetManager {
     let found = false;
 
     for (const entry of this.datasets.values()) {
-      if (!entry.visible || !entry.tileset?.config) continue;
+      if ((visibleOnly && !entry.visible) || !entry.tileset?.config) continue;
       // 只认「确实是一张经纬度范围」的 geoBounds：OSGB/SuperMapCache 那类配置只给米制
       // 局部包围盒，全 0 的退化框拿去 fitBounds 会把视角甩到几内亚湾
       const b = usableGeoBounds(entry.tileset.config.geoBounds);

@@ -73,54 +73,37 @@ function createPointCloudMaterial(
   style: S3MStyle,
   shared: StyleUniforms
 ): THREE.Material {
-  let mat: THREE.Material;
-  if (kind === 'height') {
-    mat = new THREE.ShaderMaterial({
-      uniforms: {
-        // 直接引用共享 uniform 对象：换色不用重建材质
-        uColorA: shared.uColorA,
-        uColorB: shared.uColorB,
-        uHeightMin: shared.uHeightMin,
-        uHeightMax: shared.uHeightMax,
-        uPointSize: { value: POINT_SIZE },
-        uOpacity: { value: style.opacity ?? 1 },
-      },
-      vertexShader: POINT_VERT,
-      fragmentShader: HEIGHT_FRAG,
-      transparent: (style.opacity ?? 1) < 0.999,
-      depthWrite: (style.opacity ?? 1) >= 0.999,
-    });
-  } else if (kind === 'selected') {
-    mat = new THREE.ShaderMaterial({
-      uniforms: {
-        uSelColor: shared.uSelColor,
-        uPointSize: { value: POINT_SIZE },
-        uOpacity: { value: style.opacity ?? 1 },
-      },
-      vertexShader: POINT_VERT,
-      fragmentShader: SELECTED_FRAG,
-      transparent: (style.opacity ?? 1) < 0.999,
-      depthWrite: (style.opacity ?? 1) >= 0.999,
-    });
-  } else if (kind === 'solid') {
-    mat = new THREE.PointsMaterial({
-      size: POINT_SIZE,
-      sizeAttenuation: false,
-      color: new THREE.Color(style.colorA),
-      transparent: (style.opacity ?? 1) < 0.999,
-      opacity: style.opacity ?? 1,
-      depthWrite: (style.opacity ?? 1) >= 0.999,
-    });
-  } else {
-    mat = new THREE.PointsMaterial({
-      size: POINT_SIZE,
-      sizeAttenuation: false,
-      vertexColors: true,
-      transparent: (style.opacity ?? 1) < 0.999,
-      opacity: style.opacity ?? 1,
-      depthWrite: (style.opacity ?? 1) >= 0.999,
-    });
-  }
+  const opacity = style.opacity ?? 1;
+  const blend = { transparent: opacity < 0.999, depthWrite: opacity >= 0.999 };
+  const mat: THREE.Material =
+    kind === 'height' || kind === 'selected'
+      ? new THREE.ShaderMaterial({
+          uniforms:
+            kind === 'height'
+              ? {
+                  uColorA: shared.uColorA,
+                  uColorB: shared.uColorB,
+                  uHeightMin: shared.uHeightMin,
+                  uHeightMax: shared.uHeightMax,
+                  uPointSize: { value: POINT_SIZE },
+                  uOpacity: { value: opacity },
+                }
+              : {
+                  uSelColor: shared.uSelColor,
+                  uPointSize: { value: POINT_SIZE },
+                  uOpacity: { value: opacity },
+                },
+          vertexShader: POINT_VERT,
+          fragmentShader: kind === 'height' ? HEIGHT_FRAG : SELECTED_FRAG,
+          ...blend,
+        })
+      : new THREE.PointsMaterial({
+          size: POINT_SIZE,
+          sizeAttenuation: false,
+          opacity,
+          ...blend,
+          ...(kind === 'solid' ? { color: new THREE.Color(style.colorA) } : { vertexColors: true }),
+        });
   (mat.userData as { pcOwned?: boolean }).pcOwned = true;
   return mat;
 }

@@ -401,7 +401,8 @@ export class TileVisibility {
     let changed = false;
     const childUrls = getNodeChildUrls(node);
 
-    if (!parentInBranch) {
+    // 分支被父级收起或包围球整块在视锥外：整棵子树一起隐藏
+    if (!parentInBranch || this._culled(node)) {
       if (node.group.visible) {
         node.group.visible = false;
         changed = true;
@@ -412,29 +413,13 @@ export class TileVisibility {
       return changed;
     }
 
-    // 视锥外：子瓦的包围球不会超出父瓦的包围球，父的包围球整个在视锥外时子树必然也不可见，
-    // 整棵一起隐藏。这里只管「画不画」，要不要继续请求子瓦由 refineCull 单独控制。
-    if (this._culled(node)) {
-      if (node.group.visible) {
-        node.group.visible = false;
-        changed = true;
-      }
-      for (let i = 0; i < childUrls.length; i++) {
-        if (this.updateVisibility(childUrls[i]!, false, visited)) changed = true;
-      }
-      return changed;
-    }
-
-    // 细化前提：需要细化、至少有一个子瓦片就绪、且没有还在下载途中的子瓦片
-    // （不等「全部就绪」是因为个别 childTile 在服务器上就是 404，等它等于永远不细化）
-    // 单步循环短路避免产生 filter / every 临时数组与闭包（Issue #31）
+    // 细化前提：需要细化、至少有一个子瓦片已进场景、且没有还在下载途中的子瓦片
     let shouldRefine = false;
     if (node.needRefine && childUrls.length > 0) {
       let hasReady = false;
       let allResolved = true;
       for (let i = 0; i < childUrls.length; i++) {
         const cUrl = childUrls[i]!;
-        // 必须是「已经进场景」的子节点才算接替（见 _displayable）
         if (this._displayable(cUrl)) {
           hasReady = true;
         } else if (!this.host.failed.has(cUrl)) {
@@ -445,99 +430,69 @@ export class TileVisibility {
       shouldRefine = hasReady && allResolved;
     }
 
-    if (shouldRefine) {
-      // 子节点接替当前节点渲染，当前父节点隐藏
-      if (node.group.visible) {
-        node.group.visible = false;
-        changed = true;
-      }
-      for (let i = 0; i < childUrls.length; i++) {
-        if (this.updateVisibility(childUrls[i]!, true, visited)) changed = true;
-      }
-    } else {
-      // 当前节点即为最终展示的 LOD：当前节点显示，下层所有已加载子代瓦片隐藏
-      if (!node.group.visible) {
-        node.group.visible = true;
-        changed = true;
-      }
-      for (let i = 0; i < childUrls.length; i++) {
-        if (this.updateVisibility(childUrls[i]!, false, visited)) changed = true;
-      }
+    const wantSelfVisible = !shouldRefine;
+    if (node.group.visible !== wantSelfVisible) {
+      node.group.visible = wantSelfVisible;
+      changed = true;
+    }
+    for (let i = 0; i < childUrls.length; i++) {
+      if (this.updateVisibility(childUrls[i]!, shouldRefine, visited)) changed = true;
     }
 
     return changed;
+  }
+
+  private _forEachNodeMaterial(node: TileNode, fn: (mat: any) => void): void {
+    node.group.traverse((obj) => {
+      const target = obj as { isMesh?: boolean; isPoints?: boolean; isLine?: boolean; material?: any };
+      if (!(target.isMesh || target.isPoints || target.isLine) || !target.material) return;
+      const materials = Array.isArray(target.material) ? target.material : [target.material];
+      for (const mat of materials) if (mat) fn(mat);
+    });
   }
 
   applyFallbackPolygonOffset(node: TileNode, depth: number): boolean {
     const factor = this.host.fallbackOffset.factor;
     const units = Math.max(2, (10 - Math.min(depth, 8)) * this.host.fallbackOffset.units);
     const targetKey = `${factor}:${units}`;
-
     let changed = false;
 
-    node.group.traverse((obj) => {
-      const target = obj as { isMesh?: boolean; isPoints?: boolean; isLine?: boolean; material?: any };
-      if ((target.isMesh || target.isPoints || target.isLine) && target.material) {
-        const materials = Array.isArray(target.material) ? target.material : [target.material];
-        for (const mat of materials) {
-          if (!mat) continue;
-          if (!mat.userData) mat.userData = {};
-          if (!mat.userData._basePolygonOffset) {
-            mat.userData._basePolygonOffset = {
-              polygonOffset: mat.polygonOffset === true,
-              factor: mat.polygonOffsetFactor ?? 0,
-              units: mat.polygonOffsetUnits ?? 0,
-            };
-          }
-          if (mat.userData._fallbackOffsetKey === targetKey) {
-            continue;
-          }
-          const base = mat.userData._basePolygonOffset;
-          const targetFactor = base.factor + factor;
-          const targetUnits = base.units + units;
-          if (
-            mat.polygonOffset !== true ||
-            mat.polygonOffsetFactor !== targetFactor ||
-            mat.polygonOffsetUnits !== targetUnits
-          ) {
-            mat.polygonOffset = true;
-            mat.polygonOffsetFactor = targetFactor;
-            mat.polygonOffsetUnits = targetUnits;
-            changed = true;
-          }
-          mat.userData._fallbackOffsetKey = targetKey;
-        }
+    this._forEachNodeMaterial(node, (mat) => {
+      if (!mat.userData) mat.userData = {};
+      if (!mat.userData._basePolygonOffset) {
+        mat.userData._basePolygonOffset = {
+          polygonOffset: mat.polygonOffset === true,
+          factor: mat.polygonOffsetFactor ?? 0,
+          units: mat.polygonOffsetUnits ?? 0,
+        };
       }
+      if (mat.userData._fallbackOffsetKey === targetKey) return;
+      const base = mat.userData._basePolygonOffset;
+      const targetFactor = base.factor + factor;
+      const targetUnits = base.units + units;
+      if (mat.polygonOffset !== true || mat.polygonOffsetFactor !== targetFactor || mat.polygonOffsetUnits !== targetUnits) {
+        mat.polygonOffset = true;
+        mat.polygonOffsetFactor = targetFactor;
+        mat.polygonOffsetUnits = targetUnits;
+        changed = true;
+      }
+      mat.userData._fallbackOffsetKey = targetKey;
     });
     return changed;
   }
 
   restorePolygonOffset(node: TileNode): boolean {
     let changed = false;
-    node.group.traverse((obj) => {
-      const target = obj as { isMesh?: boolean; isPoints?: boolean; isLine?: boolean; material?: any };
-      if ((target.isMesh || target.isPoints || target.isLine) && target.material) {
-        const materials = Array.isArray(target.material) ? target.material : [target.material];
-        for (const mat of materials) {
-          if (mat?.userData?._basePolygonOffset) {
-            if (mat.userData._fallbackOffsetKey === undefined) {
-              continue;
-            }
-            const base = mat.userData._basePolygonOffset;
-            if (
-              mat.polygonOffset !== base.polygonOffset ||
-              mat.polygonOffsetFactor !== base.factor ||
-              mat.polygonOffsetUnits !== base.units
-            ) {
-              mat.polygonOffset = base.polygonOffset;
-              mat.polygonOffsetFactor = base.factor;
-              mat.polygonOffsetUnits = base.units;
-              changed = true;
-            }
-            delete mat.userData._fallbackOffsetKey;
-          }
-        }
+    this._forEachNodeMaterial(node, (mat) => {
+      const base = mat.userData?._basePolygonOffset;
+      if (!base || mat.userData._fallbackOffsetKey === undefined) return;
+      if (mat.polygonOffset !== base.polygonOffset || mat.polygonOffsetFactor !== base.factor || mat.polygonOffsetUnits !== base.units) {
+        mat.polygonOffset = base.polygonOffset;
+        mat.polygonOffsetFactor = base.factor;
+        mat.polygonOffsetUnits = base.units;
+        changed = true;
       }
+      delete mat.userData._fallbackOffsetKey;
     });
     return changed;
   }
@@ -617,46 +572,22 @@ export class TileVisibility {
 
     for (const [url, node] of this.host.nodes) {
       if (!visited.has(url)) continue;
+      const isPrimary = this._nextPrimary.has(url);
+      const isFallback = !isPrimary && this._nextFallback.has(url);
 
-      if (this._nextPrimary.has(url)) {
-        if (!node.group.visible) {
-          node.group.visible = true;
-          changed = true;
-        }
+      if (isPrimary || isFallback) {
+        if (!node.group.visible) { node.group.visible = true; changed = true; }
         const depth = this._nodeDepths.get(url) ?? 0;
-        const targetOrder = baseOrder + 100 + depth;
-        if (node.group.renderOrder !== targetOrder) {
-          node.group.renderOrder = targetOrder;
-          changed = true;
-        }
-        // 仅在上一帧是 fallback 时，恢复为 primary 才需要 traverse 还原材质偏移
-        if (this.host.fallbackNodes.has(url)) {
-          if (this.restorePolygonOffset(node)) changed = true;
-        }
-      } else if (this._nextFallback.has(url)) {
-        if (!node.group.visible) {
-          node.group.visible = true;
-          changed = true;
-        }
-        const depth = this._nodeDepths.get(url) ?? 0;
-        const targetOrder = baseOrder + depth;
-        if (node.group.renderOrder !== targetOrder) {
-          node.group.renderOrder = targetOrder;
-          changed = true;
-        }
-        // 若上一帧不是 fallback，或者深度发生了推移变化，才需要 traverse 应用
-        const prevDepth = this._lastFallbackDepths.get(url);
-        if (!this.host.fallbackNodes.has(url) || prevDepth !== depth) {
+        const targetOrder = baseOrder + (isPrimary ? 100 : 0) + depth;
+        if (node.group.renderOrder !== targetOrder) { node.group.renderOrder = targetOrder; changed = true; }
+        if (isPrimary) {
+          if (this.host.fallbackNodes.has(url) && this.restorePolygonOffset(node)) changed = true;
+        } else if (!this.host.fallbackNodes.has(url) || this._lastFallbackDepths.get(url) !== depth) {
           if (this.applyFallbackPolygonOffset(node, depth)) changed = true;
         }
       } else {
-        if (node.group.visible) {
-          node.group.visible = false;
-          changed = true;
-        }
-        if (this.host.fallbackNodes.has(url)) {
-          if (this.restorePolygonOffset(node)) changed = true;
-        }
+        if (node.group.visible) { node.group.visible = false; changed = true; }
+        if (this.host.fallbackNodes.has(url) && this.restorePolygonOffset(node)) changed = true;
       }
     }
 

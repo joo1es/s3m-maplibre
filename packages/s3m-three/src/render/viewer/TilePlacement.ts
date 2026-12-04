@@ -15,21 +15,9 @@
  *      默认路径一次矩阵运算都不做。
  */
 import * as THREE from 'three';
-import { computeTilePlacement } from '../tilePlacement.js';
+import { computeTilePlacement, type SceneAnchorLike } from '../tilePlacement.js';
 import type { GeoAdapter } from '../GeoAdapter.js';
 import type { S3MDatasetEntry } from '../DatasetManager.js';
-
-/** 场景锚点（`S3MViewer.sceneAnchor` 的只读视图） */
-interface SceneAnchorLike {
-  x: number;
-  y: number;
-  z: number;
-  meterInMercator: number;
-  meterInMercatorEast?: number;
-  meterInMercatorNorth?: number;
-  meterInMercatorUp?: number;
-  altitude?: number;
-}
 
 /** `TilePlacement` 需要的宿主入口。全是取值函数，没有控制流回调 */
 export interface TilePlacementHost {

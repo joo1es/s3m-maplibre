@@ -184,20 +184,10 @@ function decodeDXT(tex: Pick<S3MTexture, 'width' | 'height' | 'pixelFormat' | 'd
 
 function rawRGBA(tex: S3MTexture): { rgba: Uint8Array; hasAlpha: boolean } {
   const { width, height, pixelFormat, data } = tex;
-  const hasAlpha =
-    pixelFormat === PixelFormat.RGBA ||
-    pixelFormat === PixelFormat.BGRA ||
-    pixelFormat === PixelFormat.ARGB ||
-    pixelFormat === PixelFormat.ABGR;
-  // 快路径：RGBA 直排 + 不翻行 + 长度精确 —— 结果就是输入本身，用一次原生 memcpy 出副本。
-  //
-  // 原实现逐像素做四次赋值，1M 像素的纹理约 4M 次写。CBD 场景里 99.9% 的纹理字节
-  // （705 张 / 2.55 GB）正是这一类，逐像素循环白烧 CPU；`new Uint8Array(src)` 交给
-  // 引擎做整块拷贝，同样的字节、低一到两个数量级的时间。
-  // 这里仍然返回**副本**：上游会把它挂到 DataTexture 上长期持有，直接引用瓦片原始
-  // 缓冲会把它整块钉在内存里（data 只是那块 buffer 的一个视图）。
+  const hasAlpha = hasAlphaChannel(pixelFormat);
+  // 快路径：RGBA 直排 + 不翻行 + 长度精确 —— 整块 memcpy 副本（不钉住源瓦片大 buffer）。
   if (pixelFormat === PixelFormat.RGBA && !tex.flipY && data.length === width * height * 4) {
-    return { rgba: new Uint8Array(data), hasAlpha: hasAlphaChannel(pixelFormat) };
+    return { rgba: new Uint8Array(data), hasAlpha };
   }
   const out = new Uint8Array(width * height * 4);
   // RGBA / BGRA / ARGB / ABGR 都是 4 字节，前两个是「尾字节是 alpha」，后两个是「首字节是 alpha」
@@ -212,7 +202,7 @@ function rawRGBA(tex: S3MTexture): { rgba: Uint8Array; hasAlpha: boolean } {
     out[d + 3] = hasAlpha ? data[alphaFirst ? s : s + 3] : 255;
   }
   if (tex.flipY) flipRows(out, width, height);
-  return { rgba: out, hasAlpha: hasAlphaChannel(pixelFormat) };
+  return { rgba: out, hasAlpha };
 }
 
 /**
@@ -324,6 +314,25 @@ async function decodeTextureDataRaw(
     data.byteLength === expectedDxtByteLength(w, h, format);
 
 
+  const compressedResult = (
+    resKind: string,
+    width: number,
+    height: number,
+    blockFormat: 'dxt1' | 'dxt5',
+    blocks: Uint8Array,
+    mipmaps?: { data: Uint8Array; width: number; height: number }[]
+  ): DecodedTextureData => ({
+    kind: resKind,
+    width,
+    height,
+    rgba: null,
+    bitmap: null,
+    hasAlpha: blockFormat === 'dxt5',
+    blocks,
+    blockFormat,
+    ...(mipmaps ? { mipmaps } : {}),
+  });
+
   if (kind === 'crn') {
     try {
       const crn = await transcodeCRN(tex.data, { width: tex.width, height: tex.height });
@@ -331,29 +340,14 @@ async function decodeTextureDataRaw(
       const fmt = crn.dxtFormat === 1 ? 'dxt1' : 'dxt5';
       if (canCompress && compressible(crn.data, crn.width, crn.height, fmt)) {
         // CRN→DXT 的转码免不了（wasm），但后续的 DXT→RGBA 解块省掉，块数据直传 GPU
-        return {
-          kind: `crn->dxt${crn.dxtFormat}(c)`,
-          width: crn.width,
-          height: crn.height,
-          rgba: null,
-          bitmap: null,
-          hasAlpha: pf === PixelFormat.DXT5,
-          blocks: crn.data,
-          blockFormat: fmt,
-        };
+        return compressedResult(`crn->dxt${crn.dxtFormat}(c)`, crn.width, crn.height, fmt, crn.data);
       }
       const decoded = decodeDXT({
         width: crn.width,
         height: crn.height,
         pixelFormat: pf,
         data: crn.data,
-        // ★ 必须和 DXT 分支同口径翻行。CRN 转码回来的仍是「底朝上」的行序
-        //   （与裸 DXT 图集一致），而 atlasRects 是按自上而下的 offsetY 算的。
-        //   漏掉这一步的后果不是「稍微错位」：图集里每行精灵都会落到镜像的那一行，
-        //   几何绑到的是空白槽 —— 实测 Bridge@CBD 根瓦片按顶点加权有 47.7% 的面积
-        //   alpha=0（16_3 1068 顶点、35_3 3975 顶点整块透明）；配上 alphaTest 就是
-        //   远景桥面成片消失。翻行后同一批精灵全部恢复为不透明内容。
-        //   CRN 是 7 个数据集里唯一走这条分支的（其余是 DXT），所以只有它坏。
+        // ★ 必须与 DXT 分支同口径翻行：CRN 转码回来的仍是底朝上行序，漏翻会导致图集精灵上下镜像
         flipY: tex.flipY,
       });
       return {
@@ -366,15 +360,7 @@ async function decodeTextureDataRaw(
       };
     } catch (e) {
       // 一张纹理坏了不该带崩整个瓦片，如实上报并降级成无贴图
-      return {
-        kind: 'crn(failed)',
-        width: tex.width,
-        height: tex.height,
-        rgba: null,
-        bitmap: null,
-        hasAlpha: false,
-        error: String((e as Error | null)?.message ?? e),
-      };
+      return { ...empty, kind: 'crn(failed)', width: tex.width, height: tex.height, error: String((e as Error | null)?.message ?? e) };
     }
   }
 
@@ -382,46 +368,16 @@ async function decodeTextureDataRaw(
     const pf = dxtPixelFormatOf(kind);
     // dxt3/dxt4 少见，不进直传白名单；块长与 4×4 对齐公式不符的也回退解码
     if (canCompress && (kind === 'dxt1' || kind === 'dxt5')) {
-      const level0Bytes = expectedDxtByteLength(tex.width, tex.height, kind);
-      if (tex.data.byteLength === level0Bytes && compressible(tex.data, tex.width, tex.height, kind)) {
-        return {
-          kind: `${kind}(c)`,
-          width: tex.width,
-          height: tex.height,
-          rgba: null,
-          bitmap: null,
-          hasAlpha: kind === 'dxt5',
-          blocks: tex.data,
-          blockFormat: kind,
-        };
+      if (compressible(tex.data, tex.width, tex.height, kind)) {
+        return compressedResult(`${kind}(c)`, tex.width, tex.height, kind, tex.data);
       }
       // 带内联 mip 链：整条切出来逐层上传（官方同款）。切不齐（字节不吻合）再回退解码
       const chain = sliceDxtMipChain(tex.data, tex.width, tex.height, kind === 'dxt1' ? 8 : 16);
       if (chain && chain.length > 1) {
         // 图集只要 level0：层级由内联金字塔自己算，GPU mip 会串相邻精灵
-        if (options.onlyLevel0) {
-          return {
-            kind: `${kind}(chain->0)`,
-            width: tex.width,
-            height: tex.height,
-            rgba: null,
-            bitmap: null,
-            hasAlpha: kind === 'dxt5',
-            blocks: chain[0].data,
-            blockFormat: kind,
-          };
-        }
-        return {
-          kind: `${kind}(chain)`,
-          width: tex.width,
-          height: tex.height,
-          rgba: null,
-          bitmap: null,
-          hasAlpha: kind === 'dxt5',
-          blocks: tex.data,
-          blockFormat: kind,
-          mipmaps: chain,
-        };
+        return options.onlyLevel0
+          ? compressedResult(`${kind}(chain->0)`, tex.width, tex.height, kind, chain[0].data)
+          : compressedResult(`${kind}(chain)`, tex.width, tex.height, kind, tex.data, chain);
       }
     }
     const decoded = decodeDXT({ ...tex, pixelFormat: pf });

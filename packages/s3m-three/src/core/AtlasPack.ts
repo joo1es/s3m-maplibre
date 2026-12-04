@@ -81,6 +81,57 @@ export function decodeAtlasImage(tex: AtlasLike): DecodedAtlasImage | null {
   return { rgba: out, topDown: false };
 }
 
+/** 货架式装箱：按宽度累加，超宽换行。返回总尺寸与各条目左上角偏移；超限时返回 null */
+function shelfPack(
+  items: ReadonlyArray<readonly [string, { width: number; height: number }]>,
+  minSize: number
+): { width: number; height: number; offsets: Map<string, { x: number; y: number }> } | null {
+  const MAX_W = 1024;
+  let x = 0, y = 0, rowH = 0, usedW = 0;
+  const offsets = new Map<string, { x: number; y: number }>();
+  for (const [id, item] of items) {
+    if (x > 0 && x + item.width > MAX_W) {
+      x = 0;
+      y += rowH;
+      rowH = 0;
+    }
+    offsets.set(id, { x, y });
+    x += item.width;
+    rowH = Math.max(rowH, item.height);
+    usedW = Math.max(usedW, x);
+  }
+  const width = Math.max(minSize, usedW);
+  const height = Math.max(minSize, y + rowH);
+  if (!isSaneImageSize(width, height)) {
+    console.warn(`[s3m] 拼图集超限 ${width}x${height}，放弃合并（${items.length} 张）`);
+    return null;
+  }
+  return { width, height, offsets };
+}
+
+/**
+ * 把一张 RGBA 图像按行拷入目标画布；`topDown=false`（DXT 解码输出底朝上）时逐行倒序，
+ * 使目标画布行 0 统一对应源图顶行。
+ */
+export function blitRgba(
+  dst: Uint8Array,
+  dstW: number,
+  dstX: number,
+  dstY: number,
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  copyW: number,
+  copyH: number,
+  topDown: boolean
+): void {
+  for (let row = 0; row < copyH; row++) {
+    const srcRow = topDown ? row : srcH - 1 - row;
+    const srcOff = srcRow * srcW * 4;
+    dst.set(src.subarray(srcOff, srcOff + copyW * 4), ((dstY + row) * dstW + dstX) * 4);
+  }
+}
+
 /**
  * 合并一个块里的全部图集。只有一张图集时返回 null（没必要合并，也避免多一次解码）。
  *
@@ -98,45 +149,20 @@ export function packAtlases(tp: Record<string, AtlasLike>): PackedAtlases | null
   if (firstKind === 'dxt1' || firstKind === 'dxt5') {
     const blockBytes = firstKind === 'dxt1' ? 8 : 16;
     const allCompatibleDxt = entries.every(([, t]) => {
-      if (t.width % 4 !== 0 || t.height % 4 !== 0) return false;
-      if (!isSaneImageSize(t.width, t.height)) return false;
+      if (t.width % 4 !== 0 || t.height % 4 !== 0 || !isSaneImageSize(t.width, t.height)) return false;
       if (resolveTextureKind(t.compressType ?? 0, t.pixelFormat) !== firstKind) return false;
-      const need = (t.width >> 2) * (t.height >> 2) * blockBytes;
-      return !!t.data && t.data.length >= need;
+      return !!t.data && t.data.length >= (t.width >> 2) * (t.height >> 2) * blockBytes;
     });
     if (allCompatibleDxt) {
-      const MAX_W = 1024;
-      let x = 0;
-      let y = 0;
-      let rowH = 0;
-      let usedW = 0;
-      const offsets = new Map<string, { x: number; y: number }>();
-      for (const [id, t] of entries) {
-        if (x > 0 && x + t.width > MAX_W) {
-          x = 0;
-          y += rowH;
-          rowH = 0;
-        }
-        offsets.set(id, { x, y });
-        x += t.width;
-        rowH = Math.max(rowH, t.height);
-        usedW = Math.max(usedW, x);
-      }
-      const W = Math.max(4, usedW);
-      const H = Math.max(4, y + rowH);
-      if (!isSaneImageSize(W, H)) {
-        console.warn(`[s3m] 拼图集超限 ${W}x${H}，放弃合并（${entries.length} 张）`);
-        return null;
-      }
-      const outBW = W >> 2;
-      const outBH = H >> 2;
+      const shelf = shelfPack(entries, 4);
+      if (!shelf) return null;
+      const outBW = shelf.width >> 2;
+      const outBH = shelf.height >> 2;
       const data = new Uint8Array(outBW * outBH * blockBytes);
       for (const [id, t] of entries) {
-        const off = offsets.get(id)!;
-        const bx = off.x >> 2;
-        const by = off.y >> 2;
-        const bw = t.width >> 2;
-        const bh = t.height >> 2;
+        const off = shelf.offsets.get(id)!;
+        const bx = off.x >> 2, by = off.y >> 2;
+        const bw = t.width >> 2, bh = t.height >> 2;
         const rowBytes = bw * blockBytes;
         const src = t.data!;
         for (let r = 0; r < bh; r++) {
@@ -144,10 +170,10 @@ export function packAtlases(tp: Record<string, AtlasLike>): PackedAtlases | null
         }
       }
       return {
-        width: W,
-        height: H,
+        width: shelf.width,
+        height: shelf.height,
         data,
-        offsets,
+        offsets: shelf.offsets,
         compressType: firstTex.compressType || 14,
         pixelFormat: dxtPixelFormatOf(firstKind),
       };
@@ -155,59 +181,21 @@ export function packAtlases(tp: Record<string, AtlasLike>): PackedAtlases | null
   }
 
   // 2) 回退 RGBA 货架拼图（混排 DXT1/DXT5/RGBA 或非 4×4 对齐）
-  const images = new Map<string, { w: number; h: number; rgba: Uint8Array; topDown: boolean }>();
+  const images: Array<[string, { width: number; height: number; rgba: Uint8Array; topDown: boolean }]> = [];
   for (const [key, tex] of entries) {
     const img = decodeAtlasImage(tex);
     if (!img) return null; // 有一张解不出来就整体放弃，保持原样比拼错强
-    images.set(key, { w: tex.width, h: tex.height, rgba: img.rgba, topDown: img.topDown });
+    images.push([key, { width: tex.width, height: tex.height, rgba: img.rgba, topDown: img.topDown }]);
   }
 
-  // 货架式装箱：按宽度累加，超宽换行。图集都是小块，这样做足够紧凑。
-  const MAX_W = 1024;
-  let x = 0;
-  let y = 0;
-  let rowH = 0;
-  let usedW = 0;
-  const offsets = new Map<string, { x: number; y: number }>();
+  const shelf = shelfPack(images, 1);
+  if (!shelf) return null;
+  const data = new Uint8Array(shelf.width * shelf.height * 4);
   for (const [id, img] of images) {
-    if (x > 0 && x + img.w > MAX_W) {
-      x = 0;
-      y += rowH;
-      rowH = 0;
-    }
-    offsets.set(id, { x, y });
-    x += img.w;
-    rowH = Math.max(rowH, img.h);
-    usedW = Math.max(usedW, x);
+    const off = shelf.offsets.get(id)!;
+    // ★ DXT 解码缓冲底朝上（topDown=false），必须倒序拷入以与自上而下的 rect.y 对齐；
+    //   leaf 组合画布已是自上而下（topDown=true），原样拷入。
+    blitRgba(data, shelf.width, off.x, off.y, img.rgba, img.width, img.height, img.width, img.height, img.topDown);
   }
-  const W = Math.max(1, usedW);
-  const H = Math.max(1, y + rowH);
-  // 单张都健康，但货架累加后可能仍然过大（H 是逐行叠出来的，没有理论上限）。
-  // 超了就整体放弃 —— 调用方退回「不拼图」，代价是这块瓦片贴图错位/缺失，
-  // 但不会把整页拖崩。
-  if (!isSaneImageSize(W, H)) {
-    console.warn(`[s3m] 拼图集超限 ${W}x${H}，放弃合并（${entries.length} 张）`);
-    return null;
-  }
-  const data = new Uint8Array(W * H * 4);
-
-  for (const [id, img] of images) {
-    const off = offsets.get(id)!;
-    // ★ DXT 解码缓冲必须逐行**倒序**拷贝（topDown=false 时）。
-    //
-    // DXTTextureDecode 输出的是「源图上下颠倒」的缓冲（源第 sy 行写到 height-1-sy），
-    // 而 rect 的 y 是按源图**自上而下**的 offsetY 算的。原样拷贝会让拼图的行序和
-    // rect 的约定相反；更糟的是同一块里各图集高度不同（192 / 184 / 64 / 128），
-    // 颠倒量随图集而异，于是「哪些精灵对、哪些精灵错」取决于它属于哪张图集 ——
-    // 表现为同一面墙一半正常一半贴到别处。
-    // 倒序拷进来之后，拼图行 0 就对应源图顶行，rect.y = (off.y + offsetY) / H 对全部图集统一成立。
-    // 已经是自上而下的缓冲（leaf 组合画布，topDown=true）则原样拷贝，不能再翻一次。
-    for (let row = 0; row < img.h; row++) {
-      const srcRow = img.topDown ? row : img.h - 1 - row;
-      const src = srcRow * img.w * 4;
-      data.set(img.rgba.subarray(src, src + img.w * 4), ((off.y + row) * W + off.x) * 4);
-    }
-  }
-
-  return { width: W, height: H, data, offsets };
+  return { width: shelf.width, height: shelf.height, data, offsets: shelf.offsets };
 }

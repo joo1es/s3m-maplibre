@@ -35,6 +35,15 @@ export interface GPUPathOptions {
   autoHeading?: boolean;
 }
 
+export type RotationInput =
+  | number
+  | [number, number, number]
+  | [number, number, number, number]
+  | THREE.Euler
+  | THREE.Quaternion
+  | THREE.Matrix3
+  | THREE.Matrix4;
+
 export interface FeatureStyle {
   /** 自定义单体颜色 */
   color?: string;
@@ -47,21 +56,10 @@ export interface FeatureStyle {
   /** 是否隐藏该单体 */
   hidden?: boolean;
   /**
-   * 单体姿态旋转。
-   * 支持：
-   * 1. 纯数字：绕 Z 轴（朝天方向）旋转弧度（最常用的建筑朝向）
-   * 2. 数组 [rx, ry, rz]：欧拉角（弧度）
-   * 3. 数组 [x, y, z, w]：四元数
-   * 4. THREE.Euler | THREE.Quaternion | THREE.Matrix3 | THREE.Matrix4
+   * 单体姿态旋转：纯数字（绕 Z 轴弧度）| [rx,ry,rz] 欧拉角 | [x,y,z,w] 四元数 |
+   * THREE.Euler | THREE.Quaternion | THREE.Matrix3 | THREE.Matrix4
    */
-  rotation?:
-    | number
-    | [number, number, number]
-    | [number, number, number, number]
-    | THREE.Euler
-    | THREE.Quaternion
-    | THREE.Matrix3
-    | THREE.Matrix4;
+  rotation?: RotationInput;
   /** 旋转中心轴心点 [px, py, pz]（局部坐标，默认 [0, 0, 0]） */
   pivot?: [number, number, number];
   /** GPU 路径动画配置 */
@@ -74,133 +72,50 @@ export type RotationMatrix9 = [
   number, number, number  // Row 2: R20, R21, R22
 ];
 
-/**
- * 将各类旋转表示统一解析为 3x3 行优先矩阵数组
- */
-export function resolveRotationMatrix(
-  rot?:
-    | number
-    | [number, number, number]
-    | [number, number, number, number]
-    | THREE.Euler
-    | THREE.Quaternion
-    | THREE.Matrix3
-    | THREE.Matrix4
-    | null
-): RotationMatrix9 | null {
-  if (rot == null) return null;
-  if (typeof rot === 'number') {
-    const c = Math.cos(rot);
-    const s = Math.sin(rot);
-    return [
-      c, -s, 0,
-      s,  c, 0,
-      0,  0, 1,
-    ];
-  }
+function mat4FromRotation(rot: RotationInput): THREE.Matrix4 | null {
   if (Array.isArray(rot)) {
-    if (rot.length === 3) {
-      const euler = new THREE.Euler(rot[0], rot[1], rot[2]);
-      const m = new THREE.Matrix4().makeRotationFromEuler(euler);
-      const e = m.elements;
-      return [
-        e[0], e[4], e[8],
-        e[1], e[5], e[9],
-        e[2], e[6], e[10],
-      ];
-    }
-    if (rot.length === 4) {
-      const q = new THREE.Quaternion(rot[0], rot[1], rot[2], rot[3]);
-      const m = new THREE.Matrix4().makeRotationFromQuaternion(q);
-      const e = m.elements;
-      return [
-        e[0], e[4], e[8],
-        e[1], e[5], e[9],
-        e[2], e[6], e[10],
-      ];
-    }
+    if (rot.length === 3) return new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
+    if (rot.length === 4) return new THREE.Matrix4().makeRotationFromQuaternion(new THREE.Quaternion(rot[0], rot[1], rot[2], rot[3]));
+    return null;
   }
-  if (rot instanceof THREE.Euler) {
-    const m = new THREE.Matrix4().makeRotationFromEuler(rot);
-    const e = m.elements;
-    return [
-      e[0], e[4], e[8],
-      e[1], e[5], e[9],
-      e[2], e[6], e[10],
-    ];
-  }
-  if (rot instanceof THREE.Quaternion) {
-    const m = new THREE.Matrix4().makeRotationFromQuaternion(rot);
-    const e = m.elements;
-    return [
-      e[0], e[4], e[8],
-      e[1], e[5], e[9],
-      e[2], e[6], e[10],
-    ];
-  }
-  if (rot instanceof THREE.Matrix3) {
-    const e = rot.elements;
-    return [
-      e[0], e[3], e[6],
-      e[1], e[4], e[7],
-      e[2], e[5], e[8],
-    ];
-  }
-  if (rot instanceof THREE.Matrix4) {
-    const e = rot.elements;
-    return [
-      e[0], e[4], e[8],
-      e[1], e[5], e[9],
-      e[2], e[6], e[10],
-    ];
-  }
+  if (rot instanceof THREE.Euler) return new THREE.Matrix4().makeRotationFromEuler(rot);
+  if (rot instanceof THREE.Quaternion) return new THREE.Matrix4().makeRotationFromQuaternion(rot);
+  if (rot instanceof THREE.Matrix3) return new THREE.Matrix4().setFromMatrix3(rot);
+  if (rot instanceof THREE.Matrix4) return rot;
   return null;
 }
 
-/**
- * 提取欧拉角 [rx, ry, rz]（弧度）用于动画插值
- */
-export function extractEulerAngles(
-  rot?:
-    | number
-    | [number, number, number]
-    | [number, number, number, number]
-    | THREE.Euler
-    | THREE.Quaternion
-    | THREE.Matrix3
-    | THREE.Matrix4
-    | null
-): [number, number, number] {
+/** 将各类旋转表示统一解析为 3x3 行优先矩阵数组 */
+export function resolveRotationMatrix(rot?: RotationInput | null): RotationMatrix9 | null {
+  if (rot == null) return null;
+  if (typeof rot === 'number') {
+    const c = Math.cos(rot), s = Math.sin(rot);
+    return [c, -s, 0, s, c, 0, 0, 0, 1];
+  }
+  if (rot instanceof THREE.Matrix3) {
+    const e = rot.elements;
+    return [e[0], e[3], e[6], e[1], e[4], e[7], e[2], e[5], e[8]];
+  }
+  const m = mat4FromRotation(rot);
+  if (!m) return null;
+  const e = m.elements;
+  return [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]];
+}
+
+/** 提取欧拉角 [rx, ry, rz]（弧度）用于动画插值 */
+export function extractEulerAngles(rot?: RotationInput | null): [number, number, number] {
   if (rot == null) return [0, 0, 0];
   if (typeof rot === 'number') return [0, 0, rot];
-  if (Array.isArray(rot)) {
-    if (rot.length === 3) return [rot[0], rot[1], rot[2]];
-    if (rot.length === 4) {
-      const q = new THREE.Quaternion(rot[0], rot[1], rot[2], rot[3]);
-      const e = new THREE.Euler().setFromQuaternion(q);
-      return [e.x, e.y, e.z];
-    }
-  }
+  if (Array.isArray(rot) && rot.length === 3) return [rot[0], rot[1], rot[2]];
   if (rot instanceof THREE.Euler) return [rot.x, rot.y, rot.z];
   if (rot instanceof THREE.Quaternion) {
     const e = new THREE.Euler().setFromQuaternion(rot);
     return [e.x, e.y, e.z];
   }
-  if (rot instanceof THREE.Matrix3) {
-    const m = new THREE.Matrix4().set(
-      rot.elements[0], rot.elements[3], rot.elements[6], 0,
-      rot.elements[1], rot.elements[4], rot.elements[7], 0,
-      rot.elements[2], rot.elements[5], rot.elements[8], 0,
-      0, 0, 0, 1
-    );
-    const e = new THREE.Euler().setFromRotationMatrix(m);
-    return [e.x, e.y, e.z];
-  }
-  if (rot instanceof THREE.Matrix4) {
-    const e = new THREE.Euler().setFromRotationMatrix(rot);
-    return [e.x, e.y, e.z];
-  }
-  return [0, 0, 0];
+  const m = mat4FromRotation(rot);
+  if (!m) return [0, 0, 0];
+  const e = new THREE.Euler().setFromRotationMatrix(m);
+  return [e.x, e.y, e.z];
 }
 
 export interface ColorByFieldOptions {
@@ -384,20 +299,31 @@ export class FeatureStyleManager {
     return ud.s3mOpts?.transparent === true || this._isLayerTransparent();
   }
 
-  setFeatureStyle(smid: number, style: FeatureStyle, meshes?: Iterable<THREE.Mesh>): void {
-    this.featureStyles.set(smid, style);
+  private _notify(meshes?: Iterable<THREE.Mesh>, styleChanged = true): void {
     this.markOverridesDirty(meshes);
-    this._onStyleChanged();
+    if (styleChanged) this._onStyleChanged();
     this._triggerRepaint();
   }
 
-  setFeaturesStyle(smids: number[], style: FeatureStyle, meshes?: Iterable<THREE.Mesh>): void {
-    for (const smid of smids) {
-      this.featureStyles.set(smid, style);
+  private _resolveFieldTargets(
+    options: { smids?: number[] },
+    query: AttributeQuery | null,
+    loadedSmids: number[]
+  ): number[] {
+    if (!query) {
+      throw new Error('[s3m] 未配置业务属性数据源，先调用 setAttributeSource() 或构造时传 attributes');
     }
-    this.markOverridesDirty(meshes);
-    this._onStyleChanged();
-    this._triggerRepaint();
+    return options.smids?.length ? [...new Set(options.smids)] : loadedSmids;
+  }
+
+  setFeatureStyle(smid: number, style: FeatureStyle, meshes?: Iterable<THREE.Mesh>): void {
+    this.featureStyles.set(smid, style);
+    this._notify(meshes);
+  }
+
+  setFeaturesStyle(smids: number[], style: FeatureStyle, meshes?: Iterable<THREE.Mesh>): void {
+    for (const smid of smids) this.featureStyles.set(smid, style);
+    this._notify(meshes);
   }
 
   getFeatureStyle(smid: number): FeatureStyle | null {
@@ -426,35 +352,27 @@ export class FeatureStyleManager {
   }
 
   removeFeatureStyle(smid: number, meshes?: Iterable<THREE.Mesh>): void {
-    if (this.featureStyles.delete(smid)) {
-      this.markOverridesDirty(meshes);
-      this._onStyleChanged();
-      this._triggerRepaint();
-    }
+    if (this.featureStyles.delete(smid)) this._notify(meshes);
   }
 
   clearFeatureStyles(): void {
     if (this.featureStyles.size > 0) {
       this.featureStyles.clear();
-      this.markOverridesDirty();
-      this._onStyleChanged();
-      this._triggerRepaint();
+      this._notify();
     }
   }
 
   setThematicColors(colors: Map<number, string> | null, field = 'custom'): void {
     this.thematicColors = colors && colors.size > 0 ? new Map(colors) : new Map();
     this.thematicField = this.thematicColors.size > 0 ? field : null;
-    this.markOverridesDirty();
-    this._triggerRepaint();
+    this._notify(undefined, false);
   }
 
   clearThematicColors(): void {
     if (this.thematicColors.size === 0) return;
     this.thematicColors = new Map();
     this.thematicField = null;
-    this.markOverridesDirty();
-    this._triggerRepaint();
+    this._notify(undefined, false);
   }
 
   setThematicElevation(elevations: Map<number, number> | null, field = 'custom'): void {
@@ -463,18 +381,14 @@ export class FeatureStyleManager {
         ? new Map([...elevations].filter(([, h]) => Number.isFinite(h) && h > 0))
         : new Map();
     this.elevationField = this.thematicElevation.size > 0 ? field : null;
-    this.markOverridesDirty();
-    this._onStyleChanged();
-    this._triggerRepaint();
+    this._notify();
   }
 
   clearThematicElevation(): void {
     if (this.thematicElevation.size === 0) return;
     this.thematicElevation = new Map();
     this.elevationField = null;
-    this.markOverridesDirty();
-    this._onStyleChanged();
-    this._triggerRepaint();
+    this._notify();
   }
 
   setFilter(filter: S3MFilter | null, uniforms: any): void {
@@ -486,9 +400,7 @@ export class FeatureStyleManager {
     } else if (uniforms.uFilterHeightActive) {
       uniforms.uFilterHeightActive.value = 0;
     }
-    this.markOverridesDirty();
-    this._onStyleChanged();
-    this._triggerRepaint();
+    this._notify();
   }
 
   clearFilter(uniforms: any): void {
@@ -500,16 +412,13 @@ export class FeatureStyleManager {
     query: AttributeQuery | null,
     loadedSmids: number[]
   ): Promise<ThematicResult> {
-    if (!query) {
-      throw new Error('[s3m] 未配置业务属性数据源，先调用 setAttributeSource() 或构造时传 attributes');
-    }
-    const all = options.smids?.length ? [...new Set(options.smids)] : loadedSmids;
+    const all = this._resolveFieldTargets(options, query, loadedSmids);
     if (!all.length) {
       this.clearThematicColors();
       return { field: options.field, type: 'discrete', matched: 0, missing: 0, legend: [] };
     }
 
-    const rows: Map<number, AttributeRow> = await query.queryBySmids(all);
+    const rows: Map<number, AttributeRow> = await query!.queryBySmids(all);
     const numericValues: Array<{ smid: number; val: number }> = [];
     const stringValues: Array<{ smid: number; val: string }> = [];
 
@@ -608,10 +517,7 @@ export class FeatureStyleManager {
     query: AttributeQuery | null,
     loadedSmids: number[]
   ): Promise<FieldFilterResult> {
-    if (!query) {
-      throw new Error('[s3m] 未配置业务属性数据源，先调用 setAttributeSource() 或构造时传 attributes');
-    }
-    const all = options.smids?.length ? [...new Set(options.smids)] : loadedSmids;
+    const all = this._resolveFieldTargets(options, query, loadedSmids);
     const mode = options.mode ?? 'keep';
     const onMissing = options.onMissing ?? 'drop';
     const result: FieldFilterResult = { field: options.field, mode, matched: 0, hidden: [] };
@@ -622,7 +528,7 @@ export class FeatureStyleManager {
       return result;
     }
 
-    const rows: Map<number, AttributeRow> = await query.queryBySmids(all);
+    const rows: Map<number, AttributeRow> = await query!.queryBySmids(all);
     const matched = new Set<number>();
     for (const smid of all) {
       const row = rows.get(smid);
@@ -637,17 +543,14 @@ export class FeatureStyleManager {
     this.fieldFilter = matched.size || isKeep ? { field: options.field, mode: isKeep ? 'keep' : 'drop', matched } : null;
     result.hidden = all.filter((smid) => (isKeep ? !matched.has(smid) : matched.has(smid)));
 
-    this.markOverridesDirty();
-    this._onStyleChanged();
-    this._triggerRepaint();
+    this._notify();
     return result;
   }
 
   clearFieldFilter(): void {
     if (!this.fieldFilter) return;
     this.fieldFilter = null;
-    this.markOverridesDirty();
-    this._triggerRepaint();
+    this._notify(undefined, false);
   }
 
   async elevateByField(
@@ -655,10 +558,7 @@ export class FeatureStyleManager {
     query: AttributeQuery | null,
     loadedSmids: number[]
   ): Promise<FieldElevationResult> {
-    if (!query) {
-      throw new Error('[s3m] 未配置业务属性数据源，先调用 setAttributeSource() 或构造时传 attributes');
-    }
-    const all = options.smids?.length ? [...new Set(options.smids)] : loadedSmids;
+    const all = this._resolveFieldTargets(options, query, loadedSmids);
     const empty: FieldElevationResult = {
       field: options.field,
       matched: 0,
@@ -674,7 +574,7 @@ export class FeatureStyleManager {
       return empty;
     }
 
-    const rows: Map<number, AttributeRow> = await query.queryBySmids(all);
+    const rows: Map<number, AttributeRow> = await query!.queryBySmids(all);
     const numeric = new Map<number, number>();
     for (const smid of all) {
       const value = Number(rows.get(smid)?.[options.field]);
@@ -749,6 +649,32 @@ export class FeatureStyleManager {
     return { smids: 0, batches, conflicts, conflictingSmids: involved.size };
   }
 
+  private _createBatchTexture(width: number): { data: Float32Array; texture: THREE.DataTexture } {
+    const data = new Float32Array(width * 6 * 4);
+    const texture = new THREE.DataTexture(data, width, 6, THREE.RGBAFormat, THREE.FloatType);
+    texture.minFilter = THREE.NearestFilter;
+    texture.magFilter = THREE.NearestFilter;
+    return { data, texture };
+  }
+
+  private _ensureBatchRecord(mesh: THREE.Mesh, mat: StyledMaterial, pickInfo: Record<string, unknown>) {
+    let maxBatch = 0;
+    for (const p of Object.values(pickInfo)) {
+      const id = pickEntryId(p as any);
+      if (id > maxBatch) maxBatch = id;
+    }
+    const width = Math.max(maxBatch + 1, 1);
+    let record = this._meshBatchTextures.get(mesh);
+    if (!record || record.width < width) {
+      const { data, texture } = this._createBatchTexture(width);
+      record = { texture, data, width };
+      this._meshBatchTextures.set(mesh, record);
+      mat.userData.uBatchTex.value = texture;
+      mat.userData.uBatchTexWidth.value = width;
+    }
+    return record;
+  }
+
   private _bakeStylesIntoBuffer(
     data: Float32Array,
     width: number,
@@ -757,59 +683,30 @@ export class FeatureStyleManager {
     styleMap: Map<number, FeatureStyle>
   ): { hasActive: boolean; hasFade: boolean; conflicts: number } {
     const w = width;
+    // 默认态：全清 0，再填 Row0 RGB=-1、Row2..4 单位矩阵对角=1、Row5 pathId=-1
+    data.fill(0);
     for (let i = 0; i < w; i++) {
-      // Row 0: [R, G, B, elevation/hidden]
-      data[i * 4 + 0] = -1;
+      data[i * 4] = -1;
       data[i * 4 + 1] = -1;
       data[i * 4 + 2] = -1;
-      data[i * 4 + 3] = 0;
-
-      // Row 1: [translationX, translationY, translationZ, opacity]
-      const r1 = (w + i) * 4;
-      data[r1 + 0] = 0;
-      data[r1 + 1] = 0;
-      data[r1 + 2] = 0;
-      data[r1 + 3] = 0;
-
-      // Row 2: [R00, R01, R02, pivot.x] (单位矩阵默认值)
-      const r2 = (w * 2 + i) * 4;
-      data[r2 + 0] = 1;
-      data[r2 + 1] = 0;
-      data[r2 + 2] = 0;
-      data[r2 + 3] = 0;
-
-      // Row 3: [R10, R11, R12, pivot.y]
-      const r3 = (w * 3 + i) * 4;
-      data[r3 + 0] = 0;
-      data[r3 + 1] = 1;
-      data[r3 + 2] = 0;
-      data[r3 + 3] = 0;
-
-      // Row 4: [R20, R21, R22, pivot.z]
-      const r4 = (w * 4 + i) * 4;
-      data[r4 + 0] = 0;
-      data[r4 + 1] = 0;
-      data[r4 + 2] = 1;
-      data[r4 + 3] = 0;
-
-      // Row 5: [pathId, speed, phase, modeFlag] (默认 -1 表示未绑定 GPU 路径)
-      const r5 = (w * 5 + i) * 4;
-      data[r5 + 0] = -1;
-      data[r5 + 1] = 0;
-      data[r5 + 2] = 0;
-      data[r5 + 3] = 0;
+      data[(w * 2 + i) * 4] = 1;
+      data[(w * 3 + i) * 4 + 1] = 1;
+      data[(w * 4 + i) * 4 + 2] = 1;
+      data[(w * 5 + i) * 4] = -1;
     }
 
-    let hasActive = false;
-    const hiddenBatches = new Set<number>();
-    const colorOfBatch = new Map<number, string>();
-    const elevOfBatch = new Map<number, number>();
-    const translationOfBatch = new Map<number, [number, number, number]>();
-    const rotationOfBatch = new Map<number, RotationMatrix9>();
-    const pivotOfBatch = new Map<number, [number, number, number]>();
-    const gpuPathOfBatch = new Map<number, GPUPathOptions>();
-    const opacityOfBatch = new Map<number, number>();
-    const ownersOfBatch = new Map<number, number>();
+    type BatchEntry = {
+      owners: number;
+      hidden?: boolean;
+      color?: string;
+      elevation?: number;
+      translation?: [number, number, number];
+      rotation?: RotationMatrix9;
+      pivot?: [number, number, number];
+      gpuPath?: GPUPathOptions;
+      opacity?: number;
+    };
+    const batches = new Map<number, BatchEntry>();
     const filter = this.filter;
     const ud = mesh.userData as any;
 
@@ -817,188 +714,107 @@ export class FeatureStyleManager {
       const smid = Number(smidStr);
       const bId = pickEntryId(entry as any);
       if (bId < 0 || bId >= w) continue;
-      ownersOfBatch.set(bId, (ownersOfBatch.get(bId) ?? 0) + 1);
+      let b = batches.get(bId);
+      if (!b) batches.set(bId, (b = { owners: 0 }));
+      b.owners++;
 
       let hidden = false;
       if (filter) {
-        if (filter.include && filter.include.length > 0 && !filter.include.includes(smid)) {
-          hidden = true;
-        }
-        if (filter.exclude && filter.exclude.length > 0 && filter.exclude.includes(smid)) {
-          hidden = true;
-        }
+        if (filter.include?.length && !filter.include.includes(smid)) hidden = true;
+        if (filter.exclude?.length && filter.exclude.includes(smid)) hidden = true;
         if (filter.predicate) {
           const { segments } = resolveFeature(ud.geoRef, bId);
           const box = measureSegments(mesh.geometry, segments);
-          const attrs = buildAttributes({
-            smid,
-            box,
-            triangles: 0,
-            floorHeight: this._getLayerFloorHeight(),
-          });
-          if (!filter.predicate({ ...attrs, smid })) {
-            hidden = true;
-          }
+          const attrs = buildAttributes({ smid, box, triangles: 0, floorHeight: this._getLayerFloorHeight() });
+          if (!filter.predicate({ ...attrs, smid })) hidden = true;
         }
       }
-
-      if (hidden) {
-        hiddenBatches.add(bId);
-        continue;
-      }
-
-      if (this.fieldFilter) {
+      if (!hidden && this.fieldFilter) {
         const inSet = this.fieldFilter.matched.has(smid);
-        if (this.fieldFilter.mode === 'keep' ? !inSet : inSet) {
-          hiddenBatches.add(bId);
-          continue;
-        }
+        if (this.fieldFilter.mode === 'keep' ? !inSet : inSet) hidden = true;
       }
-
       const st = styleMap.get(smid);
-      if (st?.hidden) {
-        hiddenBatches.add(bId);
+      if (hidden || st?.hidden || (st?.opacity != null && st.opacity <= 0)) {
+        b.hidden = true;
         continue;
       }
 
-      // 单体独立透明度：<= 0 等价 hidden；(0,1) 写入状态纹理第 2 行 alpha；>= 1 不覆盖
-      const fade = st?.opacity;
-      if (fade != null) {
-        if (fade <= 0) {
-          hiddenBatches.add(bId);
-          continue;
-        }
-        if (fade < 1 && !opacityOfBatch.has(bId)) opacityOfBatch.set(bId, fade);
-      }
-
+      if (st?.opacity != null && st.opacity < 1 && b.opacity === undefined) b.opacity = st.opacity;
       const col = st?.color ?? this.thematicColors.get(smid);
-      if (col && !colorOfBatch.has(bId)) colorOfBatch.set(bId, col);
-
+      if (col && b.color === undefined) b.color = col;
       const elevation = st?.elevation ?? this.thematicElevation.get(smid);
-      if (elevation != null && !elevOfBatch.has(bId)) elevOfBatch.set(bId, elevation);
-
-      if (st?.translation && !translationOfBatch.has(bId)) {
-        translationOfBatch.set(bId, st.translation);
-      }
-
-      if (st?.rotation != null && !rotationOfBatch.has(bId)) {
+      if (elevation != null && b.elevation === undefined) b.elevation = elevation;
+      if (st?.translation && !b.translation) b.translation = st.translation;
+      if (st?.rotation != null && !b.rotation) {
         const rotMat = resolveRotationMatrix(st.rotation);
-        if (rotMat) rotationOfBatch.set(bId, rotMat);
+        if (rotMat) b.rotation = rotMat;
       }
-      if (st?.pivot && !pivotOfBatch.has(bId)) {
-        pivotOfBatch.set(bId, st.pivot);
-      }
-      if (st?.gpuPath && !gpuPathOfBatch.has(bId)) {
-        gpuPathOfBatch.set(bId, st.gpuPath);
-      }
+      if (st?.pivot && !b.pivot) b.pivot = st.pivot;
+      if (st?.gpuPath && !b.gpuPath) b.gpuPath = st.gpuPath;
     }
 
-    for (const bId of hiddenBatches) {
-      data[bId * 4 + 3] = -1;
-      hasActive = true;
-    }
-
-    const c = new THREE.Color();
-    for (const [bId, col] of colorOfBatch) {
-      if (hiddenBatches.has(bId)) continue;
-      c.set(col);
-      data[bId * 4 + 0] = c.r;
-      data[bId * 4 + 1] = c.g;
-      data[bId * 4 + 2] = c.b;
-      hasActive = true;
-    }
-
-    for (const [bId, elevation] of elevOfBatch) {
-      if (hiddenBatches.has(bId)) continue;
-      data[bId * 4 + 3] = elevation;
-      const r1 = (w + bId) * 4;
-      data[r1 + 2] = elevation;
-      hasActive = true;
-    }
-
-    for (const [bId, trans] of translationOfBatch) {
-      if (hiddenBatches.has(bId)) continue;
-      const r1 = (w + bId) * 4;
-      data[r1 + 0] = trans[0];
-      data[r1 + 1] = trans[1];
-      data[r1 + 2] = trans[2] + (elevOfBatch.get(bId) ?? 0);
-      hasActive = true;
-    }
-
-    // 单体独立透明度写在第 2 行 alpha：shader 里 0 = 无覆盖，不会误伤未设置的单体
+    let hasActive = false;
     let hasFade = false;
-    for (const [bId, fade] of opacityOfBatch) {
-      if (hiddenBatches.has(bId)) continue;
-      data[(w + bId) * 4 + 3] = fade;
-      hasActive = true;
-      hasFade = true;
-    }
-
-    for (const [bId, rot] of rotationOfBatch) {
-      if (hiddenBatches.has(bId)) continue;
-      const piv = pivotOfBatch.get(bId) ?? [0, 0, 0];
-      const r2 = (w * 2 + bId) * 4;
-      data[r2 + 0] = rot[0];
-      data[r2 + 1] = rot[1];
-      data[r2 + 2] = rot[2];
-      data[r2 + 3] = piv[0];
-
-      const r3 = (w * 3 + bId) * 4;
-      data[r3 + 0] = rot[3];
-      data[r3 + 1] = rot[4];
-      data[r3 + 2] = rot[5];
-      data[r3 + 3] = piv[1];
-
-      const r4 = (w * 4 + bId) * 4;
-      data[r4 + 0] = rot[6];
-      data[r4 + 1] = rot[7];
-      data[r4 + 2] = rot[8];
-      data[r4 + 3] = piv[2];
-      hasActive = true;
-    }
-
-    for (const [bId, piv] of pivotOfBatch) {
-      if (rotationOfBatch.has(bId) || hiddenBatches.has(bId)) continue;
-      data[(w * 2 + bId) * 4 + 3] = piv[0];
-      data[(w * 3 + bId) * 4 + 3] = piv[1];
-      data[(w * 4 + bId) * 4 + 3] = piv[2];
-      hasActive = true;
-    }
-
-    // Row 5: 烘焙 GPU 路径动画参数 [pathId, speed, phase, modeFlag]
-    for (const [bId, gp] of gpuPathOfBatch) {
-      if (hiddenBatches.has(bId)) continue;
-      const r5 = (w * 5 + bId) * 4;
-      data[r5 + 0] = gp.pathId;
-      data[r5 + 1] = gp.speed ?? 0;
-      data[r5 + 2] = gp.phase ?? 0;
-
-      let mode = 1; // 1 = loop (默认)
-      if (gp.loop === 'clamp' || gp.loop === false) {
-        mode = 2;
-      } else if (gp.loop === 'pingpong') {
-        mode = 3;
-      }
-      if (gp.autoHeading === false) {
-        mode += 3; // 4=loop+noHeading, 5=clamp+noHeading, 6=pingpong+noHeading
-      }
-      data[r5 + 3] = mode;
-      hasActive = true;
-    }
-
     let conflicts = 0;
-    for (const [bId, owners] of ownersOfBatch) {
-      if (owners < 2) continue;
-      if (
-        !hiddenBatches.has(bId) &&
-        !colorOfBatch.has(bId) &&
-        !elevOfBatch.has(bId) &&
-        !rotationOfBatch.has(bId) &&
-        !gpuPathOfBatch.has(bId)
-      ) {
+    const c = new THREE.Color();
+
+    for (const [bId, b] of batches) {
+      if (b.owners >= 2 && (b.hidden || b.color != null || b.elevation != null || b.rotation != null || b.gpuPath != null)) {
+        conflicts++;
+      }
+      if (b.hidden) {
+        data[bId * 4 + 3] = -1;
+        hasActive = true;
         continue;
       }
-      conflicts++;
+      if (b.color != null) {
+        c.set(b.color);
+        data[bId * 4] = c.r;
+        data[bId * 4 + 1] = c.g;
+        data[bId * 4 + 2] = c.b;
+        hasActive = true;
+      }
+      const r1 = (w + bId) * 4;
+      if (b.elevation != null) {
+        data[bId * 4 + 3] = b.elevation;
+        data[r1 + 2] = b.elevation;
+        hasActive = true;
+      }
+      if (b.translation) {
+        data[r1] = b.translation[0];
+        data[r1 + 1] = b.translation[1];
+        data[r1 + 2] = b.translation[2] + (b.elevation ?? 0);
+        hasActive = true;
+      }
+      if (b.opacity != null) {
+        data[r1 + 3] = b.opacity;
+        hasActive = true;
+        hasFade = true;
+      }
+      if (b.rotation) {
+        const piv = b.pivot ?? [0, 0, 0];
+        const r2 = (w * 2 + bId) * 4, r3 = (w * 3 + bId) * 4, r4 = (w * 4 + bId) * 4;
+        data[r2] = b.rotation[0]; data[r2 + 1] = b.rotation[1]; data[r2 + 2] = b.rotation[2]; data[r2 + 3] = piv[0];
+        data[r3] = b.rotation[3]; data[r3 + 1] = b.rotation[4]; data[r3 + 2] = b.rotation[5]; data[r3 + 3] = piv[1];
+        data[r4] = b.rotation[6]; data[r4 + 1] = b.rotation[7]; data[r4 + 2] = b.rotation[8]; data[r4 + 3] = piv[2];
+        hasActive = true;
+      } else if (b.pivot) {
+        data[(w * 2 + bId) * 4 + 3] = b.pivot[0];
+        data[(w * 3 + bId) * 4 + 3] = b.pivot[1];
+        data[(w * 4 + bId) * 4 + 3] = b.pivot[2];
+        hasActive = true;
+      }
+      if (b.gpuPath) {
+        const gp = b.gpuPath;
+        const r5 = (w * 5 + bId) * 4;
+        data[r5] = gp.pathId;
+        data[r5 + 1] = gp.speed ?? 0;
+        data[r5 + 2] = gp.phase ?? 0;
+        let mode = gp.loop === 'clamp' || gp.loop === false ? 2 : gp.loop === 'pingpong' ? 3 : 1;
+        if (gp.autoHeading === false) mode += 3;
+        data[r5 + 3] = mode;
+        hasActive = true;
+      }
     }
 
     return { hasActive, hasFade, conflicts };
@@ -1021,43 +837,13 @@ export class FeatureStyleManager {
           (filter.exclude?.length ?? 0) > 0 ||
           filter.predicate != null));
 
-    if (!hasStyles && !hasFilter) {
-      if (mat.userData.uBatchTexActive) {
-        mat.userData.uBatchTexActive.value = 0;
-      }
-      // 单体淡化清除后，把材质 transparent 还原成「自身语义 || 全局透明度」
-      // （只看全局透明度会把 alphaMode blend / 顶点 alpha 材质误关成不透明）
+    if ((!hasStyles && !hasFilter) || !pickInfo || Object.keys(pickInfo).length === 0) {
+      if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = 0;
       if (mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
       return;
     }
 
-    if (!pickInfo || Object.keys(pickInfo).length === 0) {
-      if (mat.userData.uBatchTexActive) {
-        mat.userData.uBatchTexActive.value = 0;
-      }
-      if (mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
-      return;
-    }
-
-    let maxBatch = 0;
-    for (const p of Object.values(pickInfo)) {
-      const id = pickEntryId(p as any);
-      if (id > maxBatch) maxBatch = id;
-    }
-    const width = Math.max(maxBatch + 1, 1);
-
-    let record = this._meshBatchTextures.get(mesh);
-    if (!record || record.width < width) {
-      const data = new Float32Array(width * 6 * 4);
-      const texture = new THREE.DataTexture(data, width, 6, THREE.RGBAFormat, THREE.FloatType);
-      texture.minFilter = THREE.NearestFilter;
-      texture.magFilter = THREE.NearestFilter;
-      record = { texture, data, width };
-      this._meshBatchTextures.set(mesh, record);
-      mat.userData.uBatchTex.value = texture;
-      mat.userData.uBatchTexWidth.value = width;
-    }
-
+    const record = this._ensureBatchRecord(mesh, mat, pickInfo);
     const { data, texture } = record;
     const { hasActive, hasFade, conflicts } = this._bakeStylesIntoBuffer(
       data,
@@ -1098,32 +884,11 @@ export class FeatureStyleManager {
       const pickInfo = ud.geoRef?.pickInfo;
       if (!pickInfo || Object.keys(pickInfo).length === 0) continue;
 
-      let maxBatch = 0;
-      for (const p of Object.values(pickInfo)) {
-        const id = pickEntryId(p as any);
-        if (id > maxBatch) maxBatch = id;
-      }
-      const width = Math.max(maxBatch + 1, 1);
-
-      let record = this._meshBatchTextures.get(mesh);
-      if (!record || record.width < width) {
-        const data = new Float32Array(width * 6 * 4);
-        const texture = new THREE.DataTexture(data, width, 6, THREE.RGBAFormat, THREE.FloatType);
-        texture.minFilter = THREE.NearestFilter;
-        texture.magFilter = THREE.NearestFilter;
-        record = { texture, data, width };
-        this._meshBatchTextures.set(mesh, record);
-        mat.userData.uBatchTex.value = texture;
-        mat.userData.uBatchTexWidth.value = width;
-      }
-
+      const record = this._ensureBatchRecord(mesh, mat, pickInfo);
       if (!record.texture2 || !record.data2 || record.data2.length < record.width * 6 * 4) {
-        const data2 = new Float32Array(record.width * 6 * 4);
-        const texture2 = new THREE.DataTexture(data2, record.width, 6, THREE.RGBAFormat, THREE.FloatType);
-        texture2.minFilter = THREE.NearestFilter;
-        texture2.magFilter = THREE.NearestFilter;
-        record.data2 = data2;
-        record.texture2 = texture2;
+        const { data, texture } = this._createBatchTexture(record.width);
+        record.data2 = data;
+        record.texture2 = texture;
       }
 
       // 确保当前纹理包含当前状态

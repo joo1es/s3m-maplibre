@@ -17,6 +17,7 @@
  */
 import * as THREE from 'three';
 import { supportsHalfFloatTargets } from './viewer/gpuCaps.js';
+import { createPostTarget } from './postPass.js';
 
 /** presenter 每帧拿到的上下文。只读，不要 dispose 其中的纹理 */
 export interface PresenterContext {
@@ -130,20 +131,7 @@ export class PresenterTarget {
     if (this._rt && this._w === w && this._h === h) return;
 
     this.dispose();
-    // HalfFloat：RT 里存 tone map 之前的线性值，UnsignedByte 会把高光 clamp 到 1，
-    // presenter 做完再映射回来就过曝了。代价是显存与带宽 ×2，与 motionBlur 同一取舍。
-    const rt = new THREE.WebGLRenderTarget(w, h, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      type: THREE.HalfFloatType,
-      depthBuffer: true,
-      stencilBuffer: false,
-      generateMipmaps: false,
-    });
-    rt.texture.generateMipmaps = false;
-    rt.depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
-    this._rt = rt;
+    this._rt = createPostTarget(w, h, { depth: true });
     this._w = w;
     this._h = h;
   }

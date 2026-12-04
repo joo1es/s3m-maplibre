@@ -44,40 +44,48 @@ function inBounce(t: number): number {
 
 /* ------------------------------------------------------------------ 曲线表 */
 
+const poly = (p: number): EasingFn => (t) => Math.pow(t, p);
+const outOf = (fn: EasingFn): EasingFn => (t) => 1 - fn(1 - t);
+const inOutOf = (fn: EasingFn): EasingFn => (t) => (t < 0.5 ? fn(2 * t) / 2 : 1 - fn(2 - 2 * t) / 2);
+
+const inQuad = poly(2);
+const inCubic = poly(3);
+const inQuart = poly(4);
+const inQuint = poly(5);
+const inSine: EasingFn = (t) => 1 - Math.cos((t * Math.PI) / 2);
+const inExpo: EasingFn = (t) => (t === 0 ? 0 : Math.pow(2, 10 * t - 10));
+const inCirc: EasingFn = (t) => 1 - Math.sqrt(1 - t * t);
+
 const CURVES = {
   linear: (t) => t,
 
-  easeInQuad: (t) => t * t,
-  easeOutQuad: (t) => 1 - (1 - t) * (1 - t),
-  easeInOutQuad: (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2),
+  easeInQuad: inQuad,
+  easeOutQuad: outOf(inQuad),
+  easeInOutQuad: inOutOf(inQuad),
 
-  easeInCubic: (t) => t * t * t,
-  easeOutCubic: (t) => 1 - Math.pow(1 - t, 3),
-  easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+  easeInCubic: inCubic,
+  easeOutCubic: outOf(inCubic),
+  easeInOutCubic: inOutOf(inCubic),
 
-  easeInQuart: (t) => t * t * t * t,
-  easeOutQuart: (t) => 1 - Math.pow(1 - t, 4),
-  easeInOutQuart: (t) => (t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2),
+  easeInQuart: inQuart,
+  easeOutQuart: outOf(inQuart),
+  easeInOutQuart: inOutOf(inQuart),
 
-  easeInQuint: (t) => t * t * t * t * t,
-  easeOutQuint: (t) => 1 - Math.pow(1 - t, 5),
-  easeInOutQuint: (t) => (t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2),
+  easeInQuint: inQuint,
+  easeOutQuint: outOf(inQuint),
+  easeInOutQuint: inOutOf(inQuint),
 
-  easeInSine: (t) => 1 - Math.cos((t * Math.PI) / 2),
-  easeOutSine: (t) => Math.sin((t * Math.PI) / 2),
-  easeInOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
+  easeInSine: inSine,
+  easeOutSine: outOf(inSine),
+  easeInOutSine: inOutOf(inSine),
 
-  easeInExpo: (t) => (t === 0 ? 0 : Math.pow(2, 10 * t - 10)),
-  easeOutExpo: (t) => (t === 1 ? 1 : 1 - Math.pow(2, -10 * t)),
-  easeInOutExpo: (t) =>
-    t === 0 ? 0 : t === 1 ? 1 : t < 0.5 ? Math.pow(2, 20 * t - 10) / 2 : (2 - Math.pow(2, -20 * t + 10)) / 2,
+  easeInExpo: inExpo,
+  easeOutExpo: outOf(inExpo),
+  easeInOutExpo: inOutOf(inExpo),
 
-  easeInCirc: (t) => 1 - Math.sqrt(1 - t * t),
-  easeOutCirc: (t) => Math.sqrt(1 - Math.pow(t - 1, 2)),
-  easeInOutCirc: (t) =>
-    t < 0.5
-      ? (1 - Math.sqrt(1 - Math.pow(2 * t, 2))) / 2
-      : (Math.sqrt(1 - Math.pow(-2 * t + 2, 2)) + 1) / 2,
+  easeInCirc: inCirc,
+  easeOutCirc: outOf(inCirc),
+  easeInOutCirc: inOutOf(inCirc),
 
   easeInBack: (t) => c3 * t * t * t - c1 * t * t,
   easeOutBack: (t) => 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2),
@@ -91,13 +99,9 @@ const CURVES = {
   easeOutElastic: (t) =>
     t === 0 ? 0 : t === 1 ? 1 : Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * c4) + 1,
   easeInOutElastic: (t) =>
-    t === 0
-      ? 0
-      : t === 1
-        ? 1
-        : t < 0.5
-          ? -(Math.pow(2, 20 * t - 10) * Math.sin((20 * t - 11.125) * c5)) / 2
-          : (Math.pow(2, -20 * t + 10) * Math.sin((20 * t - 11.125) * c5)) / 2 + 1,
+    t === 0 ? 0 : t === 1 ? 1 : t < 0.5
+      ? -(Math.pow(2, 20 * t - 10) * Math.sin((20 * t - 11.125) * c5)) / 2
+      : (Math.pow(2, -20 * t + 10) * Math.sin((20 * t - 11.125) * c5)) / 2 + 1,
 
   easeInBounce: inBounce,
   easeOutBounce: outBounce,
@@ -124,44 +128,30 @@ const NEWTON_MIN_SLOPE = 0.001;
 const SUBDIVISION_PRECISION = 1e-7;
 const SUBDIVISION_MAX_ITERATIONS = 12;
 
-const bezA = (a1: number, a2: number): number => 1 - 3 * a2 + 3 * a1;
-const bezB = (a1: number, a2: number): number => 3 * a2 - 6 * a1;
-const bezC = (a1: number): number => 3 * a1;
-
-/** 三次贝塞尔在参数 t 处的值（x 或 y 用同一组公式，只是控制点不同） */
-function bezierAt(t: number, a1: number, a2: number): number {
-  return ((bezA(a1, a2) * t + bezB(a1, a2)) * t + bezC(a1)) * t;
-}
-
-function bezierSlope(t: number, a1: number, a2: number): number {
-  return 3 * bezA(a1, a2) * t * t + 2 * bezB(a1, a2) * t + bezC(a1);
-}
-
 /**
- * CSS `cubic-bezier(x1, y1, x2, y2)` 的等价实现。
- *
- * 与浏览器一致：先解 `x(t) = 输入进度` 得到参数 t，再取 `y(t)`。
- * 用牛顿迭代，斜率过小时退化为二分——退化控制点（比如 (0,0,1,1)）也稳定。
+ * CSS `cubic-bezier(x1, y1, x2, y2)` 的等价实现：
+ * 牛顿迭代解 `x(t) = progress`，斜率过小时退化为二分，最后取 `y(t)`。
  */
 export function cubicBezier(x1: number, y1: number, x2: number, y2: number): EasingFn {
-  // 线性特例：控制点落在对角线上时不必迭代
   if (x1 === y1 && x2 === y2) return (t) => t;
+  const ax = 1 - 3 * x2 + 3 * x1, bx = 3 * x2 - 6 * x1, cx = 3 * x1;
+  const ay = 1 - 3 * y2 + 3 * y1, by = 3 * y2 - 6 * y1, cy = 3 * y1;
+  const xAt = (t: number) => ((ax * t + bx) * t + cx) * t;
+  const xSlope = (t: number) => 3 * ax * t * t + 2 * bx * t + cx;
 
   const solveT = (x: number): number => {
     let t = x;
     for (let i = 0; i < NEWTON_ITERATIONS; i++) {
-      const slope = bezierSlope(t, x1, x2);
+      const slope = xSlope(t);
       if (Math.abs(slope) < NEWTON_MIN_SLOPE) break;
-      const err = bezierAt(t, x1, x2) - x;
+      const err = xAt(t) - x;
       if (Math.abs(err) < SUBDIVISION_PRECISION) return t;
       t -= err / slope;
     }
-    // 牛顿不收敛：二分兜底
-    let lo = 0;
-    let hi = 1;
+    let lo = 0, hi = 1;
     t = x;
     for (let i = 0; i < SUBDIVISION_MAX_ITERATIONS; i++) {
-      const v = bezierAt(t, x1, x2);
+      const v = xAt(t);
       if (Math.abs(v - x) < SUBDIVISION_PRECISION) return t;
       if (v < x) lo = t;
       else hi = t;
@@ -170,26 +160,14 @@ export function cubicBezier(x1: number, y1: number, x2: number, y2: number): Eas
     return t;
   };
 
-  return (t: number): number => {
-    if (t <= 0) return 0;
-    if (t >= 1) return 1;
-    return bezierAt(solveT(t), y1, y2);
-  };
+  return (t: number): number => (t <= 0 ? 0 : t >= 1 ? 1 : ((ay * (t = solveT(t)) + by) * t + cy) * t);
 }
 
 /* ------------------------------------------------------------------ 离散 */
 
-/**
- * 阶梯曲线。
- *
- * @param count    档数
- * @param position 'end' 表示「走完一档才跳」，'start' 表示「一进档就跳」
- */
+/** 阶梯曲线：`'end'` 走完一档才跳，`'start'` 一进档就跳 */
 export function steps(count: number, position: 'start' | 'end' = 'end'): EasingFn {
   const n = Math.max(1, Math.floor(count));
-  return (t: number): number => {
-    const clamped = Math.min(1, Math.max(0, t));
-    if (position === 'start') return Math.min(1, (Math.floor(clamped * n) + 1) / n);
-    return Math.min(1, Math.floor(clamped * n) / n);
-  };
+  const bump = position === 'start' ? 1 : 0;
+  return (t: number): number => Math.min(1, (Math.floor(Math.min(1, Math.max(0, t)) * n) + bump) / n);
 }
