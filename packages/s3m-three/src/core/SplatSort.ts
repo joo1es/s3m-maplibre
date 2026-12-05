@@ -45,11 +45,24 @@ export function splatDepthOrder(
   view: THREE.Matrix4,
   out?: Uint32Array
 ): Uint32Array {
-  const idx = out && out.length >= count ? out : new Uint32Array(count);
-  if (count <= 1) {
-    if (count === 1) idx[0] = 0;
+  // count 必须落在实例数范围内：负数 / NaN 会让 new Uint32Array(count) 抛
+  // RangeError，超过 positions 长度会读越界出 NaN 键（排序退化但不崩溃）
+  const maxCount = positions.length >= 3 ? Math.floor(positions.length / 3) : 0;
+  const safe = Number.isFinite(count) ? Math.min(Math.max(0, Math.floor(count)), maxCount) : 0;
+  const idx = out && out.length >= safe ? out : new Uint32Array(safe);
+  if (safe <= 1) {
+    if (safe === 1) idx[0] = 0;
     return idx;
   }
+  return splatDepthOrderInner(positions, safe, view, idx);
+}
+
+function splatDepthOrderInner(
+  positions: Float32Array,
+  count: number,
+  view: THREE.Matrix4,
+  idx: Uint32Array
+): Uint32Array {
 
   if (_keys.length < count) _keys = new Uint32Array(count);
   if (_scratch.length < count) _scratch = new Uint32Array(count);

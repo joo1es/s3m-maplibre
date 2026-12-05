@@ -89,7 +89,12 @@ export async function predecodeAtlases(items: AtlasDecodeItem[]): Promise<number
   const alreadyCached: Uint8Array[] = [];
   const toDecode: AtlasDecodeItem[] = [];
   for (const it of items) {
-    if (!it.data || it.width <= 0 || it.height <= 0 || it.compressType === 0 || it.compressType === undefined) {
+    // ct=0（v3.00 直接借用 PixelFormat 数值）+ pixelFormat 17..21（DXT1/2/4/5 族）
+    // 仍然是压缩块，必须送解 —— 只看 compressType === 0 会把它们当 RGBA 原样放行，
+    // 后面按 RGBA 读出来就是花屏。
+    const ctCompressed = it.compressType !== 0 && it.compressType !== undefined;
+    const pfCompressed = it.pixelFormat >= 17 && it.pixelFormat <= 21;
+    if (!it.data || it.width <= 0 || it.height <= 0 || (!ctCompressed && !pfCompressed)) {
       continue;
     }
     if (seen.has(it.data)) continue;

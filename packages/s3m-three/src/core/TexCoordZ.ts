@@ -79,6 +79,12 @@ export interface TexMatrix {
  * 着色器侧的档位编码：scale = -2 → 白；-1 → 平铺；>0 → 图集公式。
  */
 export function decodeTexMatrix(z: number): TexMatrix {
+  // NaN / Infinity 不能往下走：Math.floor(NaN) 是 NaN，`nz <= 0` 对 NaN 是 false，
+  // 会一路算出 NaN 的 scale / xTran / yTran 写进着色器，整张图集采样全废。
+  // 按官方 `nZ <= 0` 的语义回落：单位变换（uv 原样平铺）。
+  if (!Number.isFinite(z)) {
+    return { disabled: false, white: false, scale: 1, xTran: 0, yTran: 0 };
+  }
   if (isTexCoordWhite(z)) {
     return { disabled: true, white: true, scale: -2, xTran: 0, yTran: 0 };
   }
@@ -103,7 +109,10 @@ export function decodeTexMatrix(z: number): TexMatrix {
 
 /** 官方 `vTexMatrix.w = log2( uTexture0Width * vTexMatrix.z )` */
 export function texMaxMip(texWidth: number, scale: number): number {
-  return Math.log2(texWidth * scale);
+  // 极小图块（texWidth * scale < 1）会算出负 mip，钳到 0 —— log2(0) 是 -Infinity，
+  // 原样传下去着色器的 mip 上限就是负数，所有采样都落在 0 级之外
+  const v = Math.log2(texWidth * scale);
+  return Number.isFinite(v) ? Math.max(0, v) : 0;
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);

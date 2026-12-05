@@ -142,7 +142,10 @@ async function applyMaxSize(
   if (!rgba) return data;
   let w = data.width;
   let h = data.height;
-  while (Math.max(w, h) > maxSize && w >= 2 && h >= 2) {
+  // 细长图（4096×1 这类）一侧只有 1 像素：要求两边都 ≥ 2 会让循环立刻退出，
+  // 长边远超 maxSize 也原样返回 —— 显存照样爆。只要有一边 ≥ 2 就继续减半
+  // （halveRgba 对 1 像素的那一侧保持 1，不会出 0）。
+  while (Math.max(w, h) > maxSize && (w >= 2 || h >= 2)) {
     const next = halveRgba(rgba, w, h);
     rgba = next.rgba;
     w = next.width;
@@ -238,6 +241,9 @@ export function sliceDxtMipChain(
   height: number,
   blockBytes: number
 ): { data: Uint8Array; width: number; height: number }[] | null {
+  // 负数 / 0 / NaN 的宽高会让字节数算出 0 或负值，链路要么死循环要么产出
+  // 非法级别 —— 直接判「不是合法 mip 链」
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
   const levels: { data: Uint8Array; width: number; height: number }[] = [];
   let w = width;
   let h = height;

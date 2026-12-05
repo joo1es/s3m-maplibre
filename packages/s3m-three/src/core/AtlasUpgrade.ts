@@ -114,7 +114,9 @@ export function boxDownsample(
   dw: number,
   dh: number
 ): Uint8Array {
-  if (!isSaneImageSize(dw, dh)) {
+  // 源尺寸也要验：负数 / NaN 会让采样下标算成负数 / NaN，读出 undefined 累加成
+  // NaN，写进 Uint8Array 全变 0 —— 比显式返回空缓冲更难排查
+  if (!isSaneImageSize(dw, dh) || !isSaneImageSize(sw, sh)) {
     // 目标尺寸异常：返回空缓冲而不是抛错（调用方按下标读，全 0 等价于「没有像素」）
     return new Uint8Array(0);
   }
