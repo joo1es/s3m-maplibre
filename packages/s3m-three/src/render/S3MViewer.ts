@@ -257,6 +257,9 @@ export class S3MViewer {
   private _colorPipeline: ColorPipeline | undefined;
   /** fade-through 编排的代次：中途再切一次，旧编排作废（与 setMode 同一套） */
   private _pipelineGen = 0;
+  /** 在途过渡的结清回调：新调用 / unmount 时调用，保证旧 Promise 一定 resolve */
+  private _settleModeTransition: (() => void) | null = null;
+  private _settlePipelineTransition: (() => void) | null = null;
   /** 空间分析（量算 / 通视 / 裁剪 / 天际线 / 可视域），见 viewer/AnalysisService.ts */
   private readonly _analysis: AnalysisService;
   /** 单体样式、专题着色与状态纹理管理器 */
@@ -745,6 +748,13 @@ export class S3MViewer {
     this._sel.reset();
     this._smidMeshes.clear();
     this._heights.clear();
+    // 在途的 setMode / setColorPipeline 过渡随卸载一起作废并结清：
+    // animator.clear() 之后 onComplete 永不会来，调用方 await 的 Promise 会永久挂起。
+    this._modeGen++;
+    this._pipelineGen++;
+    this._settlePipelineTransition?.();
+    this._settleModeTransition = null;
+    this._settlePipelineTransition = null;
     // 场景已经清空，还挂着的动画通道（瓦片淡入 / 单体位移）不能再对着死对象写
     this.animator.clear();
     this.animator.unregisterPrefix('tile.');
@@ -1068,8 +1078,10 @@ export class S3MViewer {
         ? targetStyles
         : new Map(Object.entries(targetStyles).map(([k, v]) => [Number(k), v]));
 
-    const meshes = this.getAllMeshes();
-    this._featureStyleManager.prepareCrossFade(targetMap, meshes);
+    // prepare 与 commit 之间可能隔着几百毫秒的动画：期间瓦片会加载/淘汰，
+    // 拿 prepare 时的网格快照去 commit 会写到已卸载的旧材质上，新瓦片永远拿不到目标态。
+    const prepareMeshes = this.getAllMeshes();
+    this._featureStyleManager.prepareCrossFade(targetMap, prepareMeshes);
 
     const key = 'batch.mix';
     if (!this.animator.has(key)) {
@@ -1092,7 +1104,7 @@ export class S3MViewer {
     if (!wantAnim) {
       if (this.animator.has(key)) this.animator.cancel(key);
       if (this.uniforms.uBatchMix) this.uniforms.uBatchMix.value = 0;
-      this._featureStyleManager.commitCrossFade(targetMap, meshes);
+      this._featureStyleManager.commitCrossFade(targetMap, this.getAllMeshes());
       this.triggerRepaint();
       transition?.onComplete?.();
       return;
@@ -1103,7 +1115,8 @@ export class S3MViewer {
       ...transition,
       onComplete: () => {
         if (this.uniforms.uBatchMix) this.uniforms.uBatchMix.value = 0;
-        this._featureStyleManager.commitCrossFade(targetMap, meshes);
+        // 提交时重新取网格集合：prepare 期间的快照可能已卸载
+        this._featureStyleManager.commitCrossFade(targetMap, this.getAllMeshes());
         this.triggerRepaint();
         transition?.onComplete?.();
       },
@@ -1242,19 +1255,27 @@ export class S3MViewer {
     duration: number,
     dim: number,
     isCurrent: () => boolean,
-    apply: () => void
+    apply: () => void,
+    registerSettle?: (fn: () => void) => void
   ): Promise<void> {
     return new Promise<void>((resolve) => {
+      let settled = false;
+      const settle = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      registerSettle?.(settle);
       this.animator.to('style.fade', dim, {
         duration,
         easing: 'easeInOutQuad',
         onComplete: () => {
-          if (!isCurrent()) { resolve(); return; }
+          if (!isCurrent()) { settle(); return; }
           apply();
           this.animator.to('style.fade', 1, {
             duration,
             easing: 'easeInOutQuad',
-            onComplete: resolve,
+            onComplete: settle,
           });
         },
       });
@@ -1266,15 +1287,26 @@ export class S3MViewer {
    * `uMode` 是 int 无法插值，走「压暗 → 换 → 亮回来」在同一帧回调完成切换。
    */
   setMode(mode: StyleMode, opts: { duration?: number; dim?: number } = {}): Promise<void> {
-    if (this.style.mode === mode) return Promise.resolve();
+    if (this.style.mode === mode) {
+      // 目标与当前一致也要作废/结清在途过渡：否则旧的 onComplete 仍会再次 apply。
+      this._modeGen++;
+        this._settleModeTransition = null;
+      if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+      return Promise.resolve();
+    }
     const d = Math.max(0, opts.duration ?? 300);
     if (d <= 0) {
       this.setStyle({ mode });
       return Promise.resolve();
     }
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
+    // 先作废并结清上一次过渡：切回原模式时也要取消在途编排，否则旧的 onComplete
+    // 会在新模式下再 setStyle 一次，把刚切回来的模式又改走。
+    this._settleModeTransition?.();
     const gen = ++this._modeGen;
-    return this._fadeThrough(d, dim, () => gen === this._modeGen, () => this.setStyle({ mode }));
+    return this._fadeThrough(d, dim, () => gen === this._modeGen, () => this.setStyle({ mode }), (fn) => {
+      this._settleModeTransition = fn;
+    });
   }
 
   /**
@@ -1866,7 +1898,13 @@ export class S3MViewer {
    */
   setColorPipeline(q: ColorPipeline, opts: { duration?: number; dim?: number } = {}): Promise<void> {
     const next = normalizeColorPipeline(q) ?? 'linear';
-    if (next === this.colorPipeline) return Promise.resolve();
+    if (next === this.colorPipeline) {
+      this._pipelineGen++;
+      this._settlePipelineTransition?.();
+      this._settlePipelineTransition = null;
+      if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+      return Promise.resolve();
+    }
 
     const d = Math.max(0, opts.duration ?? 0);
     if (d <= 0) {
@@ -1875,9 +1913,12 @@ export class S3MViewer {
     }
 
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
+    this._settlePipelineTransition?.();
     const gen = ++this._pipelineGen;
     return this._fadeThrough(d, dim, () => gen === this._pipelineGen, () => {
       this._styles.applyRenderProfile({ colorPipeline: next });
+    }, (fn) => {
+      this._settlePipelineTransition = fn;
     });
   }
 

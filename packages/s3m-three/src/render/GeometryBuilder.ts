@@ -473,6 +473,9 @@ export async function buildTileObjects(
         usedTextureKeySet.add(key);
         continue;
       }
+      // 高分替换：旧的那张必须释放，否则每次先低清后高清的瓦片都漏一整张图集
+      // （Bridge@CBD 实测 58.8 MB/张）。独占缓存才回收；外部传进来的共享缓存由调用方管。
+      if (!options.textureCache) prev.dispose();
       textureByCode.delete(key);
     }
     // 建纹理是这条链上最贵的一步之一（解码 + 格式转换 + 尺寸检查）
@@ -523,6 +526,9 @@ export async function buildTileObjects(
     vertexAlphaMin = 1,
     hasMercator = false
   ): StyledMaterial => {
+    // 本材质独占的 clone 纹理（texmodmatrix / addressmode 用）。three 不会自动
+    // 释放 material.map 指向的纹理，必须挂 dispose 监听器自己回收。
+    const ownedClones: THREE.Texture[] = [];
     const m = code !== undefined ? materialByCode.get(code)?.def : undefined;
     const units = materialUnits(m);
     const unit0 = units[0];
@@ -539,6 +545,7 @@ export async function buildTileObjects(
     const texMod = unit0?.texmodmatrix ?? unit0?.matrix;
     if (map && Array.isArray(texMod) && texMod.length === 16 && !isIdentityMatrix4(texMod)) {
       map = map.clone();
+      ownedClones.push(map);
       map.matrixAutoUpdate = false;
       // S3M texmodmatrix 为 4x4 列主序矩阵 [m0..m15]，对应 2D 仿射变换:
       // u' = m[0]*u + m[4]*v + m[12]
@@ -558,6 +565,7 @@ export async function buildTileObjects(
       if (u !== undefined || v !== undefined) {
         if (map.matrixAutoUpdate) {
           map = map.clone();
+          ownedClones.push(map);
         }
         if (u !== undefined) map.wrapS = u === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
         if (v !== undefined) map.wrapT = v === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
@@ -636,6 +644,11 @@ export async function buildTileObjects(
       mat.polygonOffset = true;
       mat.polygonOffsetFactor = options.polygonOffset.factor;
       mat.polygonOffsetUnits = options.polygonOffset.units;
+    }
+    if (ownedClones.length > 0) {
+      mat.addEventListener('dispose', () => {
+        for (const t of ownedClones) t.dispose();
+      });
     }
     return mat;
   };
