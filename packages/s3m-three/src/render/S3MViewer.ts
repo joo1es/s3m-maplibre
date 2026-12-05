@@ -651,6 +651,9 @@ export class S3MViewer {
     const s3tc = !!gl.getExtension('WEBGL_compressed_texture_s3tc');
     const s3tcSrgb = !!gl.getExtension('WEBGL_compressed_texture_s3tc_srgb');
     setCompressedTexturesSupported(s3tc && s3tcSrgb);
+    // GPU 路径纹理是 FloatType + LinearFilter：缺 OES_texture_float_linear 时采样不完整，
+    // 路径动画会整条消失 —— 探测到就退回最近邻（轨迹变折线，但画得出来）
+    this.gpuPathManager.setLinearFilterSupported(!!gl.getExtension('OES_texture_float_linear'));
   }
 
   mount(canvas: HTMLCanvasElement, gl: WebGLRenderingContext | WebGL2RenderingContext): void {

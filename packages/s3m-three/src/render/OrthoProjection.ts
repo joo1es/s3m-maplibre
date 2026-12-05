@@ -51,6 +51,9 @@ const EPS = 1e-4;
 function closeTo(a: THREE.Matrix4, b: ArrayLike<number>): boolean {
   const e = a.elements;
   for (let i = 0; i < 16; i++) {
+    // NaN 必须显式判：`|NaN - x| > EPS * scale` 恒为 false，不拦就会一路走到 return true，
+    // 把「矩阵里混进了 NaN」当成「两个矩阵一致」放过去
+    if (!Number.isFinite(e[i]) || !Number.isFinite(b[i])) return false;
     const scale = Math.max(1, Math.abs(e[i]), Math.abs(b[i]));
     if (Math.abs(e[i] - b[i]) > EPS * scale) return false;
   }
@@ -224,6 +227,9 @@ export function buildNearScaledMVP(input: OrthoInput, scale: number): THREE.Matr
 export function buildBlendedMVP(input: OrthoInput, params: OrthoParams, t: number): OrthoMVP | null {
   const p = input.projectionMatrix;
   if (!p || p.length < 16) return null;
+  // 插值比例非有限就无从插值：NaN 会一路渗进 eBlend，产出整张 NaN 矩阵（画面全灭）。
+  // Infinity 钳到 1 尚可，NaN 直接判不可用，让调用方保持透视。
+  if (!Number.isFinite(t)) return null;
 
   const pMat = new THREE.Matrix4().fromArray(Array.from(p));
   const mvp = new THREE.Matrix4().fromArray(Array.from(input.mvp));
@@ -240,30 +246,40 @@ export function buildBlendedMVP(input: OrthoInput, params: OrthoParams, t: numbe
   }
 
   const { distance, fov, aspect } = params;
+  // Infinity 也要拦：`Infinity > 0` 为真会放行，随后 halfH = Inf、矩阵全 NaN
+  if (!Number.isFinite(distance) || !Number.isFinite(fov) || !Number.isFinite(aspect)) return null;
   if (!(distance > 0) || !(fov > 0) || !(aspect > 0)) return null;
 
   const halfH = distance * Math.tan(fov / 2);
   const halfW = halfH * aspect;
+  if (!Number.isFinite(halfH) || !Number.isFinite(halfW)) return null;
 
   let near = input.nearZ != null && input.nearZ > 0 ? input.nearZ : 1;
   let far = input.farZ != null && input.farZ > near ? input.farZ : distance * 4 + 1000;
-  if (!(far > near)) far = near + 1000;
+  if (!Number.isFinite(near) || !(near > 0)) near = 1;
+  if (!Number.isFinite(far) || !(far > near)) far = near + 1000;
 
   const ortho = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, near, far);
   ortho.updateProjectionMatrix();
 
-  if (clampedT >= 1) {
-    return { matrix: ortho.projectionMatrix.clone().multiply(view), view };
-  }
+  const out =
+    clampedT >= 1
+      ? ortho.projectionMatrix.clone().multiply(view)
+      : (() => {
+          // 广义齐次投影矩阵元素插值：P(t) = (1 - t) * P_persp + t * P_ortho
+          const pBlend = new THREE.Matrix4();
+          const ePersp = pMat.elements;
+          const eOrtho = ortho.projectionMatrix.elements;
+          const eBlend = pBlend.elements;
+          for (let i = 0; i < 16; i++) {
+            eBlend[i] = (1 - clampedT) * ePersp[i] + clampedT * eOrtho[i];
+          }
+          return pBlend.multiply(view);
+        })();
 
-  // 广义齐次投影矩阵元素插值：P(t) = (1 - t) * P_persp + t * P_ortho
-  const pBlend = new THREE.Matrix4();
-  const ePersp = pMat.elements;
-  const eOrtho = ortho.projectionMatrix.elements;
-  const eBlend = pBlend.elements;
+  // 最后一道闸：任何非有限元素都不许出门
   for (let i = 0; i < 16; i++) {
-    eBlend[i] = (1 - clampedT) * ePersp[i] + clampedT * eOrtho[i];
+    if (!Number.isFinite(out.elements[i] as number)) return null;
   }
-
-  return { matrix: pBlend.multiply(view), view };
+  return { matrix: out, view };
 }

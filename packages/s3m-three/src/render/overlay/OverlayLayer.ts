@@ -165,6 +165,10 @@ export class OverlayLayer {
    * 不会出现一帧的错位闪烁。`anchorMoved` 只在这一帧为 true。
    */
   tick(now: number): void {
+    // 时间戳非有限（宿主没给 / 给了 NaN）时不能让 dt 变 NaN：
+    // `_t += NaN` 之后所有覆盖物的动画时间永久是 NaN，只能靠 dispose 复位
+    if (!Number.isFinite(now)) return;
+
     // 没有覆盖物时完全不做：不比较锚点、不推进计时。默认路径零开销，
     // 这是「新增能力默认不生效」在热路径上的具体含义
     if (this._items.length === 0) {
@@ -178,7 +182,11 @@ export class OverlayLayer {
 
     const moved = this._checkAnchor();
     const frame: OverlayFrame = { dt, t: this._t, anchorMoved: moved };
-    for (const item of this._items) item.spec.update?.(frame);
+    // 遍历副本：update 回调里调用 handle.remove() 会 splice 当前项，
+    // 直接遍历原数组会跳过一个覆盖物（它的 update 这一帧就丢了）
+    for (const item of [...this._items]) {
+      if (item.alive) item.spec.update?.(frame);
+    }
   }
 
   /** 解绑并清空。对应宿主 unmount */

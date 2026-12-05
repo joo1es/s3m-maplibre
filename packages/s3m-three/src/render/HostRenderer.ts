@@ -291,10 +291,14 @@ export abstract class HostRenderer {
       if (this.viewer.animator.has('projection.t')) this.viewer.animator.cancel('projection.t');
       this._projectionT = targetT;
       this.requestRepaint();
+      // 立即生效也是「完成」：使用者的 onComplete 不能因为没走动画就被吞掉
+      transition?.onComplete?.();
       return;
     }
 
     this._ensureProjectionChannel();
+    // 使用者自己的 onComplete 不能被内部回调顶掉：先存下来，动画真正结束时一起调
+    const userOnComplete = transition?.onComplete;
     this.viewer.animator.to('projection.t', targetT, {
       ...transition,
       duration,
@@ -302,6 +306,7 @@ export abstract class HostRenderer {
       onComplete: () => {
         this._projectionT = targetT;
         this.requestRepaint();
+        userOnComplete?.();
       },
     });
     this.requestRepaint();

@@ -56,7 +56,10 @@ function getSplatMaterial(): THREE.ShaderMaterial {
  * 把 ndc 换算成像素。还没建过泼溅材质时什么都不做（不为了设置而创建）。
  */
 export function setSplatViewport(width: number, height: number): void {
-  if (splatMaterial) (splatMaterial.uniforms.uViewport!.value as THREE.Vector2).set(width, height);
+  // 画布还没布局 / 被隐藏时宽高是 0，着色器里拿它做分母会产出 Inf/NaN。钳到 1 像素。
+  const w = Number.isFinite(width) && width > 0 ? width : 1;
+  const h = Number.isFinite(height) && height > 0 ? height : 1;
+  if (splatMaterial) (splatMaterial.uniforms.uViewport!.value as THREE.Vector2).set(w, h);
 }
 
 /**
