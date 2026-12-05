@@ -163,6 +163,63 @@ describe('MapLibre 正交接管', () => {
     expect(Math.abs(my2)).toBeLessThan(1e-9);
   });
 
+
+  /**
+   * `centerOffset`（也就是 `map.setPadding()`）在透视下写进投影矩阵的 n[8] / n[9]
+   * —— 列主序里那是「行 0/1 的第 z 列」，乘的是 view 空间的 z（中心平面 = -camDist），
+   * 再由 w = camDist 除掉，于是净得 x_ndc = +2·ox/W、y_ndc = -2·oy/H。
+   *
+   * 正交这边要复现**同一个** ndc 位移（第 12/13 位平移，w = 1）。写成 `-2ox/W` /
+   * `+2oy/H` 会与外层方向相反：`setPadding()` 之后整幅图朝反方向平移 2·centerOffset。
+   * 这条用例直接拿 maplibre 的透视参考矩阵对拍，符号错了立刻红。
+   */
+  test('centerOffset：正交必须与透视的 padding 位移同向同量', () => {
+    const offset = { x: 37, y: -21 };
+    const t = makeTransform({ centerOffset: offset });
+    expect(applyOrthoMatrices(t)).toBe(true);
+
+    const persp = perspectiveMatrix(t._helper._nearZ, t._helper._farZ);
+    persp.elements[8] = (-offset.x * 2) / W;
+    persp.elements[9] = (offset.y * 2) / H;
+    const perspViewProj = buildViewProj(persp, t);
+    const orthoViewProj = new Matrix4().fromArray(t._viewProjMatrix);
+
+    const [mx, my] = centerMercator(t);
+    for (const [dx, dy] of [
+      [0, 0],
+      [500, 0],
+      [-300, 200],
+      [0, -380],
+    ]) {
+      const a = ndc(orthoViewProj, mx + dx, my - dy, 0);
+      const b = ndc(perspViewProj, mx + dx, my - dy, 0);
+      expect(a[0]).toBeCloseTo(b[0], 9);
+      expect(a[1]).toBeCloseTo(b[1], 9);
+    }
+  });
+
+  test('centerOffset：俯仰 / 旋转下中心点仍然对齐（平移项不受后乘影响）', () => {
+    const offset = { x: 40, y: 25 };
+    const t = makeTransform({
+      centerOffset: offset,
+      pitchInRadians: (48 * Math.PI) / 180,
+      bearingInRadians: (32 * Math.PI) / 180,
+    });
+    expect(applyOrthoMatrices(t)).toBe(true);
+
+    const persp = perspectiveMatrix(t._helper._nearZ, t._helper._farZ);
+    persp.elements[8] = (-offset.x * 2) / W;
+    persp.elements[9] = (offset.y * 2) / H;
+    const perspViewProj = buildViewProj(persp, t);
+    const orthoViewProj = new Matrix4().fromArray(t._viewProjMatrix);
+
+    const [mx, my] = centerMercator(t);
+    const a = ndc(orthoViewProj, mx, my, 0);
+    const b = ndc(perspViewProj, mx, my, 0);
+    expect(a[0]).toBeCloseTo(b[0], 9);
+    expect(a[1]).toBeCloseTo(b[1], 9);
+  });
+
   test('条件不满足时返回 false（保持透视）', () => {
     expect(applyOrthoMatrices(makeTransform({ _helper: null }))).toBe(false);
     expect(applyOrthoMatrices(makeTransform({ _helper: { _width: 0, _height: 0 } }))).toBe(false);

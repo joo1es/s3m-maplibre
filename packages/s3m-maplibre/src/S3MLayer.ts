@@ -357,6 +357,13 @@ export class S3MLayer extends HostRenderer {
   }
 
   onAdd(map: MapLike, gl: WebGLRenderingContext | WebGL2RenderingContext): void {
+    // 没走 onRemove 就直接挂到另一张地图上（宿主复用图层对象）：旧 map 上的监听器
+    // 必须在这里摘掉，否则它跟着旧地图活到进程结束，还会往这个图层推事件。
+    const prev = this._map;
+    if (prev && prev !== map && this._listenersAttached) {
+      this._toggleListeners(prev, false);
+      this._listenersAttached = false;
+    }
     // setter 会顺带把宿主地理坐标能力（MapLibre v5+ 任意 CRS / 自定义投影，老版本回退墨卡托）同步进 viewer
     this.map = map;
     // mountViewer 内部处理「上下文恢复（已挂载则原地换新 renderer，保留瓦片）」与「首次挂载」两条路径
@@ -372,8 +379,22 @@ export class S3MLayer extends HostRenderer {
     this._toggleListeners(this.map, false);
     this._listenersAttached = false;
     this._contextLost = false;
+    // 手势收尾是自续的 setTimeout 链：不清掉就会在图层摘掉之后每 120ms 醒一次，
+    // 一直对（可能已卸载的）内核写 interacting / cameraMoving，永不停止。
+    if (this._gestureTimer !== null) {
+      clearTimeout(this._gestureTimer);
+      this._gestureTimer = null;
+      // 链在跑说明它刚把 interacting 置过 true，这里要复位，否则内核会一直按
+      // 「手势进行中」的低预算走（瓦片永远不放出来）。
+      const v = this.viewer as Partial<S3MViewer>;
+      v.setInteracting?.(false);
+      v.setCameraMoving?.(false);
+    }
+    this._gestureUntil = 0;
     this.unmountViewer();
-    this.viewer.geo = null;
+    // 注意不要再先 `viewer.geo = null`：下面的 `map = null` 走 setter，
+    // 它自己会把 geo 重算成 `_userGeo ?? null` —— 先清一次只会让中途的
+    // setter 立刻把 `_userGeo` 写回去，等于什么都没清，还多跑一遍锚点重算。
     this.map = null;
   }
 
@@ -536,9 +557,11 @@ export class S3MLayer extends HostRenderer {
     // 改用 transform 的公开字段反算，公式与依据见 cameraEnu.ts。
     const camEnu: [number, number, number] =
       resolveCameraEnu({
-        transform: (
-          map as unknown as { transform?: MapTransformLike }
-        ).transform,
+        // 走 `_getTransform()` 而不是直读 `map.transform`：MapLibre v6 起真源是
+        // `map._camera.transform`，`map.transform` 在部分构建里已经不存在 / 是过期快照，
+        // 直读会拿到 undefined → camEnu 静默退化成 [0,0,0]（LOD 全套判据失灵，
+        // 症状见 cameraEnu.ts 的注释）。本文件其它取 transform 的地方也都走这个入口。
+        transform: this._getTransform() as MapTransformLike | undefined,
         anchor,
         sEast,
         sNorth,
