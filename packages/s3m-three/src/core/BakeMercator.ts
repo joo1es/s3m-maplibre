@@ -44,6 +44,21 @@ export interface TileCenterLike {
   z?: number;
 }
 
+/** Web 墨卡托的极限纬度：超过它 y = 0.5 - log((1+sin)/(1-sin))/4π 会变成 ±Infinity */
+const MERCATOR_MAX_LAT = 85.051129;
+
+/**
+ * 纬度钳制到墨卡托可表示范围。
+ *
+ * `enuToLngLat` 对大跨度北向偏移会算出超过 90° 的纬度（极区场景、或者锚点本身就在
+ * 高纬），`mercatorFromLngLat` 在 ±90° 处 `log((1+sin)/(1-sin))` 是 ±Infinity ——
+ * 偏移量跟着变 Infinity，整块瓦片的顶点被送到无穷远（表现为「那块地整个消失」）。
+ */
+function clampMercatorLat(lat: number): number {
+  if (!Number.isFinite(lat)) return 0;
+  return Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, lat));
+}
+
 /**
  * 局部 ENU 偏移（东, 北 米）→ 经纬度（对接 GeoAdapter 的 WGS84 高精度模型）。
  */
@@ -70,11 +85,21 @@ export function bakeMercatorOffsets(
   stride = 3,
   target?: Float32Array
 ): Float32Array {
+  // `positions` 长度必须够：不够时 `positions[idx]` 是 undefined，
+  // 后面 `undefined - x` 会把整段偏移写成 NaN（顶点全部飞到 NaN 位置）。
+  if (vertexCount <= 0) return new Float32Array(0);
+  const need = (vertexCount - 1) * stride + 3;
+  if (positions.length < need) {
+    throw new Error(
+      `[s3m] bakeMercatorOffsets: positions 长度不足（需要 ${need}，实际 ${positions.length}，stride=${stride}）`
+    );
+  }
+
   const out = target && target.length >= vertexCount * 3 ? target : new Float32Array(vertexCount * 3);
 
   const centerAlt = (tileAnchor.height ?? 0) + (tileCenter.z ?? 0);
   const [centerLon, centerLat] = enuToLngLat(tileAnchor, tileCenter.x, tileCenter.y);
-  const cMerc = mercatorFromLngLat(centerLon, centerLat, centerAlt);
+  const cMerc = mercatorFromLngLat(centerLon, clampMercatorLat(centerLat), centerAlt);
 
   for (let i = 0; i < vertexCount; i++) {
     const idx = i * stride;
@@ -84,7 +109,7 @@ export function bakeMercatorOffsets(
 
     const vAlt = (tileAnchor.height ?? 0) + vz;
     const [vLon, vLat] = enuToLngLat(tileAnchor, vx, vy);
-    const vMerc = mercatorFromLngLat(vLon, vLat, vAlt);
+    const vMerc = mercatorFromLngLat(vLon, clampMercatorLat(vLat), vAlt);
 
     out[i * 3 + 0] = vMerc.x - cMerc.x;
     out[i * 3 + 1] = vMerc.y - cMerc.y;

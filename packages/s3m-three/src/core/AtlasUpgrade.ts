@@ -62,8 +62,15 @@ export const DEFAULT_MAX_ASPECT_DELTA = 0.02;
 export const DEFAULT_MAX_MEAN_ERROR = 24;
 
 /**
- * 解成 RGBA。**不翻行**：比较双方都用同一套方向，翻不翻不影响结论。
+ * 解成 RGBA，**统一成自上而下**（第 0 行是图像顶部）。
  * 非 DXT / 解不出来返回 null。
+ *
+ * 方向必须显式统一：RGBA 分支拿到的是原始字节（第 0 行 = 顶部），而
+ * `DXTTextureDecode.decode` 内部写像素时**已经无条件翻过一次行**
+ * （`height - 1 - sy`，见 `TextureDecode.decodeDXT` 的注释）。
+ * 两条路不统一的话，同一张图的高清版与低清版会上下镜像着比 ——
+ * 平均误差直接爆表，`canUpgrade` 判 false，「该升级的图集永远不升级」，
+ * 画面一直停在低清代理上。
  */
 function decodeRgba(tex: AtlasPixels): Uint8Array | null {
   if (!tex.data?.length || !tex.width || !tex.height) return null;
@@ -81,7 +88,22 @@ function decodeRgba(tex: AtlasPixels): Uint8Array | null {
   } catch {
     return null;
   }
+  flipRowsInPlace(out, tex.width, tex.height);
   return out;
+}
+
+/** 就地按行翻转（把 DXT 解码器翻过的行序翻回来，与原始 RGBA 对齐） */
+function flipRowsInPlace(rgba: Uint8Array, width: number, height: number): void {
+  const rowBytes = width * 4;
+  if (rowBytes <= 0 || height < 2) return;
+  const tmp = new Uint8Array(rowBytes);
+  for (let y = 0; y < height >> 1; y++) {
+    const top = y * rowBytes;
+    const bottom = (height - 1 - y) * rowBytes;
+    tmp.set(rgba.subarray(top, top + rowBytes));
+    rgba.copyWithin(top, bottom, bottom + rowBytes);
+    rgba.set(tmp, bottom);
+  }
 }
 
 /** 面积平均缩小到 dw×dh（最近邻会在比较时引入大量假误差，必须用面积平均） */

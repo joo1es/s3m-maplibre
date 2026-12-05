@@ -409,9 +409,20 @@ function applyQuantBox(position: Float32Array, box: Float32Array): boolean {
     if (!(Math.abs(min[a]!) <= 1.001 && Math.abs(max[a]!) <= 1.001)) return false;
   }
   for (let a = 0; a < 3; a++) {
+    // 包围盒的上下界也可能写反（生产端按 min/max 顺序不保证），先归正
+    const lo = Math.min(box[a]!, box[a + 3]!);
+    const hi = Math.max(box[a]!, box[a + 3]!);
     const span = max[a]! - min[a]!;
-    const scale = (box[a + 3]! - box[a]!) / (span > 1e-6 ? span : 1);
-    const base = box[a]! - (span > 1e-6 ? min[a]! * scale : (box[a + 3]! - box[a]!) / 2);
+    if (span <= 1e-6) {
+      // 退化轴（平面网格：所有顶点在同一个 z 上）。旧实现在这里还按
+      // `base + v * scale` 算：v 是常数、scale 是整段跨度，于是整片被推到
+      // 包围盒的**某一侧面上**（盒反转时更会推到盒外）。全部落到盒中心才对。
+      const center = (lo + hi) / 2;
+      for (let i = a; i < position.length; i += 3) position[i] = center;
+      continue;
+    }
+    const scale = (hi - lo) / span;
+    const base = lo - min[a]! * scale;
     for (let i = a; i < position.length; i += 3) position[i] = base + position[i]! * scale;
   }
   return true;

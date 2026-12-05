@@ -25,6 +25,15 @@ import type { DecodedAtlasImage } from './AtlasPack.js';
 let _decoded = new WeakMap<Uint8Array, DecodedAtlasImage>();
 /** 并发预解码的引用计数：所有持有方都 release 后才从 WeakMap 删除，避免永久钉住 4~8× RGBA */
 let _refs = new WeakMap<Uint8Array, number>();
+/**
+ * 每一轮 `predecodeAtlases(items)` **真正拿到引用**的缓冲集合（按 items 数组记账）。
+ *
+ * 用来让 `releasePredecodedAtlases` 只扣自己加过的那一份 —— 调用方的 `finally`
+ * 一定会走，失败的那几轮也必须能安全 release。
+ */
+const _granted = new WeakMap<object, Set<Uint8Array>>();
+/** 进行中的解码（按源缓冲去重，跨调用共享） */
+const _inflight = new Map<Uint8Array, Promise<void>>();
 
 /** Worker 侧解码条目 */
 export interface AtlasDecodeItem {
@@ -71,6 +80,10 @@ export async function predecodeAtlases(items: AtlasDecodeItem[]): Promise<number
   const fn = _offThread;
   if (!fn || items.length === 0) return 0;
 
+  // 本次调用**真正拿到引用**的缓冲。release 只扣这些 —— 见 releasePredecodedAtlases。
+  const granted = new Set<Uint8Array>();
+  _granted.set(items, granted);
+
   // 只送真正需要解块的（DXT 族），RGBA 原样不送；按源缓冲对象去重
   const seen = new Set<Uint8Array>();
   const alreadyCached: Uint8Array[] = [];
@@ -88,26 +101,63 @@ export async function predecodeAtlases(items: AtlasDecodeItem[]): Promise<number
   let hit = 0;
   for (const data of alreadyCached) {
     _refs.set(data, (_refs.get(data) ?? 0) + 1);
+    granted.add(data);
     hit++;
   }
   if (toDecode.length === 0) return hit;
 
-  let results: Array<AtlasDecodeResult | null> | null;
-  try {
-    results = await fn(toDecode);
-  } catch {
-    return hit;
+  // 并发去重：另一个调用正在解同一块缓冲时，等它而不是再送一遍
+  // （两块瓦片常常共享同一份 .texblock 记录，重复送 = 白解一遍 + Worker 排队）。
+  const waits: Array<{ data: Uint8Array; p: Promise<void> }> = [];
+  const fresh: AtlasDecodeItem[] = [];
+  for (const it of toDecode) {
+    const p = _inflight.get(it.data);
+    if (p) waits.push({ data: it.data, p });
+    else fresh.push(it);
   }
-  if (!results) return hit;
 
-  for (let i = 0; i < toDecode.length; i++) {
-    const r = results[i];
-    if (!r || !r.rgba) continue;
-    const data = toDecode[i]!.data;
-    _decoded.set(data, { rgba: r.rgba, topDown: r.topDown });
-    _refs.set(data, (_refs.get(data) ?? 0) + 1);
-    hit++;
+  let results: Array<AtlasDecodeResult | null> | null = null;
+  if (fresh.length) {
+    const gate = (async (): Promise<Array<AtlasDecodeResult | null> | null> => {
+      try {
+        return await fn(fresh);
+      } catch {
+        return null;
+      }
+    })();
+    for (const it of fresh) {
+      const done = gate.then(() => undefined).finally(() => _inflight.delete(it.data));
+      _inflight.set(it.data, done);
+    }
+    results = await gate;
   }
+
+  if (results) {
+    for (let i = 0; i < fresh.length; i++) {
+      const r = results[i];
+      if (!r || !r.rgba) continue;
+      const data = fresh[i]!.data;
+      _decoded.set(data, { rgba: r.rgba, topDown: r.topDown });
+      _refs.set(data, (_refs.get(data) ?? 0) + 1);
+      granted.add(data);
+      hit++;
+    }
+  }
+
+  // 等别人解完再取结果（失败就当没解，回主线程）
+  for (const w of waits) {
+    try {
+      await w.p;
+    } catch {
+      /* 别人的失败不牵连我们 */
+    }
+    if (_decoded.has(w.data)) {
+      _refs.set(w.data, (_refs.get(w.data) ?? 0) + 1);
+      granted.add(w.data);
+      hit++;
+    }
+  }
+
   return hit;
 }
 
@@ -118,11 +168,19 @@ export async function predecodeAtlases(items: AtlasDecodeItem[]): Promise<number
  * 若不显式释放，WeakMap 会一直钉住 4~8 倍体积的解码后 RGBA 像素。
  */
 export function releasePredecodedAtlases(items: ReadonlyArray<{ data?: Uint8Array | null }>): void {
+  // 只扣**这一轮 predecode 真正拿到引用**的缓冲。
+  // 旧实现无条件对 items 里的每个缓冲减一：调用方的 `finally` 一定会走，
+  // 于是「predecode 失败 / Worker 抛错 / 结果为 null」的那些缓冲也被减了一次 ——
+  // 减掉的是**别人**（另一块瓦片）刚加的引用，别人的缓存被提前驱逐，
+  // 紧接着它又去主线程重解一遍（优化静默失效）。
+  const granted = _granted.get(items);
+  _granted.delete(items);
   const seen = new Set<Uint8Array>();
   for (const it of items) {
     const data = it.data;
     if (!data || seen.has(data)) continue;
     seen.add(data);
+    if (granted && !granted.has(data)) continue;
     const ref = (_refs.get(data) ?? 0) - 1;
     if (ref <= 0) {
       _refs.delete(data);
@@ -142,4 +200,5 @@ export function takePredecodedAtlas(data: Uint8Array): DecodedAtlasImage | undef
 export function resetAtlasDecodeCache(): void {
   _decoded = new WeakMap();
   _refs = new WeakMap();
+  _inflight.clear();
 }

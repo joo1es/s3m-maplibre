@@ -121,13 +121,21 @@ async function applyMaxSize(
     const scale = maxSize / longest;
     const w = Math.max(1, Math.round(data.width * scale));
     const h = Math.max(1, Math.round(data.height * scale));
-    const resized = await createImageBitmap(data.bitmap, {
-      resizeWidth: w,
-      resizeHeight: h,
-      resizeQuality: 'high',
-    });
-    (data.bitmap as ImageBitmap & { close?: () => void }).close?.();
-    return { ...data, width: w, height: h, bitmap: resized };
+    try {
+      const resized = await createImageBitmap(data.bitmap, {
+        resizeWidth: w,
+        resizeHeight: h,
+        resizeQuality: 'high',
+      });
+      (data.bitmap as ImageBitmap & { close?: () => void }).close?.();
+      return { ...data, width: w, height: h, bitmap: resized };
+    } catch {
+      // 缩放失败也必须关掉旧 bitmap：ImageBitmap 不受 GC 管（解码后的像素在
+      // 浏览器进程里），漏一个就是几十 MB 一直占着。缩放失败就原样返回，
+      // 调用方照旧能用（只是没缩到目标尺寸）。
+      (data.bitmap as ImageBitmap & { close?: () => void }).close?.();
+      return { ...data, bitmap: null };
+    }
   }
 
   let rgba = data.rgba;
@@ -304,6 +312,13 @@ async function decodeTextureDataRaw(
   if (!isSaneImageSize(tex.width, tex.height)) {
     return { ...empty, kind: 'unsupported(oversize)' };
   }
+  // data 也要判空：下面的 `compressible(tex.data, …)` 直接读 `.byteLength`，
+  // `new Blob([tex.data])` / `decodeDXT({...tex})` 也都假定它存在。
+  // 解析层允许「这条记录只有头没有数据」（丢弃尺寸异常那条时会走到），
+  // 少了这道守卫就是一句 TypeError 把整块瓦片带崩。
+  if (!tex.data || tex.data.byteLength === 0) {
+    return { ...empty, kind: 'empty-data', width: tex.width, height: tex.height };
+  }
 
   const kind = resolveTextureKind(tex.compressType ?? 0, tex.pixelFormat);
 
@@ -388,9 +403,24 @@ async function decodeTextureDataRaw(
   }
 
   if (kind === 'webp') {
-    const blob = new Blob([tex.data as BlobPart], { type: 'image/webp' });
-    const bitmap = await createImageBitmap(blob);
-    return { kind, width: bitmap.width, height: bitmap.height, rgba: null, bitmap, hasAlpha: true };
+    try {
+      const blob = new Blob([tex.data as BlobPart], { type: 'image/webp' });
+      // flipY 必须在这里翻：DXT / raw 两条分支都按 `tex.flipY` 翻行，
+      // 只有 WebP 一直原样交上去 —— 同一份数据换个压缩方式就上下镜像。
+      const bitmap = await createImageBitmap(blob, {
+        imageOrientation: tex.flipY ? 'flipY' : 'none',
+      });
+      return { kind, width: bitmap.width, height: bitmap.height, rgba: null, bitmap, hasAlpha: true };
+    } catch (e) {
+      // 一张坏掉的 webp 不该带崩整块瓦片（跟 crn 分支同样处理）
+      return {
+        ...empty,
+        kind: 'webp(failed)',
+        width: tex.width,
+        height: tex.height,
+        error: String((e as Error | null)?.message ?? e),
+      };
+    }
   }
 
   if (kind === 'raw') {

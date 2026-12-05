@@ -73,7 +73,15 @@ let decoderPromise: Promise<DracoModule> | null = null;
  */
 export function loadDracoDecoder(): Promise<DracoModule> {
   if (!decoderPromise) {
-    decoderPromise = import('../vendor/draco_decoder.module.js').then((mod) => mod.default());
+    decoderPromise = import('../vendor/draco_decoder.module.js')
+      .then((mod) => mod.default())
+      .catch((e) => {
+        // 失败必须清掉缓存：否则一次网络抖动（wasm 模块加载失败）之后，
+        // 同一个 rejected Promise 会被后续每一块 Draco 瓦片复用 —— 整层永久报同一个错，
+        // 刷新页面才恢复。
+        decoderPromise = null;
+        throw e;
+      });
   }
   return decoderPromise;
 }
@@ -104,45 +112,52 @@ function readAttribute(
 ): Float32Array | Uint8Array | Uint16Array | Uint32Array | null {
   const comps = Math.max(1, attr.num_components());
   const n = geometry.num_points() * comps;
-  let src: DracoScalarArray;
-  let out: Float32Array | Uint8Array | Uint16Array | Uint32Array;
-  let ok: boolean;
+  // `n` 是乘出来的：num_points 有 MAX_POINTS 兜底，但 comps 没有上限（畸形头可以是 1000）。
+  // 分配前先拦一道，否则 `new Float32Array(n)` 直接抛 RangeError。
+  if (!Number.isInteger(n) || n < 0 || n > MAX_POINTS * 4) return null;
 
-  switch (attr.data_type()) {
-    case DT_FLOAT32:
-      src = new draco.DracoFloat32Array();
-      ok = decoder.GetAttributeFloatForAllPoints(geometry, attr, src as never);
-      out = new Float32Array(n);
-      break;
-    case DT_UINT8:
-      src = new draco.DracoUInt8Array();
-      ok = decoder.GetAttributeUInt8ForAllPoints(geometry, attr, src as never);
-      out = new Uint8Array(n);
-      break;
-    case DT_UINT16:
-      src = new draco.DracoUInt16Array();
-      ok = decoder.GetAttributeUInt16ForAllPoints(geometry, attr, src as never);
-      out = new Uint16Array(n);
-      break;
-    case DT_UINT32:
-      src = new draco.DracoUInt32Array();
-      ok = decoder.GetAttributeUInt32ForAllPoints(geometry, attr, src as never);
-      out = new Uint32Array(n);
-      break;
-    default:
-      // int8/int16/int32/float64：真实点云里没见过，对应取值接口也存在，需要时按上补一行即可
-      return null;
-  }
+  let src: DracoScalarArray | null = null;
+  try {
+    let out: Float32Array | Uint8Array | Uint16Array | Uint32Array;
+    let ok: boolean;
 
-  if (!ok) {
-    draco.destroy(src);
-    return null;
+    switch (attr.data_type()) {
+      case DT_FLOAT32:
+        src = new draco.DracoFloat32Array();
+        ok = decoder.GetAttributeFloatForAllPoints(geometry, attr, src as never);
+        out = new Float32Array(n);
+        break;
+      case DT_UINT8:
+        src = new draco.DracoUInt8Array();
+        ok = decoder.GetAttributeUInt8ForAllPoints(geometry, attr, src as never);
+        out = new Uint8Array(n);
+        break;
+      case DT_UINT16:
+        src = new draco.DracoUInt16Array();
+        ok = decoder.GetAttributeUInt16ForAllPoints(geometry, attr, src as never);
+        out = new Uint16Array(n);
+        break;
+      case DT_UINT32:
+        src = new draco.DracoUInt32Array();
+        ok = decoder.GetAttributeUInt32ForAllPoints(geometry, attr, src as never);
+        out = new Uint32Array(n);
+        break;
+      default:
+        // int8/int16/int32/float64：真实点云里没见过，对应取值接口也存在，需要时按上补一行即可
+        return null;
+    }
+
+    if (!ok) return null;
+    const size = Math.min(src.size(), n);
+    for (let i = 0; i < size; i++) out[i] = src.GetValue(i);
+    return out;
+  } finally {
+    // Draco*Array 是 new 出来的，占 wasm 堆；不解引用会一直涨。
+    // 放 finally：分配 out 抛错、或读取中途抛错时也要释放（以前这两条路径都漏了）。
+    if (src) {
+      try { draco.destroy(src); } catch { /* 某些构建没有 destroy */ }
+    }
   }
-  const size = Math.min(src.size(), n);
-  for (let i = 0; i < size; i++) out[i] = src.GetValue(i);
-  // Draco*Array 是 new 出来的，占 wasm 堆；不解引用会一直涨
-  draco.destroy(src);
-  return out;
 }
 
 /** 抽取前 3 分量打包成紧密 Float32Array（draco 偶尔按 >3 分量存位置/法线/尺度） */
@@ -449,6 +464,11 @@ function decodeDracoMesh(
     throw new Error(`[s3m] Draco mesh 顶点数异常：${numPoints}`);
   }
   const numFaces = mesh.num_faces();
+  // 面数也要有上限：`new Uint16Array(numFaces * 3)` 之前必须拦住，否则畸形流
+  // 会一次性要几 GB（页面 OOM，而不是干净地报「这包坏了」）。
+  if (!Number.isInteger(numFaces) || numFaces < 0 || numFaces > MAX_POINTS) {
+    throw new Error(`[s3m] Draco mesh 面数异常：${numFaces}`);
+  }
 
   if (numPoints === 0 || numFaces === 0) {
     vp.verticesCount = 0;

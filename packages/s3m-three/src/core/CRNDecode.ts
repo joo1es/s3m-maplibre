@@ -9,6 +9,7 @@
  * 这里只做一件事：把 S3M 的裸块交给 wasm，拿回 DXT 字节，再交回现有的 DXT 解码链路。
  */
 import type { CrunchModule } from '../vendor/crunch_decoder.module.js';
+import { describeImageSize, isSaneImageSize } from './imageLimits.js';
 
 export interface CRNResult {
   width: number;
@@ -40,17 +41,37 @@ async function getCrunch(): Promise<CrunchModule> {
       const mod = await import('../vendor/crunch_decoder.module.js');
       const m = mod.default;
       if (!isReady(m)) {
-        await new Promise<void>((resolve) => {
-          m.onRuntimeInitialized = () => resolve();
+        await new Promise<void>((resolve, reject) => {
+          // `onRuntimeInitialized` 是**一次性**回调：wasm 实例化失败时它永远不会被调用，
+          // 旧实现只靠 8ms 轮询兜底，于是这条链会每 8ms 醒一次、永远不结束
+          // （既不 resolve 也不 reject —— 拿不到模块的所有 CRN 纹理请求全部挂死，
+          // 定时器还在持续空转）。给一个上限，超时就 reject。
+          const deadline = Date.now() + 15000;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const settle = (fn: () => void): void => {
+            if (timer !== null) clearTimeout(timer);
+            timer = null;
+            m.onRuntimeInitialized = undefined as unknown as () => void;
+            fn();
+          };
+          m.onRuntimeInitialized = () => settle(resolve);
           const tick = (): void => {
-            if (isReady(m)) resolve();
-            else setTimeout(tick, 8);
+            if (isReady(m)) return settle(resolve);
+            if (Date.now() > deadline) {
+              return settle(() => reject(new Error('[s3m] crunch wasm 初始化超时（15s）')));
+            }
+            timer = setTimeout(tick, 8);
           };
           tick();
         });
       }
       return m;
-    })();
+    })().catch((e) => {
+      // 失败不缓存：否则同一个 rejected Promise 会被后续每张 CRN 纹理复用，
+      // 一次加载抖动之后整层永久失败，只能刷新页面。
+      modulePromise = null;
+      throw e;
+    });
   }
   return modulePromise;
 }
@@ -105,6 +126,12 @@ export async function transcodeCRN(
     const levels = crunch._crn_get_levels(srcPtr, srcSize);
     if (!(width > 0) || !(height > 0)) {
       throw new Error(`[s3m] CRN 尺寸异常：${width}×${height}`);
+    }
+    // 头里的宽高同样要过 sane 检查：`_crn_get_width` 读的是数据里的字段，
+    // 错位时能读出 4e9，`dstSize` 跟着变成几十 GB —— `_malloc` 失败还算幸运，
+    // 但更常见的是直接把这个数字交给下游 `new Uint8Array(w*h*4)`。
+    if (!isSaneImageSize(width, height)) {
+      throw new Error(`[s3m] CRN 尺寸超出上限：${describeImageSize(width, height)}`);
     }
     if (expected && (width !== expected.width || height !== expected.height)) {
       throw new Error(

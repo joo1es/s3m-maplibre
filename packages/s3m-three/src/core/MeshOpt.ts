@@ -47,12 +47,19 @@ let decoderPromise: Promise<MeshoptDecoder> | null = null;
  */
 export function loadMeshoptDecoder(): Promise<MeshoptDecoder> {
   if (!decoderPromise) {
-    decoderPromise = import('../vendor/meshopt_decoder.module.js').then(async (mod) => {
-      const decoder = mod.default;
-      if (!decoder?.supported) throw new Error('[s3m] 当前环境不支持 WebAssembly，无法解码 MeshOpt 几何');
-      await decoder.ready;
-      return decoder;
-    });
+    decoderPromise = import('../vendor/meshopt_decoder.module.js')
+      .then(async (mod) => {
+        const decoder = mod.default;
+        if (!decoder?.supported) throw new Error('[s3m] 当前环境不支持 WebAssembly，无法解码 MeshOpt 几何');
+        await decoder.ready;
+        return decoder;
+      })
+      .catch((e) => {
+        // 失败必须清缓存：否则同一个 rejected Promise 会被后续每一块瓦片复用，
+        // 一次加载抖动之后整层永久报同一个错（只能刷新页面）。
+        decoderPromise = null;
+        throw e;
+      });
   }
   return decoderPromise;
 }
@@ -206,10 +213,18 @@ function offsetIndices(packs: IndexPackage[], base: number): void {
   for (const pack of packs) {
     const buf = pack.indices;
     if (!buf || pack.indexCount <= 0 || buf.byteLength < pack.indexCount * 4) continue;
-    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    // **不能原地改**：未压缩索引那段是 `r.bytes(size * 4)`，也就是调用方那块
+    // ArrayBuffer 上的一个 subarray 视图。原地加基数会把宿主手里的源数据一起改掉 ——
+    // 同一份 buffer 被二次解析（或 worker 里 tile 与 geometry 两条路都读它）时，
+    // 索引已经是「加过基数」的值，再加一次就整体越界。
+    // 只在它确实是一块独立缓冲时才原地写，否则先拷一份。
+    const owned = buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength;
+    const view = owned ? buf : buf.slice();
+    const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
     for (let i = 0; i < pack.indexCount; i++) {
       dv.setUint32(i * 4, dv.getUint32(i * 4, true) + base, true);
     }
+    if (!owned) pack.indices = view;
   }
 }
 

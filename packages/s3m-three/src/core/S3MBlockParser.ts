@@ -209,11 +209,15 @@ function parseBlockTextures(r: BinaryReader): Record<string, S3MBlockTexture> {
       });
     }
 
+    // 0×0 的图集不进表：拼图 / mip / 上传都会拿宽高做除数或循环上界，
+    // 一张 0 尺寸的贴图能让整块瓦片的图集产出变成全空（不是「少一张」）。
+    if (!saneTexSize || width <= 0 || height <= 0) continue;
+
     out[id] = {
       id,
       level,
-      width: saneTexSize ? width : 0,
-      height: saneTexSize ? height : 0,
+      width,
+      height,
       compressType,
       pixelFormat,
       data,
@@ -938,11 +942,14 @@ export async function parseS3MBlockGroups(
     }
 
     const version = Number(r.f32().toFixed(2));
-    const compressedType = version >= 3 ? r.u32() : 0;
+    // v3 起多了压缩类型字段：0 = **未压缩**，非 0 = deflate。旧版本没有这个字段，
+    // 一律按压缩处理（记 -1 作区分）—— 否则 v1/v2 会把压缩体原样当数据读，整组乱码。
+    const compressedType = version >= 3 ? r.u32() : -1;
     const unzipSize = r.u32();
     const zipSize = r.u32();
-    const raw = await inflate(r.bytesCopy(zipSize));
-    if (raw.length !== unzipSize) {
+    const body = r.bytesCopy(zipSize);
+    const raw = compressedType === 0 ? body : await inflate(body);
+    if (compressedType !== 0 && raw.length !== unzipSize) {
       throw new Error(`[s3m] S3MBLOCK 解压长度不符：声明 ${unzipSize}，实际 ${raw.length}`);
     }
 

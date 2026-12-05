@@ -441,8 +441,10 @@ export async function parseSkeletonEntries(
         r.offset = entryEnd - OBB_V3_SIZE;
         obb = readV3BoundingBox(r);
         r.offset = entryEnd;
-      } else {
-        // 没有可用的 streamSize（S3MBLOCK 内层、或末条越界），只能按启发式读
+      } else if (r.offset + OBB_V3_SIZE <= r.view.byteLength) {
+        // 没有可用的 streamSize（S3MBLOCK 内层、或末条越界），只能按启发式读。
+        // 但必须先确认**整块 96 字节都在**：`BinaryReader` 越界会抛（这是有意的边界
+        // 防御），末条记录被截断时这里会直接把整块瓦片解析带崩，而不是「少一个 OBB」。
         obb = readV3BoundingBox(r);
       }
     }
@@ -492,22 +494,35 @@ function parseTextures(r: BinaryReader): Record<string, S3MTexture> {
     const code = r.string();
     r.align4(start);
 
+    // 循环必须严格限定在 `streamSize` 之内：`count` 是 u32 直读，数据错位时
+    // 可能是 4e9，继续读下去会把后面的段（骨架 / 几何）当成纹理头一路解析。
+    if (r.offset + 24 > end) {
+      dropped.push(`…记录被流尾截断（第 ${i}/${count} 条）`);
+      break;
+    }
+
     const level = r.u32();
     const width = r.u32();
     const height = r.u32();
     const compressType = r.u32();
     const dataSize = r.u32();
     const pixelFormat = r.u32();
-    // data 必须先读掉：流位置要走到下一条记录，校验放在后面
-    const data = r.bytesCopy(dataSize);
+    // 先**校验再拷贝**：旧实现无条件 `bytesCopy(dataSize)`，一个畸形长度就
+    // 直接 new 出 4GB 的 Uint8Array（页面 OOM，而不是干净地丢掉这条记录）。
+    if (dataSize < 0 || r.offset + dataSize > end) {
+      dropped.push(`${code || '?'} dataSize=${dataSize} 越过纹理流尾`);
+      break;
+    }
 
     // 宽高是 u32 直读、没有校验。数据错位时这里是 4e9 这种值，下游
     // new Uint8Array(w*h*4) 会抛 RangeError 把**整页**拖崩（且报错和真 OOM
     // 无法区分）。丢掉这一条，代价只是这块瓦片少一张贴图。
     if (!isSaneImageSize(width, height)) {
       dropped.push(`${code || '?'} ${describeImageSize(width, height)}`);
+      r.skip(dataSize); // 跳过数据，保持流位置正确（否则下一条从图中间开始）
       continue;
     }
+    const data = r.bytesCopy(dataSize);
 
     textures[code] = { code, level, width, height, compressType, pixelFormat, data };
   }

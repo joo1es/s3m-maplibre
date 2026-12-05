@@ -76,6 +76,19 @@ export interface SplatScreenAxes {
  * 调用方用 `clip.xy += (position.x*A + position.y*B) * clip.w` 出顶点。
  */
 export function splatScreenAxes(o: SplatScreenAxesOptions): SplatScreenAxes | null {
+  // 视口退化（0 宽 / 0 高 / 非有限）时直接剔除。
+  // 后面 `lpx = 2 * LOW_PASS / viewportWidth` 会变成 Infinity / NaN，
+  // 于是 d00 / 特征值 / 半轴全是 NaN，而剔除判据 `ca < cullPixels` 对 NaN 恒为 false ——
+  // NaN 的轴一路传到 GPU，整片泼溅渲染成随机三角面（视口还没布局完的那一帧最常见）。
+  if (
+    !Number.isFinite(o.viewportWidth) ||
+    !Number.isFinite(o.viewportHeight) ||
+    o.viewportWidth <= 0 ||
+    o.viewportHeight <= 0
+  ) {
+    return null;
+  }
+
   const p = o.projection.elements; // 列主序
   const cx = o.center[0]!, cy = o.center[1]!, cz = o.center[2]!;
 
