@@ -18,7 +18,14 @@
 import { splatLodDecision } from '../core/SplatLod.js';
 import type { TileNode, TileVisibilityTest } from './types.js';
 
-const EMPTY_CHILD_URLS: readonly string[] = [];
+/**
+ * 叶子瓦片共用的空数组。
+ *
+ * 必须冻住：`getNodeChildUrls` 会把它**挂到节点上**（`node.childUrls = list`），
+ * 之后任何一处 `node.childUrls.push(...)` 都会改到这份全局共享的数组，
+ * 于是「所有叶子瓦片」一起多出一批子瓦 URL —— 而且再也删不掉。
+ */
+const EMPTY_CHILD_URLS: readonly string[] = Object.freeze([]) as unknown as readonly string[];
 
 /**
  * 数据集绘制顺序的步长。
@@ -77,7 +84,13 @@ export interface TileVisibilityHost {
   /** 当前帧号 */
   frame(): number;
   /** 把子瓦排进加载队列（带上父瓦 URL，供淘汰后补洞） */
-  enqueue(url: string | null, parentUrl?: string): void;
+  /**
+   * 入队一个瓦片。**必须返回是否真的进了队列**：调用方用它算「本帧配额」与
+   * `hasChanges`。已在队列里 / 处于失败退避期 / 被硬上限挡住时都返回 false，
+   * 旧实现返回 void，调用方一律当成「入队成功」—— 已排队的子瓦每帧都白吃一份
+   * 配额，还把 `hasChanges` 钉成 true，宿主于是每帧都重绘（空转）。
+   */
+  enqueue(url: string | null, parentUrl?: string): boolean;
   /** 显示职责已分配完毕，此刻才允许裁预算 */
   trimBudget(): boolean;
 }
@@ -126,6 +139,15 @@ export interface TileVisibilityOptions {
 export class TileVisibility {
   /** 内部 Set/Map 容器复用，避免每帧 update 产生大量短命对象引起 GC 抖动（Issue #31） */
   private readonly _visited = new Set<string>();
+  /**
+   * 本次 update 里「只因为祖先分支被收起 / 被视锥裁掉」而隐藏的瓦片。
+   *
+   * 可见性图是 DAG：同一个子瓦可能既挂在被裁掉的父瓦下，也挂在可见父瓦下。
+   * 前者先访问时会把子瓦标记成 visited 并隐藏；后者再访问时被 `visited` 挡掉，
+   * 于是这块瓦**永远画不出来**（表现为转到某个角度时一片空洞，且不会自愈）。
+   * 记下这一类，让可见分支可以重新判一次。
+   */
+  private readonly _culledOnly = new Set<string>();
   private readonly _roots = new Set<string>();
   private readonly _nextPrimary = new Set<string>();
   private readonly _nextFallback = new Set<string>();
@@ -285,9 +307,11 @@ export class TileVisibility {
           if (enqueuedThisFrame >= maxEnqueue) break;
           const childUrl = childUrls[i]!;
           if (!this.host.failed.has(childUrl) && !this.host.nodes.has(childUrl) && !this.host.pending.has(childUrl)) {
-            this.host.enqueue(childUrl, node.url);
-            hasChanges = true;
-            enqueuedThisFrame++;
+            // 只有**真的**进队列才算一次配额、才算状态变化（见接口注释）
+            if (this.host.enqueue(childUrl, node.url)) {
+              hasChanges = true;
+              enqueuedThisFrame++;
+            }
           }
         }
       }
@@ -295,6 +319,7 @@ export class TileVisibility {
 
     // 树状递归更新所有瓦片的可见性（确保每个位置只渲染一层最适合的 LOD，避免父子瓦片重叠 Z-fighting）
     this._visited.clear();
+    this._culledOnly.clear();
     // 根集合 = 配置里的入口瓦片 + 所有「父瓦已不在档」的瓦片。
     // 后者必须有：淘汰掉一块中间层瓦片后，它下面的子孙会瞬间变成"无父"状态，
     // 如果只按 rootUrls 走，它们全部不可达，会被下面那条防御规则一起隐藏 ——
@@ -340,9 +365,14 @@ export class TileVisibility {
           node.group.visible = false;
           hasChanges = true;
         }
-        if (this.host.lodTransition() === 'incremental' && this.host.fallbackNodes.has(url)) {
-          this.restorePolygonOffset(node);
-        }
+        // 不能先查 `fallbackNodes` 再还原：`updateIncremental` 末尾已经把那张表
+        // **整批换成这一帧的结果**，上一帧是 fallback、这一帧游离（容器不再被遍历）
+        // 的瓦片在表里根本查不到 —— polygonOffset 就永久留在材质上（所有面一起
+        // 往深/浅偏，Z-fighting 反过来），等它重新变 primary 时也没人清。
+        // `restorePolygonOffset` 自身幂等（没有 `_fallbackOffsetKey` 就直接返回）。
+        if (this.host.lodTransition() === 'incremental' && this.restorePolygonOffset(node)) hasChanges = true;
+        // 隐藏了还留在「主显示集合」里，预算淘汰会把它当成不可踢的（占着名额）
+        this.host.primaryNodes.delete(url);
       }
     }
 
@@ -364,7 +394,35 @@ export class TileVisibility {
     }
     // 视锥剔除生效时允许空场：镜头转开就是要什么都不画，此时点亮会被上面的剔除抵消。
     if (!anyVisible && this.host.nodes.size > 0 && !this._visibleCull) {
-      for (const node of this.host.nodes.values()) {
+      // 必须**从最深的开始**点亮。Map 的插入序通常是「父在前、子在后」：按那个顺序
+      // 走，父刚被点亮、子还看不见 → 子的 covered 判定为假 → 子也点亮，最后所有
+      // LOD 层级同时可见（严重 Z-fighting、整片块状闪烁）。深→浅时先点亮叶子，
+      // 父级走到时看到「已有可见子瓦接管」就停手，每个位置只留一层。
+      const pending: TileNode[] = [];
+      for (const node of this.host.nodes.values()) if (!node.group.visible) pending.push(node);
+      // 深度用父链现算并缓存（`_nodeDepths` 只有 incremental 那条路才填）
+      const depthCache = new Map<string, number>();
+      const depthOf = (n: TileNode): number => {
+        const hit = depthCache.get(n.url);
+        if (hit !== undefined) return hit;
+        let d = 0;
+        let cur: TileNode | undefined = n;
+        const seen = new Set<string>();
+        while (cur && d < 64 && !seen.has(cur.url)) {
+          seen.add(cur.url);
+          const p = cur.parentUrl ?? this.host.parentOf.get(cur.url);
+          if (!p) break;
+          const pn = this.host.nodes.get(p);
+          if (!pn) break;
+          cur = pn;
+          d++;
+        }
+        depthCache.set(n.url, d);
+        return d;
+      };
+      pending.sort((a, b) => depthOf(b) - depthOf(a));
+      for (const node of pending) {
+        if (node.group.visible) continue;
         const childUrls = getNodeChildUrls(node);
         let covered = false;
         for (let i = 0; i < childUrls.length; i++) {
@@ -374,8 +432,22 @@ export class TileVisibility {
             break;
           }
         }
+        if (!covered) {
+          // 祖先已经在画这块地（DAG 里子瓦先被点亮过）→ 不用自己再画一遍
+          let pUrl = node.parentUrl ?? this.host.parentOf.get(node.url);
+          for (let guard = 0; pUrl && guard < 64; guard++) {
+            const pn = this.host.nodes.get(pUrl);
+            if (!pn) break;
+            if (pn.group.visible) {
+              covered = true;
+              break;
+            }
+            pUrl = pn.parentUrl ?? this.host.parentOf.get(pn.url);
+          }
+        }
         if (!covered && !node.group.visible) {
           node.group.visible = true;
+          this.host.primaryNodes.add(node.url);
           hasChanges = true;
         }
       }
@@ -395,7 +467,12 @@ export class TileVisibility {
     // 必须挡住重复访问：可见性图不是严格的树 —— 同一个子瓦可能被多个父瓦引用（不同 LOD 源
     // 指向同一份数据）、淘汰后重挂父级也可能临时造出交叉引用。没有这道守卫，
     // 递归会指数级展开甚至成环，直接 RangeError: Maximum call stack size exceeded。
-    if (visited.has(url)) return false;
+    if (visited.has(url)) {
+      // 例外：上一次是因「祖先分支收起 / 视锥裁剪」被隐藏的，这次是被可见父瓦访问到
+      // （DAG 里的共享子瓦）。这不是真正的可见性结论，卸掉标记再算一次。
+      if (!parentInBranch || !this._culledOnly.has(url)) return false;
+      this._culledOnly.delete(url);
+    }
     visited.add(url);
 
     let changed = false;
@@ -407,6 +484,8 @@ export class TileVisibility {
         node.group.visible = false;
         changed = true;
       }
+      // 记成「非结论性隐藏」：别的可见父瓦还可以来接管它
+      this._culledOnly.add(url);
       for (let i = 0; i < childUrls.length; i++) {
         if (this.updateVisibility(childUrls[i]!, false, visited)) changed = true;
       }

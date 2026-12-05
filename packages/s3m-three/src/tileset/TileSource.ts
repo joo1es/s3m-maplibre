@@ -123,7 +123,7 @@ export class TileSource {
       // 其余状态码（5xx、429、401 过期刷新后的重试）仍按瞬时故障走退避。
       throw res.status === 404 || res.status === 410 ? new MissingTileError(message) : new Error(message);
     }
-    const ctype = res.headers.get('content-type') || '';
+    const ctype = (res.headers.get('content-type') || '').toLowerCase();
     if (ctype.includes('text/html')) {
       throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
     }

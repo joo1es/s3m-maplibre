@@ -94,6 +94,7 @@ const VIEWER_METHODS = [
   'getAllMeshes', 'flushOverrides', '_applyOverridesToMesh',
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
   'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setAnisotropyCap', 'setMaxTextureSize',
+  'setCalmWhileInteracting',
   'getBounds',
 ] as const;
 
@@ -107,7 +108,7 @@ const VIEWER_READONLY_PROPS = [
   'datasets', 'attributeQuery', 'fps', 'stats',
 ] as const;
 
-const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor'] as const;
+const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor', 'calmWhileInteracting'] as const;
 
 
 export class S3MLayer extends HostRenderer {
@@ -202,7 +203,12 @@ export class S3MLayer extends HostRenderer {
   };
 
   /** 相机事件：只用来驱动 cameraMoving（程序飞行也要降预算），不再参与 interacting 判定 */
-  private readonly _onCameraActivity = (): void => { this._releaseWhenIdle(); };
+  private readonly _onCameraActivity = (): void => {
+    // 当帧就置位。旧实现只排一个 120ms 后的轮询，手势**开头**那两帧仍按全量提交 ——
+    // 而那两帧恰恰是最卡的（新瓦片进场景 + program 首编译）。
+    this.viewer.setCameraMoving(true);
+    this._releaseWhenIdle();
+  };
 
   /** 轮询式收尾：没有新输入、且宿主相机也不在动时才清状态 */
   private _releaseWhenIdle(): void {
@@ -469,8 +475,16 @@ export class S3MLayer extends HostRenderer {
     if (typeof transform._fov === 'number' && Number.isFinite(transform._fov)) {
       return transform._fov;
     }
-    if (typeof transform.getFov === 'function' || typeof (this.map as any)?.getFov === 'function') {
-      const fovDeg = typeof transform.getFov === 'function' ? transform.getFov() : transform.fov;
+    const mapObj = this.map as unknown as { getFov?: () => number } | null;
+    if (typeof transform.getFov === 'function' || typeof mapObj?.getFov === 'function') {
+      // 旧写法在「只有 map.getFov、没有 transform.getFov」时去读 `transform.fov` ——
+      // 那个字段不存在，于是恒返回 undefined，静默退回默认 60°，真实 fov 被完全忽略。
+      const fovDeg =
+        typeof transform.getFov === 'function'
+          ? transform.getFov()
+          : typeof mapObj?.getFov === 'function'
+            ? mapObj.getFov()
+            : transform.fov;
       if (typeof fovDeg === 'number' && Number.isFinite(fovDeg) && fovDeg > 0) {
         return (fovDeg * Math.PI) / 180;
       }
@@ -578,7 +592,7 @@ export class S3MLayer extends HostRenderer {
     this.driveFrame({
       mvp: mvpMat.elements,
       cameraEnu: camEnu,
-      fovRad: this._frameFov(arg),
+      fovRad: this._frameFov(inputArg ?? arg),
       canvasHeight: canvas.height,
     });
   }
@@ -604,10 +618,32 @@ export class S3MLayer extends HostRenderer {
    * 必须量四个角点再做单应反解。无 transform 时与历史实现逐像素一致。
    */
   pickFromEvent(e: MapMouseEventLike | MouseEvent): PickResult | null {
+    // 上下文丢失期间 renderer 已经失效，拾取会对着作废的 GL 对象渲染 —— 直接不响应
+    if (this._contextLost) return null;
     const canvas = this.map?.getCanvas();
     if (!canvas) return null;
-    const oe = (e as MapMouseEventLike).originalEvent ?? (e as MouseEvent);
-    const p = canvasPointFromClient(canvas, oe.clientX, oe.clientY);
+    const ev = e as MapMouseEventLike & {
+      point?: { x: number; y: number };
+      originalEvent?: MouseEvent & { touches?: TouchList; changedTouches?: TouchList };
+    };
+    // 宿主若已经给了 canvas 坐标（MapLibre 的事件对象带 `point`），直接用，
+    // 不必再从 clientX/clientY 反算 —— 移动端 `TouchEvent` 上根本没有 clientX。
+    const pt = ev.point;
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      return this.viewer.pick(pt.x, pt.y);
+    }
+    const oe = (ev.originalEvent ?? (e as MouseEvent)) as MouseEvent & {
+      touches?: TouchList;
+      changedTouches?: TouchList;
+    };
+    // 触摸事件：坐标在 touches / changedTouches[0] 上；旧实现读 `oe.clientX` 得到
+    // undefined → NaN，一路传进拾取器后被越界判定放行，点哪都拾不中（或随机命中）。
+    const touch = oe.touches?.[0] ?? oe.changedTouches?.[0];
+    const cx = touch ? touch.clientX : oe.clientX;
+    const cy = touch ? touch.clientY : oe.clientY;
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+    const p = canvasPointFromClient(canvas, cx, cy);
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
     return this.viewer.pick(p.x, p.y);
   }
 

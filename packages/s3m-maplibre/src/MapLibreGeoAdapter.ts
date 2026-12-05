@@ -65,11 +65,24 @@ export function extractWorldCoordinateHelper(map: unknown): WorldCoordinateHelpe
   const m = map as Partial<MapLike> | null | undefined;
   const transform = m?._camera?.transform ?? m?.transform;
 
+  // `map.getProjection()` 在 style 尚未就绪时（图层 onAdd 早于 style.load）会
+  // 直接抛 TypeError（内部读 `this.style.projection`）。这里只是「试着找一下更强的
+  // 投影描述」，拿不到就走墨卡托回退，绝不能把异常抛给调用方。
+  let fromGetProjection: unknown = null;
+  if (typeof m?.getProjection === 'function') {
+    try {
+      fromGetProjection =
+        (m.getProjection() as { worldCoordinateHelper?: unknown } | null)?.worldCoordinateHelper ?? null;
+    } catch {
+      fromGetProjection = null;
+    }
+  }
+
   const helper = (
     transform?.worldCoordinateHelper ??
     transform?.projection?.worldCoordinateHelper ??
     m?.style?.projection?.worldCoordinateHelper ??
-    (typeof m?.getProjection === 'function' ? (m.getProjection() as any)?.worldCoordinateHelper : null) ??
+    fromGetProjection ??
     null
   ) as WorldCoordinateHelperLike | null;
 
@@ -89,7 +102,9 @@ export function createMapLibreGeoAdapter(map: MapLike | null): GeoAdapter | null
   return {
     worldFromLngLat(lng: number, lat: number, altitude = 0) {
       const coord = helper.worldFromLngLat(lng, lat, altitude);
-      const latRad = (lat * Math.PI) / 180;
+      // 极点钳制：±90° 时 cos 为 0，dLon1m 变 Infinity，差分点直接非法。
+      const latSafe = Math.max(-89.9999, Math.min(89.9999, lat));
+      const latRad = (latSafe * Math.PI) / 180;
       const N = primeVerticalRadius(latRad);
       const M = meridianRadius(latRad);
       const cosLat = Math.max(Math.abs(Math.cos(latRad)), 1e-12);
@@ -114,11 +129,17 @@ export function createMapLibreGeoAdapter(map: MapLike | null): GeoAdapter | null
       // 2. 若未提供 metersPerWorldUnit，通过宿主 worldFromLngLat 差分 1 米反推真实世界单位尺度
       if (sEast === 0 || sNorth === 0) {
         try {
-          const cEast = helper.worldFromLngLat(lng + dLon1m, lat, altitude);
+          // 日界线（±180°）附近要往**界内**差分：东邻点越界后被宿主回绕到另一侧，
+          // 世界坐标差一下子变成「绕地球一圈」（约 4e7 倍），sEast 直接爆掉，
+          // 之后所有瓦片距离全错。1 米的步子东西向等长，取界内那一侧即可。
+          const lngProbe = Math.abs(lng + dLon1m) <= 180 ? lng + dLon1m : lng - dLon1m;
+          const cEast = helper.worldFromLngLat(lngProbe, lat, altitude);
           const de = Math.hypot(cEast.x - coord.x, cEast.y - coord.y);
           if (Number.isFinite(de) && de > 0 && sEast === 0) sEast = de;
 
-          const cNorth = helper.worldFromLngLat(lng, lat + dLat1m, altitude);
+          // 极点同理：超出 ±90° 的纬度是非法输入，退回朝赤道那一侧差分
+          const latProbe = Math.abs(lat + dLat1m) <= 90 ? lat + dLat1m : lat - dLat1m;
+          const cNorth = helper.worldFromLngLat(lng, latProbe, altitude);
           const dn = Math.hypot(cNorth.x - coord.x, cNorth.y - coord.y);
           if (Number.isFinite(dn) && dn > 0 && sNorth === 0) sNorth = dn;
         } catch {
@@ -136,7 +157,9 @@ export function createMapLibreGeoAdapter(map: MapLike | null): GeoAdapter | null
       try {
         const c1 = helper.worldFromLngLat(lng, lat, altitude + 1);
         const dz = Math.abs((c1.z ?? 0) - (coord.z ?? 0));
-        if (dz > 0) sUp = dz;
+        // 必须校验有限性：Infinity > 0 为真，会把 sUp 写成 Infinity，
+        // 之后所有高度（含相机位置）一起变 Infinity/NaN。
+        if (Number.isFinite(dz) && dz > 0) sUp = dz;
       } catch {
         // 保持球面口径
       }

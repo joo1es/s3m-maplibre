@@ -224,10 +224,20 @@ export function canAdoptAtlasWithoutBaseline(
  */
 export function pickAtlasCandidate<T extends { id: string }>(
   recs: readonly T[] | undefined | null,
-  name: string
+  name: string,
+  /**
+   * 名字匹配不上时是否退回第一条。
+   *
+   * 调用方常常要「先按请求名找、再按图集 id 找、最后才退回第一条」——
+   * 如果这里恒兜底 `recs[0]`，第二次调用永远拿不到「没找到」这个信息，
+   * 整个 fallback 链就是个死分支（拿到的一直是第一条，而不是 id 对应的那张）。
+   */
+  fallbackToFirst = true
 ): T | null {
   if (!recs || !recs.length) return null;
   const norm = (s: string) => s.toLowerCase().replace(/\.texblock$/i, '');
   const want = norm(name);
-  return recs.find((r) => norm(r.id) === want) ?? recs[0] ?? null;
+  const hit = recs.find((r) => norm(r.id) === want);
+  if (hit) return hit;
+  return fallbackToFirst ? (recs[0] ?? null) : null;
 }

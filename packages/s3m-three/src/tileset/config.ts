@@ -52,9 +52,23 @@ export function parseConfigText(text: string): Record<string, unknown> {
   if (trimmed.startsWith('<')) {
     const tagVal = (tag: string): string | null => xmlTag(trimmed, tag) || null;
     const num = (tag: string): number => parseFloat(tagVal(tag) ?? '');
-    const posX = num('X') || 0;
-    const posY = num('Y') || 0;
-    const posZ = num('Z') || 0;
+    // `<Position>` 里的 X/Y/Z 是成果原点。旧实现直接在整个文档里找 `<X>`：配置树里
+    // 只要别处也有同名标签（`<Files><BoundingSphere><CenterX>` 不同名，但某些自建
+    // 配置会把 `<X>` 塞进别的块），原点就被静默改掉，整片模型偏移。
+    // 有 `<Position>` 块就只在块内找，找不到再退回全局（保持旧行为）。
+    const posScope = xmlBlock(trimmed, 'Position');
+    const numPos = (tag: string): number => {
+      const scoped = posScope ? xmlTag(posScope, tag) : null;
+      return parseFloat(scoped ?? tagVal(tag) ?? '');
+    };
+    const rawPosX = numPos('X');
+    const rawPosY = numPos('Y');
+    const posX = Number.isFinite(rawPosX) ? rawPosX : 0;
+    const posY = Number.isFinite(rawPosY) ? rawPosY : 0;
+    const posZ = Number.isFinite(numPos('Z')) ? numPos('Z') : 0;
+    // 「原点是 0」是合法的（本初子午线与赤道交点）。旧实现用 `posX && posY` 判存在性，
+    // 0 被当成「没给」—— 正好落在这两条线上的数据反算出的 geoBounds 会整片丢失。
+    const hasPosition = Number.isFinite(rawPosX) && Number.isFinite(rawPosY);
 
     let left = num('Left');
     let right = num('Right');
@@ -65,7 +79,7 @@ export function parseConfigText(text: string): Record<string, unknown> {
     // 不反算的话 geoBounds 为全 0，会同时破坏 fitBounds 与 resolveAnchor。
     if (![left, right, top, bottom].every(Number.isFinite)) {
       const minX = num('MinX'), maxX = num('MaxX'), minY = num('MinY'), maxY = num('MaxY');
-      if ([minX, maxX, minY, maxY].every(Number.isFinite) && posX && posY) {
+      if ([minX, maxX, minY, maxY].every(Number.isFinite) && hasPosition) {
         const kx = METERS_PER_DEG_LON_EQUATOR * Math.cos((posY * Math.PI) / 180);
         if (kx > 1e-6) {
           left = posX + minX / kx;
@@ -121,7 +135,17 @@ export function parseConfigText(text: string): Record<string, unknown> {
       cacheType: tagVal('Type') ?? undefined,
       position: { x: posX, y: posY, z: posZ, units: 'Degree' },
       geoBounds: { left, right, top, bottom },
-      heightRange: Number.isFinite(minH) || Number.isFinite(maxH) ? { min: minH, max: maxH } : undefined,
+      // 单边缺失时用已知的那一边补齐：`{min: 120, max: NaN}` 会被
+      // `computeAlignOffset` 的 `-(min+max)/2` 变成 NaN，整片模型高度变成 NaN
+      // （变换矩阵里出现 NaN 后，这块网格直接被 GPU 丢弃）。单边声明本来就是
+      // 「我只知道一端」，把另一端视作同一值是最小可用的解释。
+      heightRange:
+        Number.isFinite(minH) || Number.isFinite(maxH)
+          ? {
+              min: Number.isFinite(minH) ? minH : maxH,
+              max: Number.isFinite(maxH) ? maxH : minH,
+            }
+          : undefined,
       rootTiles: tiles,
       tiles,
     };
@@ -225,9 +249,11 @@ export function resolveAnchor(config: Record<string, unknown>): Anchor {
 
   if (!okP) return { lon: centerLon ?? 0, lat: centerLat ?? 0, height: 0 };
 
-  // 两种写法都得认：老数据是 position.units，v3.01 起改成了 position.unit
-  const units = raw?.units ?? raw?.unit ?? 'Degree';
-  if (units !== 'Degree') return { lon: p!.x!, lat: p!.y!, height: z };
+  // 两种写法都得认：老数据是 position.units，v3.01 起改成了 position.unit。
+  // 大小写不敏感：`Degree` / `degree` / `DEGREE` 在同一批数据里都出现过，
+  // 旧实现按严格等于比较，后两种会被当成「米」—— 经纬度被原样当米算，位置全错。
+  const units = String(raw?.units ?? raw?.unit ?? 'Degree').trim();
+  if (units.toLowerCase() !== 'degree') return { lon: p!.x!, lat: p!.y!, height: z };
 
   const offLon = centerLon === undefined ? 0 : Math.abs(p!.x! - centerLon);
   const offLat = centerLat === undefined ? 0 : Math.abs(p!.y! - centerLat);
