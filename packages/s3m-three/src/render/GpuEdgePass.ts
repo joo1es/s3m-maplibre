@@ -19,7 +19,7 @@
  */
 import * as THREE from 'three';
 import { supportsFragDepth } from './viewer/gpuCaps.js';
-import { QUAD_VERT, createPostTarget, FullscreenQuad } from './postPass.js';
+import { QUAD_VERT, createPostTarget, FullscreenQuad, normalizePassSize } from './postPass.js';
 
 /** 描边参数（全部来自 style，每帧传一次） */
 export interface GpuEdgeParams {
@@ -163,31 +163,40 @@ export class GpuEdgePass {
     height: number,
     params: GpuEdgeParams
   ): void {
-    if (!this.supported(renderer) || width <= 0 || height <= 0) return;
-    const rt = this.ensureTarget(width, height);
+    // NaN / 小数尺寸会让 ensureTarget 每帧判定「变了」而反复重建 RT（与 MotionBlurPass 同理）
+    const size = normalizePassSize(width, height);
+    if (!this.supported(renderer) || !size) return;
+    const w = size.width;
+    const h = size.height;
+    const rt = this.ensureTarget(w, h);
 
     const prevOverride = scene.overrideMaterial;
     const prevClear = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
-    scene.overrideMaterial = this.normalMaterial;
-    renderer.setRenderTarget(rt);
-    renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, true);
-    renderer.render(scene, camera);
-    scene.overrideMaterial = prevOverride;
-    renderer.setClearColor(prevClear, prevClearAlpha);
+    try {
+      scene.overrideMaterial = this.normalMaterial;
+      renderer.setRenderTarget(rt);
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, true);
+      renderer.render(scene, camera);
+    } finally {
+      // 覆盖材质与清屏色都是「借来的」：中途抛错也必须还回去，
+      // 否则后续所有图层都会用法线材质渲染、并且带着透明清屏色
+      scene.overrideMaterial = prevOverride;
+      renderer.setClearColor(prevClear, prevClearAlpha);
+    }
 
     const u = this.material.uniforms;
     u.tNormal.value = rt.texture;
     u.tDepth.value = rt.depthTexture;
-    (u.uTexel.value as THREE.Vector2).set(1 / Math.max(1, width), 1 / Math.max(1, height));
+    (u.uTexel.value as THREE.Vector2).set(1 / w, 1 / h);
     u.uRadius.value = Math.max(1, params.radius);
     u.uNormalThreshold.value = Math.max(0.001, params.normalThreshold);
     u.uDepthThreshold.value = Math.max(0.001, params.depthThreshold);
     (u.uColor.value as THREE.Color).copy(params.color);
     u.uOpacity.value = params.opacity;
 
-    this.quad.render(renderer, this.material, null, width, height);
+    this.quad.render(renderer, this.material, null, w, h);
   }
 
   private disposeTarget(): void {

@@ -34,8 +34,12 @@ import type {
 } from '../../analysis/index.js';
 import { skylineFromDepth } from '../../analysis/skyline.js';
 import { computeViewshed, makeCubeDistanceSampler } from '../../analysis/viewshed.js';
-import { captureRadialCube, captureSkylineDepth } from '../analysis/DepthPass.js';
-import type { DepthCaptureContext } from '../analysis/DepthPass.js';
+import {
+  captureRadialCube,
+  captureSkylineDepth,
+  normalizeCubeSize,
+} from '../analysis/DepthPass.js';
+import type { DepthCaptureContext, SkylineCapture } from '../analysis/DepthPass.js';
 
 /** `AnalysisService` 需要的宿主能力。全是取值函数，没有控制流回调 */
 export interface AnalysisHost {
@@ -59,11 +63,34 @@ export interface AnalysisHost {
   camera(): THREE.Camera | null;
 }
 
+/**
+ * 深度采集的注入点（单测用）。默认走真实的 `DepthPass`；
+ * 测试里换成假的就能在不碰 WebGL 的前提下验证「采集与采样的尺寸是否一致」这类接线问题。
+ */
+export interface AnalysisDeps {
+  captureSkylineDepth?: (
+    ctx: DepthCaptureContext,
+    width: number,
+    height: number,
+    include?: readonly THREE.Object3D[]
+  ) => SkylineCapture | null;
+  captureRadialCube?: (
+    ctx: DepthCaptureContext,
+    origin: Vec3,
+    size: number,
+    maxDist: number,
+    include?: readonly THREE.Object3D[]
+  ) => Uint8Array[] | null;
+}
+
 export class AnalysisService {
   /** 当前裁剪配置；renderer 就绪前后都要能设，所以单独存一份 */
   private _clip: ClipOptions | null = null;
 
-  constructor(private readonly host: AnalysisHost) {}
+  constructor(
+    private readonly host: AnalysisHost,
+    private readonly deps: AnalysisDeps = {}
+  ) {}
 
   /** 两点量算：三维距离 / 水平距离 / 高差 */
   measureDistance(a: LngLatAlt, b: LngLatAlt): MeasureResult {
@@ -167,7 +194,7 @@ export class AnalysisService {
     /** 额外参与遮挡的代理几何（底图建筑 / 地形网格），只在这一趟深度渲染里存在 */
     include?: readonly THREE.Object3D[];
   } = {}): SkylineResult | null {
-    const cap = captureSkylineDepth(
+    const cap = (this.deps.captureSkylineDepth ?? captureSkylineDepth)(
       this.host,
       opts.width ?? 640,
       opts.height ?? 360,
@@ -205,15 +232,24 @@ export class AnalysisService {
     /** 额外参与遮挡的代理几何（底图建筑 / 地形网格），只在这一趟深度渲染里存在 */
     include?: readonly THREE.Object3D[];
   }): ViewshedResult | null {
-    const eye = opts.eyeHeight ?? 1.7;
-    const origin = this.host.sceneFromLngLat({ ...opts.origin, altitude: opts.origin.altitude + eye });
-    const size = opts.size ?? 128;
-    const faces = captureRadialCube(this.host, origin, size, opts.radius, opts.include);
+    const eye = Number.isFinite(opts.eyeHeight) ? Math.max(0, opts.eyeHeight as number) : 1.7;
+    const alt = Number.isFinite(opts.origin.altitude) ? opts.origin.altitude : 0;
+    // 地面高程必须取「观察点脚下」的 ENU z，而不是写死 0：
+    // 锚点不在海平面时（山区 / 高原城市），origin[2] 是几百上千米，
+    // groundZ = 0 会让每个格子的 dist 都远超 radius，整张栅格全是 -1（看着像「没数据」）。
+    const ground = this.host.sceneFromLngLat(opts.origin);
+    const origin = this.host.sceneFromLngLat({ ...opts.origin, altitude: alt + eye });
+    // 半径非有限 / 非正一律钳到 1 米：NaN 会让 capture 的 maxDist 与 computeViewshed 的 radius 同时变 NaN
+    const radius = Number.isFinite(opts.radius) && opts.radius > 1 ? opts.radius : 1;
+    // 采集与采样共用同一个归一化边长，否则采样器行步长与回读缓冲错位
+    const size = normalizeCubeSize(opts.size ?? 128);
+    const capture = this.deps.captureRadialCube ?? captureRadialCube;
+    const faces = capture(this.host, origin, size, radius, opts.include);
     if (!faces) return null;
-    return computeViewshed(origin, makeCubeDistanceSampler(faces, size, opts.radius), {
-      radius: opts.radius,
+    return computeViewshed(origin, makeCubeDistanceSampler(faces, size, radius), {
+      radius,
       grid: opts.grid,
-      groundZ: 0,
+      groundZ: ground[2],
     });
   }
 }

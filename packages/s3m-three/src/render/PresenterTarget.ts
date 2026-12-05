@@ -97,31 +97,35 @@ export class PresenterTarget {
     const rt = this._rt;
     if (!rt || !rt.depthTexture) return false;
 
-    // 宿主没让我们改清屏色，改完必须还原 —— 这一帧之后还有别的图层要画
+    // 宿主没让我们改清屏色，改完必须还原 —— 这一帧之后还有别的图层要画。
+    // 用 try/finally：presenter 是使用者自己的代码，抛错 / 抛一半都不能把宿主的清屏色带走。
     const prevColor = renderer.getClearColor(new THREE.Color());
     const prevAlpha = renderer.getClearAlpha();
-    renderer.setRenderTarget(rt);
-    renderer.setViewport(0, 0, rt.width, rt.height);
-    // 透明底：S3M 之外的像素（天空）alpha = 0，presenter 才好判断哪里该 discard
-    renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, true);
-    renderer.render(scene, camera);
-    renderer.setClearColor(prevColor, prevAlpha);
+    try {
+      renderer.setRenderTarget(rt);
+      renderer.setViewport(0, 0, rt.width, rt.height);
+      // 透明底：S3M 之外的像素（天空）alpha = 0，presenter 才好判断哪里该 discard
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, true);
+      renderer.render(scene, camera);
+      renderer.setClearColor(prevColor, prevAlpha);
 
-    presenter.render({
-      renderer,
-      scene,
-      camera,
-      width: rt.width,
-      height: rt.height,
-      color: rt.texture,
-      depth: rt.depthTexture,
-    });
-
-    // 交给使用者的收尾：three 的状态缓存与 GL 绑定可能已被他绕过（raw gl 调用），
-    // 后面还有 GPU 描边要画，这里统一拉回「屏幕 + 默认状态」。
-    // 注意这不负责清屏，使用者已经画上去的像素不受影响。
-    renderer.resetState();
+      presenter.render({
+        renderer,
+        scene,
+        camera,
+        width: rt.width,
+        height: rt.height,
+        color: rt.texture,
+        depth: rt.depthTexture,
+      });
+    } finally {
+      renderer.setClearColor(prevColor, prevAlpha);
+      // 交给使用者的收尾：three 的状态缓存与 GL 绑定可能已被他绕过（raw gl 调用），
+      // 后面还有 GPU 描边要画，这里统一拉回「屏幕 + 默认状态」。
+      // 注意这不负责清屏，使用者已经画上去的像素不受影响。
+      renderer.resetState();
+    }
     return true;
   }
 
