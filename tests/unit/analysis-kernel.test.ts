@@ -171,6 +171,44 @@ describe('通视分析', () => {
     expect(r.blockedPoint![1]).toBeCloseTo(0, 6);
   });
 
+
+  /**
+   * 短视线（总长 < originOffset + targetOffset）时，旧实现只缩「缩量」不缩起点：
+   * 起点仍按原值外推 0.05，`limit = total - min(sum, total/2)`，于是
+   * `起点 + limit = 0.05 + 0.04 = 0.09 > total(0.08)` —— 射线射过目标点，
+   * 命中它身后的东西，判成「贴脸的物体被遮挡」。
+   *
+   * 正确做法：两个偏移等比缩到总和 ≤ total/2，保证 `起点 + limit ≤ total`。
+   */
+  test('短视线不能射过目标点（起点与 limit 必须等比缩）', () => {
+    let seenOrigin: Vec3 | null = null;
+    let seenLimit = Infinity;
+    const cast: RayCast = (origin, _dir, limit) => {
+      seenOrigin = origin;
+      seenLimit = limit;
+      return null;
+    };
+    const a: Vec3 = [0, 0, 0];
+    const b: Vec3 = [0.08, 0, 0]; // 总长 0.08，小于默认的 0.05 + 0.05
+    const r = lineOfSight(a, b, cast);
+
+    expect(r.visible).toBe(true);
+    // 起点 + 射线长度 绝不能越过终点
+    expect(seenOrigin![0] + seenLimit).toBeLessThanOrEqual(0.08 + 1e-12);
+    // 也不能原地不动（仍要避开自遮挡）
+    expect(seenOrigin![0]).toBeGreaterThan(0);
+  });
+
+  test('两端的缩短量之和不超过总长的一半（长视线行为不变）', () => {
+    let seenLimit = Infinity;
+    const cast: RayCast = (_o, _d, limit) => {
+      seenLimit = limit;
+      return null;
+    };
+    lineOfSight([0, 0, 0], [100, 0, 0], cast); // 默认 0.05 + 0.05
+    expect(seenLimit).toBeCloseTo(100 - 0.1, 6);
+  });
+
   test('零长度视线直接判通视，不除零', () => {
     const r = lineOfSight([1, 2, 3], [1, 2, 3], () => ({ distance: 0 }));
     expect(r.visible).toBe(true);

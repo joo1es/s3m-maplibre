@@ -27,10 +27,11 @@ import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages
 import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
 import { parseInstanceInfo, parsePickInfoEntries, parseVertexAttrExtension } from '../../packages/s3m-three/src/core/S3MBParser';
 import { authFetch } from '../../packages/s3m-three/src/core/AuthFetch';
+import { sanitizeFastjson } from '../../packages/s3m-three/src/core/AttributeQuery';
 import { planDegradations } from '../../packages/s3m-three/src/core/degradations';
 import { createOutlineMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
 import { BinaryReader } from '../../packages/s3m-three/src/core/BinaryReader';
-import { deinterleave } from '../../packages/s3m-three/src/core/TileGeometry';
+import { deinterleave, dropCoincidentTriangles } from '../../packages/s3m-three/src/core/TileGeometry';
 import { decodeColorRgba8 } from '../../packages/s3m-three/src/core/Draco';
 import { makeCubeDistanceSampler } from '../../packages/s3m-three/src/analysis/viewshed';
 import { packRGBADepth } from '../../packages/s3m-three/src/analysis/depth';
@@ -43,7 +44,7 @@ import {
   rebuildBlockTextureState,
   unpackBlockTextures,
 } from '../../packages/s3m-three/src/core/S3MBlockParser';
-import { createSharedUniforms, createStyledMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
+import { createSharedUniforms, createStyledMaterial, FEATURE_HIDDEN_SENTINEL } from '../../packages/s3m-three/src/render/StyleMaterial';
 import { Picker, PICK_FRAG, PICK_VERT, createPickMaterial } from '../../packages/s3m-three/src/render/Picker';
 import { transcodeCRN } from '../../packages/s3m-three/src/core/CRNDecode';
 import { S3MViewer } from '../../packages/s3m-three/src/render/S3MViewer';
@@ -462,7 +463,7 @@ describe('8. 多个 SMID 共用 batchId 时不互相覆盖', () => {
     // 任一隐藏则整批隐藏（batch 粒度没法定点藏其中一间）
     layer.setFilter({ include: [3] });
     layer.flushOverrides();
-    expect(data()[0 * 4 + 3]).toBe(-1); // SMID 1 被过滤 → batch 0 整批隐藏
+    expect(data()[0 * 4 + 3]).toBe(FEATURE_HIDDEN_SENTINEL); // SMID 1 被过滤 → batch 0 整批隐藏
     expect(data()[1 * 4 + 3]).toBe(0); // batch 1 不受影响
 
     // 同一个 batch 既要隐藏又要抬高时，抬高不能把隐藏标记写回去
@@ -470,7 +471,7 @@ describe('8. 多个 SMID 共用 batchId 时不互相覆盖', () => {
     layer.setThematicElevation(new Map([[1, 30]]));
     layer.setFilter({ include: [3] });
     layer.flushOverrides();
-    expect(data()[0 * 4 + 3]).toBe(-1); // 隐藏必须压过抬高
+    expect(data()[0 * 4 + 3]).toBe(FEATURE_HIDDEN_SENTINEL); // 隐藏必须压过抬高
 
     const audit = layer.auditBatches();
     expect(audit.conflicts.length).toBe(1);
@@ -2459,5 +2460,163 @@ describe('48. Draco 颜色必须按 dtype 归一化', () => {
   test('u8 三通道保持原值，alpha 补满', () => {
     const out = decodeColorRgba8(new Uint8Array([10, 20, 30]), 1, 3);
     expect([...out]).toEqual([10, 20, 30, 255]);
+  });
+});
+
+/* ==================================================================
+ * 49~51：P1 收尾第二批（几何合批 / fastjson）
+ * ================================================================== */
+
+/* -------------------------------- 49. 合批时缺失法线的块要补算 */
+
+/**
+ * 单候选路径会 `computeVertexNormals()` 补法线，合批路径（默认 `batching: true`）
+ * 以前完全不补：某个 skeleton 没带 normal，合并后那段顶点的法线恒 0，
+ * `dot(N, L) = 0` → 整块全黑。数据里「一部分骨架带法线、一部分不带」很常见。
+ */
+describe('49. 合批不能把缺法线的那块留成全黑', () => {
+  const f32 = (arr: number[]) => new Uint8Array(new Float32Array(arr).buffer);
+
+  function tile(skelBHasNormal: boolean) {
+    const vpA = {
+      verticesCount: 3,
+      instanceIndex: -1,
+      vertexAttributes: [
+        { semantic: 'position', byteOffset: 0, comp: 3, dtype: 'f32', data: f32([0, 0, 0, 10, 0, 0, 0, 10, 0]) },
+        { semantic: 'normal', byteOffset: 0, comp: 3, dtype: 'f32', data: f32([0, 0, 1, 0, 0, 1, 0, 0, 1]) },
+      ],
+    };
+    const vpB = {
+      verticesCount: 3,
+      instanceIndex: -1,
+      vertexAttributes: [
+        { semantic: 'position', byteOffset: 0, comp: 3, dtype: 'f32', data: f32([100, 0, 0, 110, 0, 0, 100, 10, 0]) },
+        ...(skelBHasNormal
+          ? [{ semantic: 'normal', byteOffset: 0, comp: 3, dtype: 'f32', data: f32([0, 0, 1, 0, 0, 1, 0, 0, 1]) }]
+          : []),
+      ],
+    };
+    return {
+      groupNode: {
+        pageLods: [
+          {
+            geodes: [
+              { matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], skeletonNames: ['skelA'] },
+              { matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], skeletonNames: ['skelB'] },
+            ],
+          },
+        ],
+      },
+      geoPackage: {
+        skelA: {
+          vertexPackage: vpA,
+          indexPackages: [
+            { primitiveType: 4, indexCount: 3, indices: new Uint16Array([0, 1, 2]), passNames: ['Mtr_Batch'] },
+          ],
+        },
+        skelB: {
+          vertexPackage: vpB,
+          indexPackages: [
+            { primitiveType: 4, indexCount: 3, indices: new Uint16Array([0, 1, 2]), passNames: ['Mtr_Batch'] },
+          ],
+        },
+      },
+      textures: {},
+      materials: { materials: [{ material: { id: 'Mtr_Batch', textureStates: [] } }] },
+    } as never;
+  }
+
+  test('第二块没有 normal：合批后那 3 个顶点的法线必须是算出来的非零值', async () => {
+    const res = await buildTileObjects(tile(false));
+    expect(res.stats.meshes).toBe(1);
+    const geo = (res.objects[0] as THREE.Mesh).geometry;
+    const nrm = geo.getAttribute('normal') as THREE.BufferAttribute;
+    expect(nrm).toBeTruthy();
+    expect(nrm.count).toBe(6);
+
+    for (let v = 0; v < 6; v++) {
+      const len = Math.hypot(nrm.getX(v), nrm.getY(v), nrm.getZ(v));
+      // 旧实现在 v=3..5 上是 (0,0,0)
+      expect(len).toBeCloseTo(1, 3);
+    }
+  });
+});
+
+/* ---------------------------- 50. 重合三角面去重的键不能拼串 */
+
+/**
+ * 顶点键直接拼起来会碰撞：`("1,0,1","23,0,1","5,0,0")` 与 `("1,0,12","3,0,1","5,0,0")`
+ * 拼出来一模一样，后者被当成重复面删掉 —— 静默少一个三角面。
+ * `quantum <= 0` 时所有顶点量化成 Infinity，整块被删光。
+ */
+describe('50. dropCoincidentTriangles 的键与阈值', () => {
+  test('不同三角面不能因为拼串而相撞', () => {
+    // 两个三角形，顶点坐标故意设计成「拼串后相同」（1,0,1 / 23,0,1 / 5,0,0
+    //   vs 1,0,12 / 3,0,1 / 5,0,0）
+    const pos = [
+      1, 0, 1, 23, 0, 1, 5, 0, 0,
+      1, 0, 12, 3, 0, 1, 5, 0, 0,
+    ];
+    const index = new Uint16Array([0, 1, 2, 3, 4, 5]);
+    // quantum = 1 时坐标量化就是原值，正好复现审计给的碰撞对
+    const out = dropCoincidentTriangles(index, pos, null, 1);
+    expect(out.dropped).toBe(0);
+    expect(out.index.length).toBe(6);
+  });
+
+  test('真正的重复面仍然要删（同一绕向）', () => {
+    const pos = [0, 0, 0, 10, 0, 0, 0, 10, 0];
+    // 两个三角形用同样的三个顶点、同样绕向
+    const index = new Uint16Array([0, 1, 2, 0, 1, 2]);
+    const out = dropCoincidentTriangles(index, pos, null, 1e-3);
+    expect(out.dropped).toBe(1);
+    expect(out.index.length).toBe(3);
+  });
+
+  test('quantum <= 0 不能把几何删空', () => {
+    // 两个**不同**的三角面：quantum 非法时所有键都变成 "Infinity,…"，
+    // 旧实现会把第二个当成重复面删掉（整块几何被删空）
+    const pos = [0, 0, 0, 10, 0, 0, 0, 10, 0, 100, 0, 0, 110, 0, 0, 100, 10, 0];
+    const index = new Uint16Array([0, 1, 2, 3, 4, 5]);
+    for (const q of [0, -1, NaN]) {
+      const out = dropCoincidentTriangles(index, pos, null, q);
+      expect(out.dropped).toBe(0);
+      expect(out.index.length).toBe(6);
+    }
+  });
+});
+
+/* ----------------------------------- 51. fastjson 净化 */
+
+/**
+ * 正则扫整段文本会把字符串里的字段值一起改掉：
+ * `"Room 101F, Building A"` → `"Room 101, Building A"`（F 被当 Java float 后缀吃掉），
+ * `"Block 3D, Floor 2"` → `"Block 3, Floor 2"`，`"Tank [500L]"` → `"Tank [500]"`。
+ * 而且只在名字里带这类字母的数据集上出现，极难定位。
+ */
+describe('51. sanitizeFastjson 只改字面量，不碰字符串值', () => {
+  test('字符串里的 F / D / L 原样保留', () => {
+    const src =
+      '{"name":"Room 101F, Building A","note":"Block 3D, Floor 2","tag":"Tank [500L]","v":0.5F,"n":423L}';
+    const out = sanitizeFastjson(src);
+    expect(JSON.parse(out)).toEqual({
+      name: 'Room 101F, Building A',
+      note: 'Block 3D, Floor 2',
+      tag: 'Tank [500L]',
+      v: 0.5,
+      n: 423,
+    });
+  });
+
+  test('byte[] 字面量仍被抹成 null，且字符串里的同形文本不动', () => {
+    const src = '{"model":x\'D7A34040\',"desc":"x\'D7A3\'"}';
+    const parsed = JSON.parse(sanitizeFastjson(src));
+    expect(parsed.model).toBeNull();
+    expect(parsed.desc).toBe("x'D7A3'");
+  });
+
+  test('只有 0.5F 这种后缀也要触发净化（判据不能漏 f/F）', () => {
+    // 直接走净化器本身即可：判据在 _parse 里，这里钉住「净化后能解析」
+    expect(JSON.parse(sanitizeFastjson('{"v":0.5F}'))).toEqual({ v: 0.5 });
   });
 });

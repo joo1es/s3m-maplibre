@@ -187,7 +187,7 @@ export class TileBudget {
 
   evictOne(allowUncovered = false, onEvicted?: (fp: TileFootprint) => void): boolean {
 
-    // 只挑安全候选：叶子 → 已被子瓦接手的父瓦。allowUncovered 仅在超出硬上限时开启（内存兜底）
+    // 只挑安全候选：已被子瓦接手的父瓦 → 叶子。allowUncovered 仅在超出硬上限时开启（内存兜底）
     const victim = this.pickVictim(true, allowUncovered) ?? this.pickVictim(false, allowUncovered);
     if (!victim) return false;
 
@@ -197,28 +197,34 @@ export class TileBudget {
     const fp = this.evictTileNode(victim);
     onEvicted?.(fp);
 
-    // 淘汰的是中间层时，把已加载的子孙改挂到它的父级上：
+    // 淘汰的是中间层时，把子瓦改挂到它的父级上：
     // 不然它们瞬间"无父"，父级那边还留着指向 victim 的 childUrls，
     // 于是 allChildrenReady 永远为假 —— 既显示不对，也白占预算。
-    const kids = childUrls.filter((u) => u !== victim.url && this.host.nodes.has(u));
-    if (kids.length) {
-      for (const k of kids) {
+    //
+    // ⚠️ 必须搬**全部** childUrls（含还没加载的），不能只搬 nodes 里已有的：
+    // 父瓦是「哪里该细化的唯一记录」，只搬已加载的那几块，剩下的兄弟从此没有任何
+    // 地方引用得到 —— 那片区域再也细化不出来（永久局部缺块），而且父瓦一旦回收，
+    // 连重新请求的入口都没了。
+    const pendingSiblings = childUrls.filter((u) => u !== victim.url && u !== parentUrl);
+    const loadedSiblings = pendingSiblings.filter((u) => this.host.nodes.has(u));
+    if (loadedSiblings.length) {
+      for (const k of loadedSiblings) {
         const kn = this.host.nodes.get(k);
         if (!kn) continue;
         kn.parentUrl = parentUrl ?? undefined;
         if (parentUrl) this.host.parentOf.set(k, parentUrl);
         else this.host.parentOf.delete(k);
       }
-      if (parentUrl) {
-        const pn = this.host.nodes.get(parentUrl);
-        if (pn) {
-          const merged = new Set<string>(pn.childUrls ?? []);
-          if (pn.childUrl) merged.add(pn.childUrl);
-          merged.delete(victim.url);
-          for (const k of kids) merged.add(k);
-          pn.childUrls = [...merged];
-          pn.childUrl = pn.childUrls[0] ?? null;
-        }
+    }
+    if (parentUrl && pendingSiblings.length) {
+      const pn = this.host.nodes.get(parentUrl);
+      if (pn) {
+        const merged = new Set<string>(pn.childUrls ?? []);
+        if (pn.childUrl) merged.add(pn.childUrl);
+        merged.delete(victim.url);
+        for (const k of pendingSiblings) merged.add(k);
+        pn.childUrls = [...merged];
+        pn.childUrl = pn.childUrls[0] ?? null;
       }
     }
 
@@ -306,7 +312,10 @@ export class TileBudget {
 
   /**
    * 挑淘汰候选。
-   * @param allowRefined false = 只挑叶子；true = 也允许挑「子节点已全部加载」的父瓦片
+   *
+   * 顺序是**先父后叶**：子瓦已接手的父瓦本身不参与显示，踢掉是零代价；
+   * 反过来先踢可见的叶子会当场开洞、下一帧再请回来（闪）。
+   * @param allowRefined false = 只挑叶子；true = 也允许挑「子节点已全部显示」的父瓦片
    * @param allowUncovered true = 允许淘汰「正在显示、但位置还没被子瓦接手」的瓦片。
    *   默认 false：这种瓦片一踢，画面上立刻是一个洞，下一帧调度又会把它请回来补洞，
    *   于是「淘汰 → 开洞 → 回补 → 再淘汰」无限循环 = 屏幕不停闪烁。
@@ -323,10 +332,14 @@ export class TileBudget {
         if (this.host.lodTransition() === 'incremental') {
           continue;
         }
-        const covered = childUrls.some((u) => {
-          const c = this.host.nodes.get(u);
-          return !!c && c.group.visible;
-        });
+        // 「已覆盖」必须是**全部**子瓦都在显示，不能是 some：
+        // 只显示一块子瓦时，父瓦其余的几何还在画面上顶着，踢掉就是那些区域的洞。
+        const covered =
+          childUrls.length > 0 &&
+          childUrls.every((u) => {
+            const c = this.host.nodes.get(u);
+            return !!c && c.group.visible;
+          });
         if (!covered) continue;
       }
       if (!victim) {

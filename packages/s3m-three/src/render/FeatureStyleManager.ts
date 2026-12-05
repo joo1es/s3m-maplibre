@@ -5,7 +5,7 @@
  * 1. 单体（SMID）自定义颜色、独立拔高、平移与显隐控制
  * 2. 专题图分析（按业务字段分段着色、连续插值着色、字段过滤、高度拉伸）
  * 3. 2 行状态纹理（uBatchTex）的烘焙与 GPU 上传：
- *    - Row 0: [R, G, B, elevation / hidden]
+ *    - Row 0: [R, G, B, elevation / hidden(远端点哨兵)]
  *    - Row 1: [translationX, translationY, translationZ, opacity]
  *      约定：alpha 0 = 无单体透明覆盖（shader 不乘），(0,1) 开区间为实际透明度，
  *      opacity <= 0 等价 hidden（走 Row 0 的 -1 隐藏位）
@@ -20,7 +20,7 @@ import {
 } from '../core/FeatureInfo.js';
 import type { AttributeQuery, AttributeRow } from '../core/AttributeQuery.js';
 import type { StyledMaterial } from './StyleMaterial.js';
-import { restoreBaseBlendState } from './StyleMaterial.js';
+import { FEATURE_HIDDEN_SENTINEL, restoreBaseBlendState } from './StyleMaterial.js';
 
 export interface GPUPathOptions {
   /** 绑定的路径索引 ID（0, 1, 2...） */
@@ -763,7 +763,9 @@ export class FeatureStyleManager {
         conflicts++;
       }
       if (b.hidden) {
-        data[bId * 4 + 3] = -1;
+        // 隐藏哨兵不能是 -1：那一格同时是「单体拔高」，-1 是合法高程
+        // （下沉超过 0.5 米的单体以前会整栋消失）。用浮点远端值。
+        data[bId * 4 + 3] = FEATURE_HIDDEN_SENTINEL;
         hasActive = true;
         continue;
       }

@@ -463,6 +463,20 @@ export const GLSL_SAMPLE_BATCH = /* glsl */ `
   }
 `;
 
+/**
+ * 单体隐藏哨兵：写在状态纹理 Row 0 的 alpha 里（这一格同时是「单体拔高」）。
+ *
+ * 取浮点远端值而不是以前的 `-1`：`-1` 是**合法高程**，任何下沉超过 0.5 米的单体
+ * （地下室、下沉广场、桥下净空）都会被当成「已隐藏」直接 discard —— 整栋楼消失，
+ * 而且 API（`setFeatureStyle({ elevation })`）完全合法，使用者只会觉得见了鬼。
+ * 取值必须**在 f32/f64 里都精确可表示**：状态纹理是 Float32Array，`-3e38` 这种
+ * 十进制常数写进去会被舍入（`-3.0000000054977558e+38`），`=== 常量` 永远不成立。
+ * `2^127` 是 2 的幂，两边都精确。真实高程永远到不了这个量级。
+ */
+export const FEATURE_HIDDEN_SENTINEL = -(2 ** 127);
+/** 着色器侧的判定阈值（任何低于它的 a 都视为隐藏） */
+const FEATURE_HIDDEN_TEST = '-1.0e30';
+
 const GLSL_BATCH_ROW_SAMPLERS = /* glsl */ `
   vec4 s3mSampleBatchRow0( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
     vec4 vA = texture2D( texA, uv );
@@ -471,7 +485,7 @@ const GLSL_BATCH_ROW_SAMPLERS = /* glsl */ `
     vec4 res = mix( vA, vB, mixVal );
     if ( vA.r < 0.0 && vB.r >= 0.0 ) res.rgb = vB.rgb;
     else if ( vA.r >= 0.0 && vB.r < 0.0 ) res.rgb = vA.rgb;
-    if ( vA.a < -0.5 || vB.a < -0.5 ) res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
+    if ( vA.a < ${FEATURE_HIDDEN_TEST} || vB.a < ${FEATURE_HIDDEN_TEST} ) res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
     return res;
   }
 
@@ -535,8 +549,8 @@ export function glslBatchPathTransform(opts: {
       }
   `;
   const branch = opts.onHidden
-    ? `if ( bState.a < -0.5 ) { ${opts.onHidden} } else { ${body} }`
-    : `if ( bState.a >= -0.5 ) { ${body} }`;
+    ? `if ( bState.a < ${FEATURE_HIDDEN_TEST} ) { ${opts.onHidden} } else { ${body} }`
+    : `if ( bState.a >= ${FEATURE_HIDDEN_TEST} ) { ${body} }`;
   return /* glsl */ `
     if ( uBatchTexActive > 0 && ${opts.batchVar} >= 0.0 ) {
       float s3mU = ( ${opts.batchVar} + 0.5 ) / uBatchTexWidth;
@@ -660,7 +674,7 @@ const VERT_ELEVATION = /* glsl */ `
   if ( uBatchTexActive > 0 && s3mBatchElev >= 0.0 ) {
     float s3mU = ( s3mBatchElev + 0.5 ) / uBatchTexWidth;
     vec4 bState = s3mSampleBatchRow0( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-    if ( bState.a < -0.5 ) {
+    if ( bState.a < ${FEATURE_HIDDEN_TEST} ) {
       transformed = vec3( 0.0 );
     }
   }
@@ -990,7 +1004,7 @@ const FRAG_COLOR = /* glsl */ `
     // 用取整后的 id 采样：否则逐像素的插值误差会让纹素在边界上来回跳，同样出彩色噪点
     float s3mU = ( s3mBid + 0.5 ) / uBatchTexWidth;
     vec4 bState = s3mSampleBatchRow0( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-    if ( bState.a < -0.5 ) {
+    if ( bState.a < ${FEATURE_HIDDEN_TEST} ) {
       discard; // 属于被过滤隐藏的单体
     }
     if ( bState.r >= 0.0 ) {

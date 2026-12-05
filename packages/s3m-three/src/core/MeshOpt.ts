@@ -169,9 +169,14 @@ const SEMANTIC_NAME: Record<number, string> = {
 interface AttrSink {
   dtype: 'f32' | 'u8';
   components: number;
-  chunks: Array<Float32Array | Uint8Array>;
-  /** 已累计的标量个数（不是顶点数） */
-  length: number;
+  /**
+   * 每块的独立数据 + 这块在整份缓冲里的**顶点基数**。
+   *
+   * 不能只按「已累计长度」顺序写：多块是同一份几何的拆分，某块缺某个属性、
+   * 后面的块又有时，顺序写会把后块的数据覆到前块的顶点上（前块该是 0 的位置
+   * 被填了别的块的顶点）。按基数写才与索引偏移的口径一致。
+   */
+  chunks: Array<{ data: Float32Array | Uint8Array; base: number }>;
 }
 
 function pushSink(
@@ -180,14 +185,14 @@ function pushSink(
   dtype: 'f32' | 'u8',
   components: number,
   chunk: Float32Array | Uint8Array,
+  baseVertex: number,
 ): void {
   let sink = sinks.get(semantic);
   if (!sink) {
-    sink = { dtype, components, chunks: [], length: 0 };
+    sink = { dtype, components, chunks: [] };
     sinks.set(semantic, sink);
   }
-  sink.chunks.push(chunk);
-  sink.length += chunk.length;
+  sink.chunks.push({ data: chunk, base: baseVertex });
 }
 
 /**
@@ -342,18 +347,18 @@ export async function parseMeshOptGeometry(
           pos[i * 3 + 1] = minY + u16[i * 4 + 1] * vertScale;
           pos[i * 3 + 2] = minZ + u16[i * 4 + 2] * vertScale;
         }
-        pushSink(sinks, 'position', 'f32', 3, pos);
+        pushSink(sinks, 'position', 'f32', 3, pos, baseVertex);
       } else if (semantic === MeshOptSemantic.NORMAL) {
         const i16 = new Int16Array(out.buffer, out.byteOffset, vertexCount * 2);
         const nrm = new Float32Array(vertexCount * 3);
         for (let i = 0; i < vertexCount; i++) {
           octDecode(i16[i * 2] / 32767, i16[i * 2 + 1] / 32767, nrm, i * 3);
         }
-        pushSink(sinks, 'normal', 'f32', 3, nrm);
+        pushSink(sinks, 'normal', 'f32', 3, nrm, baseVertex);
       } else if (semantic === MeshOptSemantic.COLOR) {
-        pushSink(sinks, 'color', 'u8', 4, out);
+        pushSink(sinks, 'color', 'u8', 4, out, baseVertex);
       } else if (semantic === MeshOptSemantic.COLOR1) {
-        pushSink(sinks, 'color2', 'u8', 4, out);
+        pushSink(sinks, 'color2', 'u8', 4, out, baseVertex);
       } else if (semantic === MeshOptSemantic.TEXCOORD0 || semantic === MeshOptSemantic.TEXCOORD1) {
         const slot = semantic === MeshOptSemantic.TEXCOORD0 ? 0 : 1;
         const scale = texCoordScale[slot] ?? [0, 0];
@@ -370,11 +375,11 @@ export async function parseMeshOptGeometry(
             uv[i * 2 + 1] = offset[1] + u16[i * 2 + 1] * scale[1];
           }
         }
-        pushSink(sinks, slot === 0 ? 'uv' : 'uv2', 'f32', 2, uv);
+        pushSink(sinks, slot === 0 ? 'uv' : 'uv2', 'f32', 2, uv, baseVertex);
       } else if (CUSTOM_SEMANTICS.has(semantic)) {
         // 自定义属性流 / 高斯泼溅的逐点参数：原样保留解码结果（每点 stride 字节），
         // 语义由 vp.customVertexAttribute 的名字→槽位映射给出。
-        pushSink(sinks, SEMANTIC_NAME[semantic]!, 'u8', stride, out);
+        pushSink(sinks, SEMANTIC_NAME[semantic]!, 'u8', stride, out, baseVertex);
       }
     }
 
@@ -402,15 +407,16 @@ export async function parseMeshOptGeometry(
   // 留下原始流清单：诊断用，也是接自定义属性 / 高斯泼溅属性的入口
   vp.meshOptInfo = info;
 
-  // 跨块拼接：属性流长度按理各块一致，缺块时补 0，宁可少一块颜色也不整块不可见
+  // 跨块拼接：按各块的**顶点基数**写入，缺属性的块留 0。
+  // 顺序累加（off += chunk.length）在「前块缺某属性、后块有」时会把后块数据
+  // 覆写到前块顶点上；块间 stride 不同时还会直接越界抛 RangeError。
   for (const [semantic, sink] of sinks) {
-    const out = sink.dtype === 'f32'
-      ? new Float32Array(baseVertex * sink.components)
-      : new Uint8Array(baseVertex * sink.components);
-    let off = 0;
-    for (const chunk of sink.chunks) {
-      out.set(chunk, off);
-      off += chunk.length;
+    const size = baseVertex * sink.components;
+    const out = sink.dtype === 'f32' ? new Float32Array(size) : new Uint8Array(size);
+    for (const { data, base } of sink.chunks) {
+      const off = base * sink.components;
+      const end = Math.min(out.length, off + data.length);
+      if (end > off) out.set(data.subarray(0, end - off) as never, off);
     }
     vp.vertexAttributes.push(makeAttribute(semantic, sink.dtype, out, sink.components));
   }

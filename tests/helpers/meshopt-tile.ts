@@ -37,6 +37,12 @@ export interface BlockSpec {
   indexPacks: number[][];
   /** 塞一条 TANGENT 流（解析端应跳过而不报错） */
   withTangent?: boolean;
+  /**
+   * 这一块**不带**哪些属性（'normal' | 'color' | 'uv'）。
+   * 多块数据里「前块缺某属性、后块有」是真实存在的（不同 LOD 块的着色管线不同），
+   * 拼接必须按各块的顶点基数写，缺的位置留 0。
+   */
+  omit?: Array<'normal' | 'color' | 'uv'>;
 }
 
 /** 小端字节写入器（对齐行为与 BinaryReader 一致：string 不带 pad，由调用方 align4） */
@@ -176,6 +182,12 @@ function buildSkeleton(w: Bin, blocks: BlockSpec[]): void {
     if (block.withTangent) {
       // TANGENT 解析端直接跳过，内容不参与解码
       attrs.splice(1, 0, { semantic: SEM.TANGENT, data: new Uint8Array(n * 8) });
+    }
+    if (block.omit?.length) {
+      const drop = new Set(
+        block.omit.map((k) => (k === 'normal' ? SEM.NORMAL : k === 'color' ? SEM.COLOR : SEM.TEXCOORD0))
+      );
+      for (let i = attrs.length - 1; i >= 0; i--) if (drop.has(attrs[i]!.semantic)) attrs.splice(i, 1);
     }
 
     w.i32(attrs.length);

@@ -83,11 +83,52 @@ interface FeatureResultsJson {
  *   `"model":x'D7A34040...'`（byte[] 的 hex）、`"rotationX":0.0D`、`"id":423L`
  * 这些在 JSON.parse 里全是语法错误。model 恰好是我们唯一不想要的东西（占 90% 体积），
  * 直接在字符串上抹掉，连解析都省了。
+ *
+ * **必须跳过字符串字面量**：正则直接扫整段文本会把 `"Room 101F, Building A"`、
+ * `"Block 3D, Floor 2"`、`"Tank [500L]"` 里的 F/D/L 一起吃掉 —— 字段值当场变样，
+ * 而且只在含这类名字的数据集上出现，极难定位。
  */
-function sanitizeFastjson(text: string): string {
-  return text
-    .replace(/x'[0-9A-Fa-f]*'/g, 'null')
-    .replace(/(\d)[dDlLfF](?=\s*[,}\]])/g, '$1');
+export function sanitizeFastjson(text: string): string {
+  const out: string[] = [];
+  let i = 0;
+  let inString = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (inString) {
+      out.push(ch);
+      if (ch === '\\') {
+        out.push(text[i + 1] ?? '');
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out.push(ch);
+      i++;
+      continue;
+    }
+    // byte[] 字面量：x'D7A3…' → null（只在值位置出现，不在字符串里）
+    if (ch === 'x' && text[i + 1] === "'") {
+      const end = text.indexOf("'", i + 2);
+      if (end > 0) {
+        out.push('null');
+        i = end + 1;
+        continue;
+      }
+    }
+    // Java 数字后缀：123L / 0.5F / 1.0D，只在这个字符后面紧跟分隔符时才算
+    if (/[dDlLfF]/.test(ch) && /[0-9]/.test(text[i - 1] ?? '') && /[\s,}\]]/.test(text[i + 1] ?? '')) {
+      i++; // 丢掉后缀，数字本身已经写出去了
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join('');
 }
 
 export class AttributeQuery {
@@ -277,6 +318,9 @@ export class AttributeQuery {
   }
 
   private _parse(text: string): FeatureResultsJson {
-    return JSON.parse(text.includes("x'") || /\d[dDlL](?=\s*[,}\]])/.test(text) ? sanitizeFastjson(text) : text) as FeatureResultsJson;
+    // 判据要和净化器认的后缀集合一致：漏了 f/F 时 `{"v":0.5F}` 不触发净化，
+    // JSON.parse 直接抛语法错，整次属性查询失败。
+    const needsFix = text.includes("x'") || /\d[dDlLfF](?=\s*[,}\]])/.test(text);
+    return JSON.parse(needsFix ? sanitizeFastjson(text) : text) as FeatureResultsJson;
   }
 }

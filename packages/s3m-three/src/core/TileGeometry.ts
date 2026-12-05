@@ -443,6 +443,26 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
         const o = (vertexOffset + i) * 3;
         normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
       }
+    } else if (mergedNorm && !attrs.normal) {
+      // 这块没带法线：单候选路径会 `computeVertexNormals()` 补，合批路径以前直接
+      // 留 0 —— 一块网格缺法线，合批后整批的漫反射都是 `dot(N, L) = 0`，全黑。
+      // 这里按**这块自己的**位置与索引补算，再跟着同一套 normalMatrix 变换。
+      const local = computeVertexNormals(
+        attrs.position.array,
+        c.index ? (c.index as Uint16Array | Uint32Array) : null,
+        vCount
+      );
+      const normOut = mergedNorm.array as Float32Array;
+      for (let i = 0; i < vCount; i++) {
+        if (nrm) xformNormal(nrm, local[i * 3], local[i * 3 + 1], local[i * 3 + 2], tmp);
+        else {
+          tmp[0] = local[i * 3];
+          tmp[1] = local[i * 3 + 1];
+          tmp[2] = local[i * 3 + 2];
+        }
+        const o = (vertexOffset + i) * 3;
+        normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
+      }
     } else {
       copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
     }
@@ -649,6 +669,9 @@ export function dropCoincidentTriangles(
 ): { index: Uint16Array | Uint32Array; dropped: number } {
   const triCount = Math.floor(index.length / 3);
   if (triCount === 0) return { index, dropped: 0 };
+  // quantum <= 0 时 `inv` 是 Infinity：所有顶点量化成 "Infinity"，整块三角面被当成
+  // 「同一个面」全删。宁可原样返回，也不要静默把几何删空。
+  if (!(quantum > 0) || !Number.isFinite(quantum)) return { index, dropped: 0 };
 
   const inv = 1 / quantum;
   const keyOf = (v: number): string =>
@@ -680,7 +703,9 @@ export function dropCoincidentTriangles(
       k2 = ka;
       k3 = kb;
     }
-    const key = k1 + k2 + k3 + (batchIds ? `#${batchIds[a]}` : '');
+    // 顶点键之间必须带分隔符：`"1,0,1" + "23,0,1" + "5,0,0"` 与
+    // `"1,0,12" + "3,0,1" + "5,0,0"` 直接拼出来一模一样，后者会被当成重复面删掉。
+    const key = `${k1}|${k2}|${k3}${batchIds ? `#${batchIds[a]}` : ''}`;
     if (seen.has(key)) {
       dropped++;
       continue;
