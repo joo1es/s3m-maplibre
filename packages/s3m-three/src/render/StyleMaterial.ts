@@ -1404,7 +1404,9 @@ const OUTLINE_VERT = /* glsl */ `
       onHidden: 'vSel = 0.0;',
       headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
     })}
-    vec3 p = position + ( s3mRot * normal ) * uWidth * vSel;
+    // 外扩量必须在**未旋转的局部空间**里加：下一行会把整个 p 绕 pivot 转一次，
+    // 法线再乘一次 s3mRot 就等于转了 2θ —— 旋转过的单体轮廓会扭/内陷。
+    vec3 p = position + normal * uWidth * vSel;
     p = s3mRot * ( p - s3mPivot ) + s3mPivot + s3mCustomOffset;
     p.z += vSel * uElevation;
     gl_Position = projectionMatrix * modelViewMatrix * vec4( p, 1.0 );

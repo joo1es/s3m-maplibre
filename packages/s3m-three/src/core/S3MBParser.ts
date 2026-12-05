@@ -580,7 +580,11 @@ export function parsePickInfoEntries(
     const instanced = vp.instanceIndex !== -1;
 
     if (!instanced) {
-      const batchIds = new Float32Array(vp.verticesCount || 0);
+      // 默认 **-1**（「没有绑到任何单体」），不能是 0：`Float32Array` 零初始化会把
+      // 所有没被任何单体覆盖的顶点都算成 0 号单体 —— 选中 / 改色 / 隐藏 0 号单体时
+      // 这些顶点会一起跟着变。着色器里 `batchVar >= 0.0` 才是「有单体」，
+      // 实例化路径（`instanceBatchIds`）与 `TileGeometry` 也一律填 -1。
+      const batchIds = new Float32Array(vp.verticesCount || 0).fill(-1);
       for (let j = 0; j < selectCount; j++) {
         const id = r.u32();
         const segCount = r.u32();

@@ -254,6 +254,8 @@ interface AtlasOrigin {
   dataLength: number;
   /** 原始像素。**必须留**：换高清图之后要重拼，没有它就退不回原始图集 */
   data?: Uint8Array;
+  /** 退回 origin 时要一起还原的 rect 参考倍率（高清升级过的是 2，普通瓦片是 1/未定义） */
+  rectScale?: number;
 }
 
 /**
@@ -291,6 +293,10 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
       compressType: tex.compressType,
       dataLength: tex.data?.length ?? 0,
       data: tex.data ?? undefined,
+      // `rectScale` 必须一起存：高清升级后 `tex.width` 已经是 2×、rectScale = 2，
+      // 而 `subTexInfos` 还是缩略图坐标。退回 origin 时若把 rectScale 复位成 1，
+      // rect 就会用缩略图坐标除以 2× 宽度 —— UV 缩进图集左上角（重载瓦片整体贴错）。
+      rectScale: t.rectScale,
     };
     tex.width = packed.width;
     tex.height = packed.height;
@@ -327,7 +333,10 @@ export function unpackBlockTextures(tile: S3MBlockTile): boolean {
     // 原始 DXT 图集退回时是底朝上（flipY=true）；leaf 组合画布退回时本来就是自上而下
     t.flipY = t.composed ? false : true;
     t.packed = false;
-    t.rectScale = 1; // 像素退回原始尺寸，rect 参考倍率也要复位
+    // 退回 origin 里存的 rectScale（高清升级过的瓦片是 2，普通瓦片是 1）。
+    // 无条件写 1 会让「升级 → 拼图 → 退回 → 从 _groupCache 重载」的瓦片把
+    // 缩略图坐标当成像素坐标用，整块 UV 缩到图集左上角。
+    t.rectScale = t.origin.rectScale ?? 1;
     delete t.packKey;
     any = true;
   }

@@ -111,6 +111,16 @@ export class TileBudget {
 
   /** 记录瓦片引用的纹理 key，并递增其引用计数 */
   registerTileTextures(url: string, textureKeys: string[]): void {
+    // 同一个 url 重新登记（LOD 重载 / 换高清图后重拼）时，先把上一次的计数减回去：
+    // 直接覆盖 map 会让旧键的引用数永远悬着，共享纹理再也回收不掉。
+    const prev = this._tileTextureKeys.get(url);
+    if (prev) {
+      for (const key of prev) {
+        const n = (this._textureRefs.get(key) ?? 0) - 1;
+        if (n > 0) this._textureRefs.set(key, n);
+        else this._textureRefs.delete(key);
+      }
+    }
     this._tileTextureKeys.set(url, textureKeys);
     const node = this.host.nodes.get(url);
     if (node) {

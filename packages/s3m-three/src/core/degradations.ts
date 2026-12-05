@@ -60,9 +60,13 @@ export function planDegradations(
 
   const messages = policy === 'warn' ? fresh.map((k) => MESSAGES[k] ?? `[s3m] 降级：${k}`) : [];
 
-  if (policy === 'throw' && fresh.length > 0) {
+  // 判据是 `incoming` 而不是 `fresh`：`known` 是**跨瓦片累积**的（挂在
+  // `stats.degradations` 上），第二块同类降级瓦片的 `fresh` 必然为空 —— 用它当条件
+  // 就变成「只拒绝第一块，其余全部放行并画出来」。去重只服务于日志，不服务于策略。
+  if (policy === 'throw' && incoming.length > 0) {
+    const listed = fresh.length > 0 ? fresh : incoming;
     const err = new Error(
-      `[s3m] 数据包含当前实现不完整的特性，已按 unsupported: "throw" 拒绝：${fresh.join(', ')}。` +
+      `[s3m] 数据包含当前实现不完整的特性，已按 unsupported: "throw" 拒绝：${listed.join(', ')}。` +
         `详见 docs/FORMAT-NOTES.md`
     ) as Error & { permanent?: boolean };
     // 格式层面的能力缺失，重试一万次也不会变好

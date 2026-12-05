@@ -925,7 +925,6 @@ export class S3MTileset {
         return;
       }
       const texKeys = (buildRes as any).textureKeys ?? (group.userData?.textureKeys as string[] | undefined) ?? Object.keys(tile.textures ?? {});
-      this.registerTileTextures(url, texKeys);
 
       const childUrlOf = (rel?: string | null): string | null =>
         this.isS3MV1 ? s3m1ChildUrl(url, rel) : resolveUrl(dirOf(url), rel);
@@ -981,6 +980,11 @@ export class S3MTileset {
       };
 
       this.nodes.set(url, node);
+      // 纹理引用计数必须在 `nodes.set()` **之后**登记：`registerTileTextures` 会把
+      // keys 同时挂到节点上（`node.textureKeys`），节点还不存在的时候就登记，
+      // 一是节点拿不到 keys，二是这中间一旦抛异常，已递增的 `_textureRefs` 永不递减
+      // —— 共享纹理永远回收不掉。
+      this.registerTileTextures(url, texKeys);
       // 成功之后必须清掉退避记录：`pendingWork` 把它们算成「还有活要干」，
       // 残留条目会让按需渲染的宿主永远 triggerRepaint() 空转（60fps 白耗 GPU）；
       // `_retryCount` 不归零还会跨小时累计，把正常瓦片误判成永久失败。

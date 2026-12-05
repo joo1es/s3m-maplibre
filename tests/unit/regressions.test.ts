@@ -26,6 +26,9 @@ import { buildTileObjects } from '../../packages/s3m-three/src/render/GeometryBu
 import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages/s3m-three/src/tileset/S3MTileset';
 import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
 import { parsePickInfoEntries } from '../../packages/s3m-three/src/core/S3MBParser';
+import { authFetch } from '../../packages/s3m-three/src/core/AuthFetch';
+import { planDegradations } from '../../packages/s3m-three/src/core/degradations';
+import { createOutlineMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
 import { BinaryReader } from '../../packages/s3m-three/src/core/BinaryReader';
 import { makeCubeDistanceSampler } from '../../packages/s3m-three/src/analysis/viewshed';
 import { packRGBADepth } from '../../packages/s3m-three/src/analysis/depth';
@@ -1617,5 +1620,211 @@ describe('28. 混合内嵌 + 外部图集：拼图不能把外部条目一起覆
     expect(tp.A!.width).toBe(4);
     expect(tp.A!.packed).toBe(false);
     expect(tp.C!.width).toBe(8);
+  });
+});
+
+/* ==================================================================
+ * 29~34：P1（高危）第一批
+ * ================================================================== */
+
+/* -------------------------------------------------- 29. authFetch 请求头 */
+
+/**
+ * `{ ...hookHeaders, ...init?.headers }` 展开会把调用方传进来的 `Headers` 实例
+ * 变成 `{}` —— 静默丢掉**全部**调用方请求头（Range / If-None-Match / 自定义
+ * token 一起消失）；传元组数组则展开成数字键，`fetch` 直接报 illegal header。
+ */
+describe('29. authFetch 合并 headers 不能丢掉调用方的头', () => {
+  const auth = (async () => ({ headers: { 'X-Hook': '1' } })) as never;
+
+  async function call(init?: RequestInit) {
+    let seen: RequestInit | undefined;
+    const fake = (async (_url: string, i?: RequestInit) => {
+      seen = i;
+      return new Response(null, { status: 200 });
+    }) as unknown as typeof fetch;
+    await authFetch('http://example.com/a.s3mb', auth, 'tile', init, fake);
+    return new Headers(seen?.headers as HeadersInit);
+  }
+
+  test('Headers 实例：调用方的头必须保留', async () => {
+    const headers = await call({ headers: new Headers({ 'X-Own': '2' }) });
+    expect(headers.get('X-Own')).toBe('2');
+    expect(headers.get('X-Hook')).toBe('1');
+  });
+
+  test('元组数组：合法写入，且同名头由调用方覆盖（大小写不敏感）', async () => {
+    const headers = await call({ headers: [['x-hook', 'override']] });
+    expect(headers.get('x-hook')).toBe('override');
+  });
+});
+
+/* ------------------------------------------ 30. unsupported: 'throw' 策略 */
+
+/**
+ * `planDegradations` 的 `known` 是**跨瓦片累积**的（挂在 `stats.degradations`），
+ * 判据写成 `fresh.length > 0` 就变成「只拒绝第一块降级瓦片」：第二块同类瓦片的
+ * `fresh` 必然为空 → 不抛错 → 静默画出来。去重只服务于日志，不服务于策略。
+ */
+describe('30. unsupported 为 throw 时必须拒绝每一块降级瓦片', () => {
+  test('同一类降级出现第二块时仍然报错', () => {
+    const first = planDegradations(['gaussian-splatting-points'], [], 'throw');
+    expect(first.error).toBeDefined();
+    const second = planDegradations(['gaussian-splatting-points'], first.known, 'throw');
+    expect(second.error).toBeDefined();
+    // 已知集合不会因此膨胀
+    expect(second.known).toEqual(['gaussian-splatting-points']);
+  });
+});
+
+/* --------------------------------------------- 31. 未绑单体顶点的 batchId */
+
+/**
+ * `new Float32Array(n)` 零初始化会把「没有绑到任何单体」的顶点算成 0 号单体 ——
+ * 选中 / 改色 / 隐藏 0 号单体时这些顶点一起跟着变。实例化路径与 `TileGeometry`
+ * 都填 -1，着色器里也是 `batchVar >= 0.0` 才算「有单体」。
+ */
+describe('31. 没被单体覆盖的顶点 batchId 必须是 -1', () => {
+  test('只覆盖前 3 个顶点时，后 3 个是 -1', () => {
+    const parts: number[] = [];
+    const u32 = (v: number) => parts.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff);
+    const str = (s: string) => {
+      const b = new TextEncoder().encode(s);
+      u32(b.length);
+      parts.push(...b);
+    };
+    u32(1); // 条目数
+    str('G');
+    u32(1); // selectCount
+    u32(5); // smid
+    u32(1); // 段数
+    u32(0); // vertexOffset
+    u32(3); // vertexCount —— 只盖住 0..2
+
+    const r = new BinaryReader(new Uint8Array(parts).buffer);
+    const vp = {
+      verticesCount: 6,
+      instanceIndex: -1,
+      vertexAttributes: [] as unknown[],
+      attrLocation: {} as Record<string, number>,
+    };
+    parsePickInfoEntries(r, { G: { vertexPackage: vp } } as never, 3);
+
+    const attr = (vp.vertexAttributes as { semantic: string; data: Uint8Array }[]).find(
+      (a) => a.semantic === 'batchId'
+    )!;
+    const batchIds = new Float32Array(attr.data.buffer, attr.data.byteOffset, 6);
+    expect([...batchIds]).toEqual([0, 0, 0, -1, -1, -1]);
+  });
+});
+
+/* ------------------------------------------------------ 32. rectScale 不能丢 */
+
+/**
+ * 高清升级后 `tex.width` 是 2×、`rectScale = 2`，而 `subTexInfos` 仍是缩略图坐标。
+ * `origin` 不存 `rectScale`、`unpackBlockTextures` 又无条件写 1 —— 从 `_groupCache`
+ * 重载的瓦片会用缩略图坐标除以 2× 宽度：整块 UV 缩进图集左上角。
+ */
+describe('32. 拼图退回要还原 rectScale', () => {
+  const rgba = (v: number) => {
+    const d = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < 16; i++) {
+      d[i * 4] = v;
+      d[i * 4 + 3] = 255;
+    }
+    return d;
+  };
+
+  test('升级过的图集退回后 rectScale 仍是 2', () => {
+    const sub = [{ subName: 'A', offsetX: 0, offsetY: 0, width: 4, height: 4, bindings: [] }];
+    const tile = {
+      texturePackage: {
+        // 高清图：8×8，subTexInfos 还是缩略图坐标（4×4）→ rectScale = 2
+        A: {
+          id: 'A',
+          width: 8,
+          height: 8,
+          compressType: 0,
+          pixelFormat: 28,
+          data: rgba(10),
+          subTexInfos: sub,
+          rectScale: 2,
+        },
+        B: { id: 'B', width: 4, height: 4, compressType: 0, pixelFormat: 28, data: rgba(20), subTexInfos: sub },
+      },
+      geoPackage: {},
+    } as never;
+
+    rebuildBlockTextureState(tile);
+    unpackBlockTextures(tile);
+
+    const tp = (tile as { texturePackage: Record<string, { rectScale?: number; width: number }> }).texturePackage;
+    expect(tp.A!.width).toBe(8);
+    expect(tp.A!.rectScale).toBe(2);
+    // 没升级过的仍是 1
+    expect(tp.B!.rectScale).toBe(1);
+  });
+});
+
+/* ------------------------------------- 33. 纹理引用计数登记时序 */
+
+/**
+ * `registerTileTextures()` 会把 keys 同时挂到 `node.textureKeys`，而 `_load()`
+ * 原来在 `nodes.set()` **之前**就登记：节点拿不到 keys（`_tileTextureKeys` 成了
+ * 唯一记录），且登记与建节点之间一旦抛异常，已递增的 `_textureRefs` 永不递减。
+ */
+describe('33. 纹理引用计数要在节点登记之后记', () => {
+  test('加载完成后 node.textureKeys 与引用计数都到位', async () => {
+    const ts = mkTileset({
+      useWorker: false,
+      onError: () => {},
+      buildTile: async () => ({ group: new THREE.Group(), stats: { meshes: 1 }, textureKeys: ['T1', 'T2'] }),
+    }) as any;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => new ArrayBuffer(4),
+    })) as never;
+    ts._parseClassicTile = async () => ({
+      tile: {
+        version: 1,
+        compressedType: 0,
+        options: 0,
+        groupNode: { pageLods: [] },
+        geoPackage: {},
+        textures: {},
+        materials: { materials: [] },
+        pickInfo: {},
+        bytesRead: 0,
+        bytesTotal: 0,
+      },
+    });
+
+    const url = 'http://example.com/tex.s3mb';
+    await ts._load(url);
+
+    const node = ts.nodes.get(url);
+    expect(node.textureKeys).toEqual(['T1', 'T2']);
+    const refs = ts._budget._textureRefs as Map<string, number>;
+    expect(refs.get('T1')).toBe(1);
+    expect(refs.get('T2')).toBe(1);
+  });
+});
+
+/* ------------------------------------------ 34. 外扩法线不能被转两次 */
+
+/**
+ * `OUTLINE_VERT` 先把法线乘 `s3mRot` 再当外扩方向，紧接着又把整个 `p` 绕 pivot
+ * 转一次 —— 法线实际转了 2θ，旋转过的单体轮廓会扭/内陷。
+ * 外扩量必须在**未旋转的局部空间**里加，交给后面那一次旋转统一处理。
+ */
+describe('34. 外扩轮廓的法线只能旋转一次', () => {
+  test('外扩项用的是原始 normal，不是 s3mRot * normal', () => {
+    const mat = createOutlineMaterial(createSharedUniforms());
+    expect(mat.vertexShader).not.toContain('( s3mRot * normal ) * uWidth');
+    expect(mat.vertexShader).toContain('normal * uWidth');
+    // 整个 p 仍然要绕 pivot 旋转一次
+    expect(mat.vertexShader).toContain('p = s3mRot * ( p - s3mPivot ) + s3mPivot');
   });
 });
