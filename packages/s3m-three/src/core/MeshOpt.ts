@@ -437,6 +437,9 @@ export async function parseMeshOptGeometry(
  * 与标准骨架相比只多了一个 `compressedSize`，其余字段顺序一致；
  * primitiveType = 13 时索引未压缩，直接是 uint32 数组。
  */
+/** 单个索引包的索引数上限（畸形字段兜底，真实瓦片远小于它） */
+const MAX_INDEX_COUNT = 16_777_216;
+
 export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexPackage[]> {
   const decoder = await loadMeshoptDecoder();
   const count = r.i32();
@@ -444,7 +447,6 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
 
   for (let i = 0; i < count; i++) {
     const indexCount = r.i32();
-    if (indexCount < 1) continue;
 
     const declaredIndexType = r.u8();
     const useIndex = r.u8();
@@ -452,6 +454,11 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
     r.skip(1);
 
     const size = r.i32();
+    // 索引数上限：`new Uint8Array(indexCount * 4)` 之前必须拦住，否则畸形字段
+    // 直接要 8.5 GB。真实瓦片远小于这个量级。
+    if (indexCount > MAX_INDEX_COUNT) {
+      throw new Error(`[s3m] MeshOpt 索引数异常：indexCount=${indexCount}`);
+    }
     let indices: Uint8Array;
 
     if (primitiveType === UNCOMPRESSED_INDEX) {
@@ -461,12 +468,17 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
       const src = r.bytes(size);
       r.align4();
       // meshopt 永远解成 uint32
-      indices = new Uint8Array(indexCount * 4);
-      decoder.decodeIndexBuffer(indices, indexCount, 4, src);
+      indices = new Uint8Array(Math.max(0, indexCount) * 4);
+      if (indexCount > 0) decoder.decodeIndexBuffer(indices, indexCount, 4, src);
     }
 
     const passNames = r.strings(r.i32());
     r.align4();
+
+    // indexCount === 0 的包也要把上面这些字节读完（包头 + payload + passNames），
+    // 只是不产出包。以前在读完 indexCount 就 `continue`，后面的字节被当成下一个包的
+    // 包头，整条流从此错位。
+    if (indexCount < 1) continue;
 
     // MeshOpt 包里的 indexType 字段不可信（实测恒为 0，而数据是 4 字节/索引）。
     // 以实际字节宽度为准写回 indexType，否则下游会按 uint16 读，索引值全错。

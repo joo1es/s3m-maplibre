@@ -119,7 +119,9 @@ export async function transcodeCRN(
 
     // 只解第 0 层：DXT1 每 4×4 块 8 字节，DXT3/5 是 16 字节
     const blockSize = dxtFormat === 1 ? 8 : 16;
-    const dstSize = Math.max(1, width >> 2) * Math.max(1, height >> 2) * blockSize;
+    // 块数要**向上取整**：DXT 的最后一列/行块会被补齐到 4×4，宽高不是 4 的倍数时
+    // `width >> 2` 会少算一块 —— 输出缓冲比 crunch 实际写入的少，堆越界。
+    const dstSize = Math.max(1, (width + 3) >> 2) * Math.max(1, (height + 3) >> 2) * blockSize;
     const dstPtr = crunch._malloc(dstSize);
     if (!dstPtr) throw new Error('[s3m] crunch 分配输出缓冲失败');
     try {

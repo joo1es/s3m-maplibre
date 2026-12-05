@@ -191,7 +191,10 @@ function rawRGBA(tex: S3MTexture): { rgba: Uint8Array; hasAlpha: boolean } {
   }
   const out = new Uint8Array(width * height * 4);
   // RGBA / BGRA / ARGB / ABGR 都是 4 字节，前两个是「尾字节是 alpha」，后两个是「首字节是 alpha」
-  const swapRB = pixelFormat === PixelFormat.BGR || pixelFormat === PixelFormat.BGRA;
+  // ABGR 同时满足「alpha 在首字节」与「R/B 反序」：只按 alphaFirst 处理会把
+  // B 当成 R 写出去（整张图红蓝互换）。
+  const swapRB =
+    pixelFormat === PixelFormat.BGR || pixelFormat === PixelFormat.BGRA || pixelFormat === PixelFormat.ABGR;
   const alphaFirst = pixelFormat === PixelFormat.ARGB || pixelFormat === PixelFormat.ABGR;
   const src = hasAlpha ? 4 : 3;
   for (let i = 0, s = 0, d = 0; i < width * height; i++, s += src, d += 4) {

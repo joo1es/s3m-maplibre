@@ -139,9 +139,13 @@ function Decompress(rgba: Uint8Array, block: Uint8Array, nOffset: number, flags:
 
 /** 把 block 视为 uint16 数组：DXT1 的 565 快路径需要按 16 位读 */
 function asU16(view: Uint8Array): Uint16Array {
-  const start = view.byteOffset & ~1;
-  const len = (view.byteLength + (view.byteOffset & 1)) >> 1;
-  return new Uint16Array(view.buffer, start, len);
+  // 奇数偏移时必须先拷贝到对齐缓冲：`byteOffset & ~1` 会把起点往前挪 1 字节，
+  // 于是每个 16 位读值都错开半个字（首块颜色寄存器整个读错，第一块纹理变色）。
+  if ((view.byteOffset & 1) === 0) {
+    return new Uint16Array(view.buffer, view.byteOffset, view.byteLength >> 1);
+  }
+  const copy = view.slice();
+  return new Uint16Array(copy.buffer, 0, copy.byteLength >> 1);
 }
 
 function DecompressImage565(rgb565: Uint16Array, width: number, height: number, blocks: Uint16Array): Uint16Array {

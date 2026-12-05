@@ -125,12 +125,22 @@ export function parseGroupNode(r: BinaryReader, version: number): GroupNode {
 
 /* ------------------------------------------------------------ 顶点数据包 */
 
-function parseVertex(r: BinaryReader, vp: VertexPackage): void {
+/** 单块瓦片的顶点数上限：超过它只能是畸形长度字段（S3M1 那条路也用同一个量级） */
+const MAX_VERTICES = 8_000_000;
+
+/** @internal 仅供单测喂合成 buffer：畸形长度字段的上限校验 */
+export function parseVertex(r: BinaryReader, vp: VertexPackage): void {
   const count = r.u32();
   vp.verticesCount = count;
   if (count === 0) return;
   const dim = r.u16();
   r.u16(); // stride 字段不可信，官方也忽略它
+  // 畸形输入必须在这里拦住：`count = 0x3FFFFFFF` + `dim = 0` 时下面的 `bytes(0)` 合法，
+  // 但把 verticesCount 记成 43 亿，随后 `parseVertexColor` 会 `new Uint8Array(count*4)`
+  // —— 一次性 4.29 GB，页面直接 OOM 而不是报错。
+  if (count > MAX_VERTICES || dim < 1 || dim > 4) {
+    throw new Error(`[s3m] 顶点数据包异常：count=${count} dim=${dim}`);
+  }
   pushAttr(vp, 'position', r.bytes(count * dim * 4), dim, dim * 4);
 }
 

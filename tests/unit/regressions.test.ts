@@ -25,7 +25,7 @@ import * as THREE from 'three';
 import { buildTileObjects } from '../../packages/s3m-three/src/render/GeometryBuilder';
 import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages/s3m-three/src/tileset/S3MTileset';
 import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
-import { parseInstanceInfo, parsePickInfoEntries, parseVertexAttrExtension } from '../../packages/s3m-three/src/core/S3MBParser';
+import { parseInstanceInfo, parsePickInfoEntries, parseVertex, parseVertexAttrExtension } from '../../packages/s3m-three/src/core/S3MBParser';
 import { authFetch } from '../../packages/s3m-three/src/core/AuthFetch';
 import { sanitizeFastjson } from '../../packages/s3m-three/src/core/AttributeQuery';
 import { planDegradations } from '../../packages/s3m-three/src/core/degradations';
@@ -33,6 +33,9 @@ import { createOutlineMaterial } from '../../packages/s3m-three/src/render/Style
 import { BinaryReader } from '../../packages/s3m-three/src/core/BinaryReader';
 import { deinterleave, dropCoincidentTriangles } from '../../packages/s3m-three/src/core/TileGeometry';
 import { decodeColorRgba8 } from '../../packages/s3m-three/src/core/Draco';
+import { decodeTextureData } from '../../packages/s3m-three/src/core/TextureDecode';
+import { PixelFormat } from '../../packages/s3m-three/src/core/TextureFormat';
+import { parseMeshOptIndexPackages } from '../../packages/s3m-three/src/core/MeshOpt';
 import { makeCubeDistanceSampler } from '../../packages/s3m-three/src/analysis/viewshed';
 import { packRGBADepth } from '../../packages/s3m-three/src/analysis/depth';
 import { createDatasetUniforms } from '../../packages/s3m-three/src/render/DatasetStyle';
@@ -2618,5 +2621,112 @@ describe('51. sanitizeFastjson 只改字面量，不碰字符串值', () => {
   test('只有 0.5F 这种后缀也要触发净化（判据不能漏 f/F）', () => {
     // 直接走净化器本身即可：判据在 _parse 里，这里钉住「净化后能解析」
     expect(JSON.parse(sanitizeFastjson('{"v":0.5F}'))).toEqual({ v: 0.5 });
+  });
+});
+
+/* ==================================================================
+ * 52~54：P1 收尾第三批（畸形输入兜底 / 纹理格式）
+ * ================================================================== */
+
+/* ------------------------ 52. 畸形顶点数不能变成 GB 级分配 */
+
+/**
+ * `count = 0x3FFFFFFF` + `dim = 0` 时 `count * dim * 4 === 0`，字节检查完全合法，
+ * 但 `verticesCount` 已被记成 43 亿 —— 随后 `parseVertexColor`（count=0 分支）
+ * 直接 `new Uint8Array(verticesCount * 4)`，一次性 4.29 GB，页面 OOM 而不是报错。
+ */
+describe('52. 顶点数据包的畸形长度字段必须早拒', () => {
+  function buildVertexHeader(count: number, dim: number): ArrayBuffer {
+    const buf = new Uint8Array(4 + 2 + 2);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, count, true);
+    dv.setUint16(4, dim, true);
+    dv.setUint16(6, 0, true);
+    return buf.buffer;
+  }
+
+  test('dim = 0 + 巨大 count：抛错而不是记下 43 亿顶点', () => {
+    const r = new BinaryReader(buildVertexHeader(0x3fffffff, 0));
+    const vp = { verticesCount: 0, instanceIndex: -1, vertexAttributes: [], attrLocation: {} };
+    expect(() => parseVertex(r, vp as never)).toThrow(/顶点数据包异常/);
+  });
+
+  test('count 超上限：抛错', () => {
+    const r = new BinaryReader(buildVertexHeader(0x3fffffff, 3));
+    const vp = { verticesCount: 0, instanceIndex: -1, vertexAttributes: [], attrLocation: {} };
+    expect(() => parseVertex(r, vp as never)).toThrow(/顶点数据包异常/);
+  });
+});
+
+/* ---------------------- 53. MeshOpt 索引包：上限 + 不失步 */
+
+/**
+ * `indexCount === 0` 的包以前在读完 indexCount 就 `continue`：包头剩下的字段、
+ * payload、passNames 全留在流里，下一个包从头读就是错位的字节，整条流从此崩。
+ */
+describe('53. MeshOpt 索引包：空包也要把字节读完', () => {
+  test('indexCount = 0 的包被跳过，但它后面的包仍能正确解析', async () => {
+    // 直接构造「两个包，第一个 indexCount = 0」的流。解码器在零索引时不该被调用，
+    // 所以这里用未压缩索引（primitiveType = 13）就能跑通。
+    const parts: number[] = [];
+    const u8 = (v: number) => parts.push(v & 0xff);
+    const u32 = (v: number) => {
+      parts.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+    };
+    const i32 = (v: number) => u32(v >>> 0);
+    const str = (s: string) => {
+      const b = new TextEncoder().encode(s);
+      u32(b.length);
+      parts.push(...b);
+    };
+
+    i32(2); // 包数
+
+    // 包 1：indexCount = 0，但带 1 个 passName
+    i32(0);
+    u8(3); u8(1); u8(13); u8(0);
+    i32(0); // size
+    i32(1); str('Mtr_Empty'); // passNames
+    // 包 1 结尾的 align4 由调用方按 4 字节对齐补
+    while (parts.length % 4 !== 0) u8(0);
+
+    // 包 2：indexCount = 3，未压缩 uint32
+    i32(3);
+    u8(3); u8(1); u8(13); u8(0);
+    i32(3);
+    u32(0); u32(1); u32(2);
+    while (parts.length % 4 !== 0) u8(0);
+    i32(1); str('Mtr_Ok');
+    while (parts.length % 4 !== 0) u8(0);
+
+    const r = new BinaryReader(new Uint8Array(parts).buffer);
+    const packs = await parseMeshOptIndexPackages(r);
+    expect(packs).toHaveLength(1);
+    expect(packs[0]!.indexCount).toBe(3);
+    expect(packs[0]!.passNames).toEqual(['Mtr_Ok']);
+  });
+});
+
+/* ------------------------------ 54. 纹理字节序 / CRN 输出尺寸 */
+
+/**
+ * `rawRGBA` 的 `swapRB` 只认 BGR / BGRA。ABGR 是「alpha 在首字节 + R/B 反序」，
+ * 只按 alphaFirst 取会让 B 当 R 写出去 —— 整张图红蓝互换。
+ */
+describe('54. ABGR 纹理要同时处理 alpha 前缀与 R/B 反序', () => {
+  test('ABGR 四个通道落到 RGBA 的正确位置', async () => {
+    // 2 个像素：像素 0 = (A=10, B=20, G=30, R=40)，像素 1 = (A=50, B=60, G=70, R=80)
+    const data = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+    const out = await decodeTextureData({
+      code: 't',
+      level: 0,
+      width: 2,
+      height: 1,
+      compressType: 0,
+      pixelFormat: PixelFormat.ABGR,
+      data,
+    } as never);
+    expect(out.rgba).not.toBeNull();
+    expect([...out.rgba!.slice(0, 8)]).toEqual([40, 30, 20, 10, 80, 70, 60, 50]);
   });
 });
