@@ -30,7 +30,10 @@ import {
 } from './StyleMaterial.js';
 import { GPUPathManager } from './GPUPathManager.js';
 
-const PICK_VERT = /* glsl */ `
+/** @internal 拾取顶点着色器。导出只为单测能断言「剖切通道接上了」 */
+export const PICK_VERT = /* glsl */ `
+  #include <clipping_planes_pars_vertex>
+
   attribute float aBatchId;
   #ifdef USE_INSTANCING
     // 实例化：单体粒度在实例上，顶点属性里没有可用的 batchId
@@ -82,22 +85,34 @@ const PICK_VERT = /* glsl */ `
     p.z += sel * uSelElevation;
 
     #ifdef USE_INSTANCING
-      gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4( p, 1.0 );
+      vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4( p, 1.0 );
     #else
-      gl_Position = projectionMatrix * modelViewMatrix * vec4( p, 1.0 );
+      vec4 mvPosition = modelViewMatrix * vec4( p, 1.0 );
     #endif
+    // 剖切面挂在 renderer 上（图层级，见 analysis/clipping.ts），拾取这趟用的是同一个
+    // renderer，接上 three 的 clipping 通道就自动跟着裁 —— 被切掉的几何不能再被点中。
+    #include <clipping_planes_vertex>
+    gl_Position = projectionMatrix * mvPosition;
     // 点云也用这条着色器：不写 gl_PointSize 时光栅化出来只有 1px，
     // 跟显示尺寸（2px）不匹配，点云会很难点中。对 Mesh 图元这行被忽略。
     gl_PointSize = 2.0;
   }
 `;
 
-const PICK_FRAG = /* glsl */ `
+/** @internal 拾取片元着色器。导出只为单测能断言 batch 编码前取整 */
+export const PICK_FRAG = /* glsl */ `
+  #include <clipping_planes_pars_fragment>
+
   uniform float uObjectId;
   varying float vBatch;
   void main() {
+    #include <clipping_planes_fragment>
+
+    // vBatch 是 varying：三角形三个顶点同一个值时插值也不是精确整数，可能差 1 ULP。
+    // 直接 b = vBatch + 1.0 拿去 mod/floor，256*k 会解成 256*k-1、-1 会解成 -2
+    // （单体号整体偏一位）。先取整再编码。
+    float b = floor( vBatch + 0.5 ) + 1.0;
     float o = uObjectId + 1.0;
-    float b = vBatch + 1.0;
     gl_FragColor = vec4(
       mod( o, 256.0 ) / 255.0,
       floor( o / 256.0 ) / 255.0,
@@ -125,7 +140,8 @@ interface PickUserData {
   [key: string]: unknown;
 }
 
-function createPickMaterial(objectId: number): THREE.ShaderMaterial {
+/** @internal 通用拾取材质（非泼溅）。导出只为单测断言 clipping 已打开 */
+export function createPickMaterial(objectId: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uObjectId: { value: objectId },
@@ -134,6 +150,9 @@ function createPickMaterial(objectId: number): THREE.ShaderMaterial {
       uSelWhole: { value: 0 },
       uSelElevation: { value: 0 },
     },
+    // 拾取材质必须拿同一套剖切：否则被剖掉的几何照样能点中（点击处出现一个
+    // 「画面里没有」的单体）。平面挂在 renderer 上，ShaderMaterial 要显式打开。
+    clipping: true,
     vertexShader: PICK_VERT,
     fragmentShader: PICK_FRAG,
     side: THREE.DoubleSide,
@@ -154,6 +173,15 @@ export class Picker {
   readonly size: number;
   private target: THREE.WebGLRenderTarget | null = null;
   private readonly buf = new Uint8Array(4);
+  /**
+   * 本实例创建过的拾取材质 → 它挂在哪个 mesh 的 userData 上。
+   *
+   * 拾取材质是「按需创建、缓存在 mesh.userData」的，既不归瓦片所有、也不归场景所有：
+   * 没有这张表，换上下文（`restoreContext` 会重建 Picker）或卸载瓦片时就没人释放它，
+   * 每块描过的瓦片都白留一份 program + uniform。释放时要把 userData 上的引用一起清掉，
+   * 否则下次拾取会拿到「已 dispose 的材质」继续当缓存用。
+   */
+  private readonly _owned = new Map<THREE.Material, PickUserData>();
 
   constructor(renderer: THREE.WebGLRenderer, options: { size?: number } = {}) {
     this.renderer = renderer;
@@ -268,6 +296,7 @@ export class Picker {
       const isSplat = ud.isGaussianSplat === true;
       if (!ud.pickMaterial) {
         ud.pickMaterial = isSplat ? createSplatPickMaterial(ud.pickId) : createPickMaterial(ud.pickId);
+        this._owned.set(ud.pickMaterial, ud);
       }
       if (!isSplat && (mesh as THREE.InstancedMesh).isInstancedMesh) instancedPickIds.add(ud.pickId);
       const pm = ud.pickMaterial as THREE.ShaderMaterial;
@@ -345,5 +374,26 @@ export class Picker {
   dispose(): void {
     this.target?.dispose();
     this.target = null;
+    for (const [mat, ud] of this._owned) {
+      // 缓存引用一起清掉：材质已经作废，留着会让下一次拾取直接拿来用
+      if (ud.pickMaterial === mat) ud.pickMaterial = undefined;
+      mat.dispose();
+    }
+    this._owned.clear();
+  }
+
+  /**
+   * 释放某块网格的拾取材质（瓦片淘汰时调）。
+   *
+   * `TileRegistry.unregisterTile` 走这条路，而不是等 `Picker.dispose()` —— 瓦片是
+   * 运行中反复进出的，堆到卸载才统一释放等于一直涨。
+   */
+  releasePickMaterial(mesh: THREE.Object3D): void {
+    const ud = mesh.userData as PickUserData;
+    const mat = ud.pickMaterial;
+    if (!mat) return;
+    ud.pickMaterial = undefined;
+    this._owned.delete(mat);
+    mat.dispose();
   }
 }

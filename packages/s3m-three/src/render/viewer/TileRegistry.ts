@@ -71,6 +71,13 @@ export interface TileRegistryHost {
   unindexMeshSmids(mesh: THREE.Mesh): void;
   /** 可选钩子（回归测试会单独 stub 它）；不传时直接走 `picks.releasePickId` */
   releasePickId?(id: number): void;
+  /**
+   * 释放一块网格的 GPU 拾取材质。可选：不传时（老宿主 / 单测）就留着不释放。
+   *
+   * 拾取材质由 `Picker` 按需创建并缓存在 `mesh.userData.pickMaterial`，瓦片淘汰
+   * 只清 `pickId` 的话，那份 program + uniform 会跟着瓦片一起变成孤儿。
+   */
+  releasePickMaterial?(mesh: THREE.Object3D): void;
   requestRepaint(): void;
   /** 宿主手势是否进行中（适配层驱动） */
   interacting(): boolean;
@@ -308,6 +315,8 @@ export class TileRegistry {
         else this.host.picks.releasePickId(obj.userData.pickId);
         obj.userData.pickId = undefined;
       }
+      // 拾取材质归网格所有，跟着网格一起走（放在 pickId 之后：它按 userData 找人）
+      this.host.releasePickMaterial?.(obj);
       if (obj.isMesh) {
         const wasSelected = this.host.sel.selectedMeshes.includes(obj);
         if (wasSelected) {

@@ -113,6 +113,22 @@ export class EdgeDecorator {
   private _gpuEdge: GpuEdgePass | null = null;
   /** 给 GPU 描边传色用的临时 Color，避免每帧 new */
   private readonly _gpuEdgeColor = new THREE.Color();
+  /**
+   * 分帧建棱线的代数。
+   *
+   * `setEdges` / `disposeEdgeGeometry` 都会递增它，deferred step 发现代数变了就停手。
+   * 没有它时：一次 `setEdges(true)` 排出几十个 setTimeout，中途瓦片淘汰（几何已释放）、
+   * 或者用户关掉棱线，旧的 step 仍会继续给那些网格挂棱线 —— 既漏显存又画在空处。
+   */
+  private _edgeEpoch = 0;
+  /**
+   * 淡出通道的代数。
+   *
+   * 「关棱线」是 1→0 补间，淡完才 dispose 几何。但淡出途中重新开棱线时，那条补间的
+   * `onComplete` 照样会来 —— 它会直接 dispose 掉**刚建好的**新棱线（表现为「打开棱线
+   * 后闪一下就没了」）。每次 `setEdges` 递增，旧回调认出自己过期就不再动手。
+   */
+  private _fadeEpoch = 0;
 
   constructor(private readonly host: EdgeHost) {
     const style = host.style;
@@ -284,6 +300,8 @@ export class EdgeDecorator {
     this._enabled = modes.enabled;
     this.host.style.edges = edges;
     this.host.styleTarget.edges = edges;
+    // 这一趟之后，之前排的淡出收尾一律作废（见 `_fadeEpoch`）
+    const fadeEpoch = ++this._fadeEpoch;
 
     // 数据自带的棱线：直接切可见性（forceCpuEdges 时永远收起，改由 CPU 现算）。
     // 只遍历注册时收集好的那批 LineSegments —— 全数据集 traverse 在几千节点下太贵。
@@ -307,6 +325,11 @@ export class EdgeDecorator {
         this.host.animator.to('style.edgeFade', 0, {
           ...transition,
           onComplete: () => {
+            // 淡出途中又开了棱线（或换了画法）：新棱线不能被我这里拆掉
+            if (fadeEpoch !== this._fadeEpoch) {
+              transition?.onComplete?.();
+              return;
+            }
             this.disposeEdgeGeometry();
             this.host.requestRepaint();
             transition?.onComplete?.();
@@ -333,15 +356,7 @@ export class EdgeDecorator {
         ud.nativeEdges = ud.nativeEdgesRaw === true && this.host.style.forceCpuEdges !== true;
         return !ud.nativeEdges && this._needsEdgeDecoration(ud);
       });
-    let i = 0;
-    const step = (): void => {
-      const t0 = performance.now();
-      while (i < pending.length && performance.now() - t0 < 8) this._ensureEdgeDecoration(pending[i++]);
-      if (i < pending.length) setTimeout(step, 0);
-      else this.host.requestRepaint();
-    };
-    step();
-
+    this._scheduleEdgeBuild(pending);
     if (wantAnim) {
       // 从 0 起淡入：新建出来的棱线自动继承当前进度，不会半路冒出一条满亮度的线
       this._setEdgeFade(0);
@@ -349,6 +364,26 @@ export class EdgeDecorator {
     } else {
       this._setEdgeFade(1);
     }
+  }
+
+  /**
+   * 分帧建棱线：每 8ms 一片，剩余的下一个宏任务继续，避免几十万面卡住主线程。
+   *
+   * @param pending 待建网格
+   * @param epoch 发起时刻的代数；默认取当前值。测试传一个旧值即可验证「过期就停手」
+   *              （那正是「建到一半瓦片被淘汰」的等价条件）。
+   */
+  _scheduleEdgeBuild(pending: THREE.Mesh[], epoch: number = this._edgeEpoch): void {
+    let i = 0;
+    const step = (): void => {
+      // 代数变了（换画法 / 关闭 / 整体释放）或棱线已经关掉：这一趟作废
+      if (epoch !== this._edgeEpoch || !this._enabled) return;
+      const t0 = performance.now();
+      while (i < pending.length && performance.now() - t0 < 8) this._ensureEdgeDecoration(pending[i++]);
+      if (i < pending.length) setTimeout(step, 0);
+      else this.host.requestRepaint();
+    };
+    step();
   }
 
   /** 直接写棱线淡入乘子（不走动画通道） */
@@ -359,6 +394,9 @@ export class EdgeDecorator {
 
   /** 释放所有现算棱线几何（临界角 / 画法变了要重建，见 setEdges） */
   disposeEdgeGeometry(): void {
+    // 几何整体作废：还在分帧排队的建线任务必须停手，否则它们会继续往
+    // （可能已经被淘汰的）网格上挂新棱线，而那一趟没人再负责释放
+    this._edgeEpoch++;
     for (const p of this.host.pickables.values()) this.removeEdges(p.mesh);
   }
 
@@ -509,7 +547,12 @@ export class EdgeDecorator {
     if (this._shouldSkipAutoEdges(ud, '')) return;
 
     const posAttr = mesh.geometry.getAttribute('position');
-    const indexCount = mesh.geometry.index?.count ?? (posAttr ? posAttr.count : 0);
+    // 0 顶点 / 没有 position 的退化几何直接跳过。
+    // `mergeVerticesByPosition` 对这两种情况**原样返回入参**（省一次无意义拷贝），
+    // 后面那句 `welded.dispose()` 就会把 mesh 自己的几何的 GL 缓冲删掉；
+    // 而且 `EdgesGeometry` 读 `positionAttr.count` 会直接 TypeError。
+    if (!posAttr || posAttr.count === 0) return;
+    const indexCount = mesh.geometry.index?.count ?? posAttr.count;
     // 棱线是 CPU 端建的，超大几何直接跳过，避免拖慢加载
     if (indexCount > 120000) return;
 

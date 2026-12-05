@@ -396,6 +396,16 @@ export class DatasetManager {
       return entry;
     }
 
+    // `init()` 是异步的（拉 .scp → 解析 → 可能已经加载了根瓦片）。等它回来时数据集
+    // 可能已经被 removeDataset / clearDatasets / 图层卸载拿走了：此时 entry 已从表里
+    // 摘掉、root 已从场景移除、tileset 也已 dispose。继续往下走会往死 entry 写锚点、
+    // 对着已销毁的 tileset 算 align、甚至给使用者回调 onReady（表现是「删掉的数据集
+    // 又冒出来一个 ready」）。发现被拿走了就自己收尾，不再碰任何共享状态。
+    if (this.datasets.get(ds.id) !== entry) {
+      tileset.dispose();
+      return entry;
+    }
+
     entry.anchor = tileset.anchor;
     entry.baseAlignOffset = this.computeAlignOffset(tileset, ds.align);
     entry.userOffset = ds.heightOffset ?? 0;

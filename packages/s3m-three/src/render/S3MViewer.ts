@@ -616,6 +616,8 @@ export class S3MViewer {
       applyPointCloudStyle: (pc, selected) => this._styles.applyPointCloudStyle(pc, selected),
       indexMeshSmids: (mesh) => this._indexMeshSmids(mesh),
       unindexMeshSmids: (mesh) => this._unindexMeshSmids(mesh),
+      // 读 `this.picker` 而不是闭包捕获实例：换上下文时 Picker 会整个换掉
+      releasePickMaterial: (mesh) => this.picker?.releasePickMaterial(mesh),
       requestRepaint: repaint,
       interacting: () => this._interacting,
       calmWhileInteracting: () => this._calmWhileInteracting,
@@ -710,6 +712,9 @@ export class S3MViewer {
     this.picker = new Picker(this.renderer);
     // GPU 描边的 RT / 材质绑定在旧上下文上，整体丢弃，下一帧按需重建
     this._edges.disposeGpuEdge();
+    // 环境贴图的 PMREM 结果只活在 GPU 上（没有 CPU 副本），换了 renderer 就永久丢失 ——
+    // 不重建的话 `scene.environment` 是一张空纹理，金属度一高整片发黑。
+    this._lights.restoreContext();
     // 共享 uniform / 材质引用不变，three 重新编译着色器时会自然接管；
     // 这里只确保下一帧尽快驱动一次渲染。
     this._requestRepaint();

@@ -42,9 +42,11 @@ import {
   unpackBlockTextures,
 } from '../../packages/s3m-three/src/core/S3MBlockParser';
 import { createSharedUniforms, createStyledMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
-import { Picker } from '../../packages/s3m-three/src/render/Picker';
+import { Picker, PICK_FRAG, PICK_VERT, createPickMaterial } from '../../packages/s3m-three/src/render/Picker';
 import { transcodeCRN } from '../../packages/s3m-three/src/core/CRNDecode';
 import { S3MViewer } from '../../packages/s3m-three/src/render/S3MViewer';
+import { EdgeDecorator } from '../../packages/s3m-three/src/render/viewer/EdgeDecorator';
+import { SelectionDecorator } from '../../packages/s3m-three/src/render/viewer/SelectionDecorator';
 import { createSplatMaterial, createSplatPickMaterial } from '../../packages/s3m-three/src/render/SplatMaterial';
 import { buildClipPlanes, isPointKept } from '../../packages/s3m-three/src/analysis/clipping';
 
@@ -1945,5 +1947,387 @@ describe('36. removeDataset 要还池、摘集合、并重摆剩余数据集', (
     expect(reapplied).toBeGreaterThan(0);
     expect(refreshed).toBeGreaterThan(0);
     v.dispose();
+  });
+});
+
+/* ==================================================================
+ * 37~45：P1（高危）第三批
+ * ================================================================== */
+
+/* ------------------------------------- 37. 上下文恢复要重建环境贴图 */
+
+/**
+ * PMREM 的结果只活在 GPU 上（RT 纹理没有 CPU 副本）。`restoreContext` 换了 renderer
+ * 之后，`scene.environment` 指向的内容已经随旧上下文一起消失，three 在新 renderer 上
+ * 只能分配一张**空**纹理 —— 表现为「上下文恢复后金属材质整片发黑」。
+ */
+describe('37. restoreContext 要用留存的来源重建环境贴图', () => {
+  test('重建时带着原来的来源与强度，并先丢掉旧的 RT', () => {
+    const v = new S3MViewer() as any;
+    const lights = v._lights;
+    lights._envSource = 'http://example.com/env.hdr';
+    lights._envIntensity = 0.6;
+
+    const seen: unknown[] = [];
+    lights.envRT = { dispose: () => seen.push('rt') };
+    lights.setEnvironment = async (s: unknown, i: number) => {
+      seen.push([s, i]);
+    };
+
+    lights.restoreContext();
+
+    expect(seen[0]).toBe('rt'); // 旧 RT（旧上下文）先释放
+    expect(seen[1]).toEqual(['http://example.com/env.hdr', 0.6]);
+  });
+
+  test('没设过环境图就什么都不重建', () => {
+    const v = new S3MViewer() as any;
+    let called = 0;
+    v._lights.setEnvironment = async () => {
+      called++;
+    };
+    v._lights.restoreContext();
+    expect(called).toBe(0);
+  });
+
+  test('viewer.restoreContext 会把它接上', () => {
+    const v = new S3MViewer() as any;
+    v.canvas = {};
+    v._createRenderer = () => ({
+      dispose() {},
+      capabilities: { getMaxAnisotropy: () => 1 },
+      resetState() {},
+    });
+    v._syncTextureCapabilities = () => {};
+    v._analysis.applyClipping = () => {};
+    let restored = 0;
+    v._lights.restoreContext = () => {
+      restored++;
+    };
+    v.restoreContext({} as never);
+    expect(restored).toBe(1);
+  });
+});
+
+/* -------------------------- 38. setEnvironment 等待期间上下文换了 */
+
+/**
+ * `TextureLoader.loadAsync` 是异步的。等待期间上下文可能已经恢复（renderer 换了实例）
+ * 或图层被卸载 —— 回来时若照样 `new PMREMGenerator(旧 renderer)`，就是对着已作废的
+ * 实例跑 GPU 指令；即便不抛错，也会把旧请求的纹理盖到当前场景上。
+ */
+describe('38. setEnvironment 异步回来时要确认实例没被换掉', () => {
+  test('renderer 换了就丢弃结果，不改 scene.environment', async () => {
+    const v = new S3MViewer() as any;
+    const scene = new THREE.Scene();
+    v.scene = scene;
+    v.renderer = {};
+
+    const orig = THREE.TextureLoader.prototype.loadAsync;
+    let release!: (t: THREE.Texture) => void;
+    (THREE.TextureLoader.prototype as any).loadAsync = () => new Promise<THREE.Texture>((r) => (release = r));
+    try {
+      const p = v._lights.setEnvironment('http://example.com/a.hdr', 0.5);
+      // 上下文恢复：换了一个 renderer 实例
+      v.renderer = {};
+      release(new THREE.Texture());
+      // 旧实现会在这里抛（假 renderer 没有 compile / WebGL 状态）
+      await p;
+      expect(scene.environment).toBeNull();
+    } finally {
+      (THREE.TextureLoader.prototype as any).loadAsync = orig;
+    }
+  });
+});
+
+/* ------------------------ 39. 选中棱线材质必须跟着装饰一起释放 */
+
+/**
+ * 选中棱线的材质是**逐网格一份**（每次新建，绑各自的单体状态纹理）。
+ * `clearDecoration` 只 dispose 几何不 dispose 材质 —— 每切换一次选中就白扔一份
+ * program / uniform，反复点选几十次后 SD 崩溃前先是一堆孤儿材质。
+ */
+describe('39. clearDecoration 要释放逐网格的选中棱线材质', () => {
+  test('几何与材质都释放', () => {
+    const host = {
+      uniforms: { uSelMix: { value: 0 }, uDim: { value: 0 } },
+      style: {},
+      outlineMaterial: { uniforms: {} },
+      selectionEdgeMaterial: { uniforms: {} },
+      featureStyleManager: { featureStyles: new Map(), thematicElevation: new Map() },
+      smidMeshes: new Map(),
+      pointClouds: new Set(),
+      applyPointCloudStyle() {},
+      onPick() {},
+      requestRepaint() {},
+      createSelectionEdgeMaterial: () => new THREE.MeshBasicMaterial(),
+    } as never;
+
+    const sel = new SelectionDecorator(host);
+    const geo = new THREE.BufferGeometry();
+    const mat = new THREE.MeshBasicMaterial();
+    let geoDisposed = false;
+    let matDisposed = false;
+    geo.addEventListener('dispose', () => (geoDisposed = true));
+    mat.addEventListener('dispose', () => (matDisposed = true));
+
+    (sel as unknown as { _selectionEdgeMeshes: THREE.Mesh[] })._selectionEdgeMeshes = [
+      new THREE.Mesh(geo, mat),
+    ];
+
+    sel.clearDecoration();
+
+    expect(geoDisposed).toBe(true);
+    expect(matDisposed).toBe(true);
+  });
+});
+
+/* --------------------- 40. 淡出途中重开棱线，旧收尾不能拆新棱线 */
+
+/**
+ * 关棱线是 1→0 补间，淡完才 dispose 几何。但这条补间的 `onComplete` 照样会在
+ * 「淡出途中又打开棱线」之后到来 —— 它会把**刚建好的**新棱线整批拆掉，
+ * 表现为「打开棱线后闪一下就没了」。
+ */
+describe('40. 淡出收尾发现棱线已重开就停手', () => {
+  function makeDecorator() {
+    const transitions: Array<{ onComplete?: () => void }> = [];
+    const host = {
+      uniforms: { uEdgeFade: { value: 1 } },
+      style: { edges: true, edgeColor: '#ffffff', edgeWidth: 1.5, edgeOpacity: 0.6, opacity: 1 },
+      styleTarget: { edges: true },
+      animator: {
+        to: (_key: string, _v: number, opts: { onComplete?: () => void }) => transitions.push(opts),
+        unregister() {},
+        unregisterPrefix() {},
+      },
+      pickables: new Map<number, { mesh: THREE.Mesh }>(),
+      scene: null,
+      renderer: null,
+      camera: null,
+      authenticate: undefined,
+      requestRepaint() {},
+    } as never;
+    return { ed: new EdgeDecorator(host), transitions };
+  }
+
+  test('过期的淡出收尾不会 dispose 几何', () => {
+    const { ed, transitions } = makeDecorator();
+    let disposed = 0;
+    (ed as unknown as { disposeEdgeGeometry: () => void }).disposeEdgeGeometry = () => {
+      disposed++;
+    };
+
+    ed.setEdges(false, { duration: 120 });
+    const fadeOut = transitions.find((t) => typeof t.onComplete === 'function');
+    expect(fadeOut).toBeDefined();
+
+    ed.setEdges(true); // 淡出还没走完就重新打开
+    const before = disposed;
+    fadeOut!.onComplete!();
+    expect(disposed).toBe(before);
+  });
+});
+
+/* -------------------------- 41. 分帧建棱线的过期代数必须停手 */
+
+/**
+ * 一次 `setEdges(true)` 会排出几十个 setTimeout。中途瓦片被淘汰（几何已释放）或用户
+ * 关掉棱线时，旧的那一趟若不认代数，会继续给死网格挂棱线 —— 漏显存且画在空处。
+ */
+describe('41. 分帧建棱线：代数过期就不再动手', () => {
+  function makeDecorator() {
+    const host = {
+      uniforms: { uEdgeFade: { value: 1 } },
+      style: { edges: true, edgeColor: '#ffffff', edgeWidth: 1.5, edgeOpacity: 0.6, opacity: 1 },
+      styleTarget: { edges: true },
+      animator: { to() {}, unregister() {}, unregisterPrefix() {} },
+      pickables: new Map<number, { mesh: THREE.Mesh }>(),
+      scene: null,
+      renderer: null,
+      camera: null,
+      authenticate: undefined,
+      requestRepaint() {},
+    } as never;
+    return new EdgeDecorator(host);
+  }
+
+  test('旧代数直接返回，当前代数照建', () => {
+    const ed = makeDecorator();
+    ed.setEdges(true); // 先进入「已开启」，否则 current-epoch 那趟也会被 enabled 拦掉
+
+    const built: THREE.Mesh[] = [];
+    (ed as unknown as { _ensureEdgeDecoration: (m: THREE.Mesh) => void })._ensureEdgeDecoration = (m) => {
+      built.push(m);
+    };
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+
+    ed._scheduleEdgeBuild([mesh], -1); // 过期代数
+    expect(built.length).toBe(0);
+    ed._scheduleEdgeBuild([mesh]);
+    expect(built.length).toBe(1);
+  });
+});
+
+/* ------------------------ 42. 0 顶点几何不能被顺手 dispose 掉 */
+
+/**
+ * `mergeVerticesByPosition` 对「没有 position / 0 个顶点」的几何**原样返回入参**，
+ * 而 `ensureEdges` 后面无条件 `welded.dispose()` —— 那一下删的是 mesh 自己的几何。
+ */
+describe('42. ensureEdges 不能 dispose 退化几何本身', () => {
+  test('0 个顶点的几何不被释放', () => {
+    const host = {
+      uniforms: {},
+      style: { edges: true, edgeColor: '#ffffff', edgeWidth: 1.5, edgeOpacity: 0.6, opacity: 1 },
+      styleTarget: { edges: true },
+      animator: { to() {}, unregister() {}, unregisterPrefix() {} },
+      pickables: new Map<number, { mesh: THREE.Mesh }>(),
+      scene: null,
+      renderer: null,
+      camera: null,
+      authenticate: undefined,
+      requestRepaint() {},
+    } as never;
+    const ed = new EdgeDecorator(host);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+    let disposed = false;
+    geo.addEventListener('dispose', () => (disposed = true));
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial());
+
+    ed.ensureEdges(mesh);
+
+    expect(disposed).toBe(false);
+  });
+});
+
+/* --------------------------- 43. GPU 拾取材质：剖切 / 取整 / 释放 */
+
+/**
+ * 三件事：
+ *  - 拾取那趟渲染也用同一个 renderer，剖切面挂在它上面；拾取材质没接 clipping 通道，
+ *    被剖掉的几何照样能点中（点出画面里不存在的单体）；
+ *  - `vBatch` 是 varying，插值不是精确整数，`+1.0` 后 256*k 会解成 256*k-1；
+ *  - 拾取材质按需创建、缓存进 `mesh.userData`，没人释放。
+ */
+describe('43. GPU 拾取材质要跟剖切、要取整、要能被释放', () => {
+  test('材质打开 clipping，shader 接上 four-part include', () => {
+    const mat = createPickMaterial(7);
+    expect(mat.clipping).toBe(true);
+    expect(PICK_VERT).toContain('#include <clipping_planes_pars_vertex>');
+    expect(PICK_VERT).toContain('#include <clipping_planes_vertex>');
+    expect(PICK_FRAG).toContain('#include <clipping_planes_pars_fragment>');
+    expect(PICK_FRAG).toContain('#include <clipping_planes_fragment>');
+    // clipping_planes_vertex 读的是 mvPosition，必须真的存在
+    expect(PICK_VERT).toContain('vec4 mvPosition');
+  });
+
+  test('vBatch 编码前先取整', () => {
+    expect(PICK_FRAG).toContain('floor( vBatch + 0.5 )');
+    // 不能再直接用插值后的 vBatch 参与编码
+    expect(PICK_FRAG).not.toContain('float b = vBatch + 1.0;');
+  });
+
+  test('Picker.dispose 释放缓存的拾取材质并清掉 mesh 上的引用', () => {
+    const picker = new Picker({} as never);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    const mat = createPickMaterial(1);
+    let disposed = false;
+    mat.addEventListener('dispose', () => (disposed = true));
+    (mesh.userData as { pickMaterial?: THREE.Material }).pickMaterial = mat;
+    (picker as unknown as { _owned: Map<THREE.Material, unknown> })._owned.set(mat, mesh.userData);
+
+    picker.dispose();
+
+    expect(disposed).toBe(true);
+    expect((mesh.userData as { pickMaterial?: THREE.Material }).pickMaterial).toBeUndefined();
+  });
+
+  test('单块网格释放走 releasePickMaterial', () => {
+    const picker = new Picker({} as never);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    const mat = createPickMaterial(2);
+    let disposed = false;
+    mat.addEventListener('dispose', () => (disposed = true));
+    (mesh.userData as { pickMaterial?: THREE.Material }).pickMaterial = mat;
+
+    picker.releasePickMaterial(mesh);
+
+    expect(disposed).toBe(true);
+    expect((mesh.userData as { pickMaterial?: THREE.Material }).pickMaterial).toBeUndefined();
+  });
+});
+
+/* -------------------- 44. 瓦片注销要把拾取材质一起带走 */
+
+/**
+ * 拾取材质挂在 `mesh.userData.pickMaterial` 上，瓦片淘汰只清 `pickId` 的话，
+ * 那份 program / uniform 会跟着瓦片一起变成孤儿（显存只涨不落）。
+ */
+describe('44. unregisterTile 释放拾取材质', () => {
+  test('淘汰瓦片时调用宿主钩子', () => {
+    const v = new S3MViewer() as any;
+    v.picker = new Picker({} as never);
+
+    const group = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    const mat = createPickMaterial(3);
+    let disposed = false;
+    mat.addEventListener('dispose', () => (disposed = true));
+    (mesh.userData as { pickMaterial?: THREE.Material }).pickMaterial = mat;
+    group.add(mesh);
+
+    v._unregisterTile({ group, tile: null });
+
+    expect(disposed).toBe(true);
+    expect((mesh.userData as { pickMaterial?: THREE.Material }).pickMaterial).toBeUndefined();
+  });
+});
+
+/* ---------------- 45. addDataset 等待期间数据集被移除后不能复活 */
+
+/**
+ * `tileset.init()` 是异步的。等它回来时数据集可能已经被 `removeDataset` /
+ * 图层卸载拿走了（entry 从表里摘掉、root 从场景移除、tileset 已 dispose）。
+ * 旧实现照样往下写锚点、算 align、回调 `onReady` —— 表现是「删掉的数据集又 ready 了一次」。
+ */
+describe('45. addDataset 异步回来要确认数据集还在', () => {
+  test('等待期间被移除：不回调 onReady，不留状态', async () => {
+    const v = new S3MViewer() as any;
+    v.scene = new THREE.Scene();
+
+    const origInit = S3MTileset.prototype.init;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    (S3MTileset.prototype as unknown as { init: () => Promise<void> }).init = async function () {
+      await gate;
+    };
+    try {
+      let ready = 0;
+      v.onReady = () => {
+        ready++;
+      };
+      const adding = v.addDataset({
+        id: 'd',
+        name: 'd',
+        configUrl: 'http://example.com/d.scp',
+      } as never);
+      expect(v.datasets.has('d')).toBe(true);
+
+      v.removeDataset('d');
+      expect(v.datasets.has('d')).toBe(false);
+
+      release();
+      const entry = await adding;
+
+      // 旧实现会在这里回调 onReady（viewer 的 onReady 再往下走重摆 / autoFit / 用户回调）
+      expect(ready).toBe(0);
+      expect(entry.error).toBeNull();
+      expect(v.datasets.has('d')).toBe(false);
+    } finally {
+      (S3MTileset.prototype as unknown as { init: () => Promise<void> }).init = origInit;
+    }
   });
 });
