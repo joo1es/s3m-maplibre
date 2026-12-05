@@ -167,6 +167,21 @@ function isPointsObject(o: THREE.Object3D): o is THREE.Points {
   return (o as unknown as THREE.Points).isPoints === true;
 }
 
+/**
+ * 「这一趟不画」的丢弃材质：把顶点推到裁剪空间之外，一个片元都不产。
+ *
+ * 用在「自身不可拾取、但子树里有可拾取对象」的节点上 —— 那种节点不能 `visible = false`
+ * （three 的可见性是层级的，会连带藏掉子 Mesh），只能换材质。
+ * 不能只 discard 片元：顶点仍会参与深度写入，把后面的可拾取片元挡掉。
+ */
+const DISCARD_MATERIAL = new THREE.ShaderMaterial({
+  vertexShader: 'void main() { gl_Position = vec4( 0.0, 0.0, 2.0, 1.0 ); }',
+  fragmentShader: 'void main() { discard; }',
+  depthWrite: false,
+  depthTest: false,
+  toneMapped: false,
+});
+
 export class Picker {
   readonly renderer: THREE.WebGLRenderer;
   /** 拾取用的渲染目标边长（像素），默认 1 —— 只要点击点那一格 */
@@ -215,8 +230,16 @@ export class Picker {
     const h = canvas.height;
     if (!w || !h) return null;
 
-    const px = Math.floor((clientX / canvas.clientWidth) * w);
-    const py = Math.floor((clientY / canvas.clientHeight) * h);
+    // clientWidth / clientHeight 为 0（画布还没布局、被隐藏）时除零会产出 Infinity / NaN，
+    // 而 NaN 与任何数比较都是 false —— 越界判断形同虚设，接着 NaN 会写进 viewport。
+    // 退回到绘制缓冲尺寸（此时点击坐标只能按缓冲像素理解，但至少不会算出 NaN）。
+    const cw = canvas.clientWidth > 0 ? canvas.clientWidth : w;
+    const ch = canvas.clientHeight > 0 ? canvas.clientHeight : h;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
+
+    const px = Math.floor((clientX / cw) * w);
+    const py = Math.floor((clientY / ch) * h);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
     if (px < 0 || py < 0 || px >= w || py >= h) return null;
 
     const target = this._ensureTarget(this.size);
@@ -241,7 +264,17 @@ export class Picker {
     const ndcX = ((px + 0.5) / w) * 2 - 1;
     const ndcY = ((ygl + 0.5) / h) * 2 - 1;
     const cullMargin = 2 / Math.min(w, h); // 1 像素的 NDC 余量，只放大保留范围
-    const worldToClip = camera.projectionMatrix;
+    // 本项目自己的相机是**裸 `THREE.Camera`**，`projectionMatrix` 已经是完整 MVP，
+    // 再乘 matrixWorldInverse 会重复一次视图变换（#36 实测）。
+    // 但 Picker 是公开的：独立 three 场景会传 PerspectiveCamera / OrthographicCamera，
+    // 那时 projectionMatrix 只是投影，world→clip 必须补上视图矩阵，否则粗筛按错的
+    // 视锥剔网格 → 明明在点击位置却点不中。
+    const isHostCamera =
+      (camera as THREE.PerspectiveCamera).isPerspectiveCamera !== true &&
+      (camera as THREE.OrthographicCamera).isOrthographicCamera !== true;
+    const worldToClip = isHostCamera
+      ? camera.projectionMatrix
+      : camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse);
     const cullCenter = new THREE.Vector3();
 
     /** true = 确定画不到点击像素，这一趟可以跳过（连材质都不用换） */
@@ -276,6 +309,30 @@ export class Picker {
     // ---- 换材质 & 收集本趟不画的对象（描边/棱线/粗筛剔除）
     const swapped: Array<[THREE.Object3D, THREE.Material | THREE.Material[]]> = [];
     const hidden: THREE.Object3D[] = [];
+
+    /** 这棵子树里有没有带 pickId 的可拾取对象 */
+    const hasPickableDescendant = (o: THREE.Object3D): boolean => {
+      for (const c of o.children) {
+        if ((c.userData as PickUserData)?.pickId !== undefined) return true;
+        if (hasPickableDescendant(c)) return true;
+      }
+      return false;
+    };
+    /**
+     * 「这一趟不画」的两种做法：
+     *   - 子树里没有可拾取对象 → 直接 `visible = false`（最省）；
+     *   - 有 → 不能隐藏（three 的可见性是层级的，隐藏父节点会连带把可拾取的子 Mesh
+     *     一起藏掉，拾取直接漏检），改挂一个把顶点推出裁剪空间的丢弃材质。
+     */
+    const skipDrawing = (mesh: THREE.Mesh, prev: THREE.Material | THREE.Material[]): void => {
+      if (!hasPickableDescendant(mesh)) {
+        hidden.push(mesh);
+        return;
+      }
+      swapped.push([mesh, prev]);
+      mesh.material = DISCARD_MATERIAL;
+    };
+
     /** 这次拾取里哪些网格是实例化的（它们的 vBatch 编码的是实例序号） */
     const instancedPickIds = new Set<number>();
     scene.traverseVisible((o) => {
@@ -283,13 +340,13 @@ export class Picker {
       if (!mesh.isMesh && !isPointsObject(mesh)) return;
       const ud = mesh.userData as PickUserData;
       if (ud.pickId === undefined) {
-        hidden.push(mesh);
+        skipDrawing(mesh, mesh.material);
         return;
       }
       const prev = mesh.material;
       // 粗筛：确定盖不到点击像素的网格这一趟不画，连材质都不用换
       if (mesh.isMesh && canSkip(mesh, prev)) {
-        hidden.push(mesh);
+        skipDrawing(mesh, prev);
         return;
       }
       // 泼溅走自己的拾取材质：通用拾取着色器只读 position，不知道 iCenter
