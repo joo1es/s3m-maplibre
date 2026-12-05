@@ -34,7 +34,7 @@ import { isOwnedPointCloudMaterial } from '../PointCloudMaterial.js';
 import { datasetOpacityOverride } from '../DatasetStyle.js';
 import type { SceneAnchorLike } from '../tilePlacement.js';
 import type { MeshUserData, PickResult } from './types.js';
-import { clampOpacity, isPointCloudObject, styledMaterialOf } from './materialHelpers.js';
+import { clampOpacity, isPointCloudObject, isSharedMaterial, styledMaterialOf } from './materialHelpers.js';
 
 /** `TileRegistry` 需要的宿主入口。全是活引用，只有少量运行期读值需要回调 */
 export interface TileRegistryHost {
@@ -321,12 +321,23 @@ export class TileRegistry {
         this.host.featureStyles.disposeMesh(obj);
         const styled = styledMaterialOf(obj);
         styled?.dispose?.();
+      } else if (isPointCloudObject(child)) {
+        // 点云不是 Mesh，但同样进过 `selectedMeshes`。漏掉这一支的话，淘汰一块
+        // 被选中的点云后集合里留着一份死引用：`uSelMix` 永远是 1，整个场景永久压暗，
+        // 而且再也点不亮别的单体。
+        if (this.host.sel.selectedMeshes.includes(obj)) {
+          this.host.sel.selectedMeshes = this.host.sel.selectedMeshes.filter((m) => m !== obj);
+        }
+        if (this.host.sel.selection?.mesh === obj) this.host.select(null);
       }
       // 深度释放材质（点云、普通材质、材质数组）
-      if (isOwnedPointCloudMaterial(obj.material)) {
-        (obj.material as THREE.Material).dispose();
-      } else if (obj.material) {
-        if (Array.isArray(obj.material)) {
+      //
+      // 跨瓦片共用的单例（泼溅 / 点云 / 选中外扩）一律不碰：它们不属于这一块瓦片，
+      // 销毁它们等于把同场景其他瓦片（甚至其他图层）的 program 和 uniform 一起作废。
+      if (obj.material && !isSharedMaterial(obj.material)) {
+        if (isOwnedPointCloudMaterial(obj.material)) {
+          (obj.material as THREE.Material).dispose();
+        } else if (Array.isArray(obj.material)) {
           obj.material.forEach((m: any) => m?.dispose?.());
         } else {
           obj.material.dispose?.();

@@ -900,8 +900,11 @@ export class S3MViewer {
       h = heightOffset ?? 0;
     }
     this._datasetManager.setDatasetHeight(id, h, this.geo);
-    this._syncGroundHeight();
+    // 不用重摆瓦片：`computeTilePlacement` 的本地 z 只与几何高度有关，`heightOffset`
+    // 会在 `altitude` 与 `datasetOffset[2]` 之间抵消（见 `tilePlacement.ts`），
+    // 抬升全部由 `entry.root.position.z` 承担。
     this._heights.refreshAll();
+    this._syncGroundHeight();
     this._requestRepaint();
   }
 
@@ -933,6 +936,7 @@ export class S3MViewer {
       a = align ?? 'origin';
     }
     this._datasetManager.setDatasetAlign(id, a, this.geo);
+    // align 基准改的是 `heightOffset`，同上：本地 z 与它无关，只有 root 的位移变
     this._heights.refreshAll();
     this._requestRepaint();
   }
@@ -2293,6 +2297,13 @@ export class S3MViewer {
   private readonly _gateBound = new WeakSet<object>();
   /** 上一帧的 renderFrame 耗时（毫秒），提交预算用它做自适应 */
   private _lastFrameMs = 16;
+  /**
+   * 上一帧 `renderFrame()` 自身的执行耗时（毫秒）。
+   *
+   * 和 `_lastFrameMs` 的区别：那个是**相邻两帧起点的墙钟间隔**（60Hz 恒 ≈16.67ms，
+   * 空闲后可达数秒），只能当刷新率看；判断「上一帧是不是已经画不动了」必须用它。
+   */
+  private _frameCostMs = 0;
   /** 上一次统计到的 program 数（用来算新增编译次数） */
   private _lastProgramCount = 0;
   private _frameStartedAt = 0;
@@ -2335,7 +2346,10 @@ export class S3MViewer {
       if ((entry.tileset?.heldCommits ?? 0) > 0) { pending = true; break; }
     }
     if (!pending) return;
-    if (now - this._lastMovingAt < 250 || this._lastFrameMs > 16) {
+    // 判据是**上一帧的渲染耗时**，不是帧间隔：60Hz 下间隔恒 > 16ms，用它判
+    // 等于永久关闸，而每次进来还 `_requestRepaint()` 自续一帧 —— 于是持续重绘
+    // 却一块瓦片都放不出来。
+    if (now - this._lastMovingAt < 250 || this._frameCostMs > 16) {
       // 还在冷却 / 上一帧就卡了：稍后再来，别让队列无限期压着
       this._requestRepaint();
       return;
@@ -2430,6 +2444,23 @@ export class S3MViewer {
    * @returns 是否需要宿主继续驱动下一帧（动态着色 / 瓦片加载中 / LOD 发生变化）
    */
   renderFrame(opts: {
+    mvp: ArrayLike<number>;
+    cameraEnu: [number, number, number];
+    fovRad: number;
+    canvasHeight: number;
+  }): boolean {
+    // 每帧的真实执行耗时（不含两帧之间的空闲）。提交闸门要的是这个：
+    // 用「相邻两帧起点的间隔」判会恒等于刷新率（60Hz ≈ 16.67ms > 16ms），
+    // 于是闸门永远关着、每帧又自我续命，暂缓的瓦片再也放不出来。
+    const t0 = performance.now();
+    try {
+      return this._renderFrame(opts);
+    } finally {
+      this._frameCostMs = performance.now() - t0;
+    }
+  }
+
+  private _renderFrame(opts: {
     mvp: ArrayLike<number>;
     cameraEnu: [number, number, number];
     fovRad: number;

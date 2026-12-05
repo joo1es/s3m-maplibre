@@ -56,6 +56,14 @@ export interface TilePlacementInput {
   sceneAnchor: SceneAnchorLike;
   /** 数据集相对场景锚点的偏移（场景 ENU 米），即 `entry.offset` */
   datasetOffset: readonly [number, number, number];
+  /**
+   * 数据集的垂直偏移（米，`entry.heightOffset`，含 `align` 基准 + 应用层高度）。
+   *
+   * 必须参与「瓦片中心 → 墨卡托」这一步：`datasetOffset[2]` 里已经含它，
+   * 若 `altitude` 不带，父子平移会正好互相抵消，`setDatasetHeight` / `align`
+   * 在 `perTilePlacement`（默认开启）下**完全无效**。
+   */
+  heightOffset?: number;
   /** 宿主的坐标适配器；`null` = 标准 Web 墨卡托兜底 */
   geo: GeoAdapter | null;
 }
@@ -83,6 +91,9 @@ export interface TilePlacement {
  */
 export function computeTilePlacement(input: TilePlacementInput): TilePlacement | null {
   const { center, datasetAnchor, sceneAnchor, datasetOffset, geo } = input;
+  // 垂直偏移（align 基准 + 应用层高度）。`datasetOffset[2]` 里含它，这里也必须含，
+  // 否则下面第 3 步减掉之后父级 `root.position` 的抬升会被完全抵消。
+  const heightOffset = Number.isFinite(input.heightOffset) ? (input.heightOffset as number) : 0;
 
   const sSceneEast = sceneAnchor.meterInMercatorEast ?? sceneAnchor.meterInMercator;
   const sSceneNorth = sceneAnchor.meterInMercatorNorth ?? sceneAnchor.meterInMercator;
@@ -94,7 +105,7 @@ export function computeTilePlacement(input: TilePlacementInput): TilePlacement |
   const [lng, lat] = enuToLngLat(datasetAnchor.lon, datasetAnchor.lat, center.x, center.y);
 
   // 2) 中心处的精确墨卡托位置 + 该处的真实尺度
-  const altitude = datasetAnchor.height + center.z;
+  const altitude = datasetAnchor.height + heightOffset + center.z;
   const tMerc = worldFromLngLat(geo, lng, lat, altitude);
   const sTileEast = tMerc.meterInMercatorEast ?? tMerc.meterInMercator;
   const sTileNorth = tMerc.meterInMercatorNorth ?? tMerc.meterInMercator;

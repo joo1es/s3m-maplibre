@@ -221,8 +221,17 @@ export class TileSource {
     }
   }
 
-  /** 释放 Worker（`dispose()` 里调） */
+  /**
+   * 释放本数据集的引用（`dispose()` 里调）。
+   *
+   * **不能**在这里 `dispose()` 共享的 client：`_worker()` 拿的是 `getSharedS3MWorker()`
+   * 的进程级单例，`dispose()` → `_die('dispose')` 会终止 Worker、拒绝**所有**
+   * 数据集的在途请求，并把 `dead` 置 true —— 而 `getSharedS3MWorker()` 见到 dead
+   * 之后永久返回 null，整个页面（含之后新加的数据集）从此全部退回主线程解析。
+   *
+   * 只解除本数据集的引用：单例的生命周期由页面持有，`Worker` 随页面销毁即可。
+   */
   dispose(): void {
-    this._workerClient?.dispose();
+    this._workerClient = null;
   }
 }

@@ -16,6 +16,7 @@ import { createTexture } from './TextureFactory.js';
 import type { TextureCreateOptions } from './TextureFactory.js';
 import { createSharedUniforms, createStyledMaterial } from './StyleMaterial.js';
 import { isTransparentMaterial, minVertexAlpha } from './materialAlpha.js';
+import { markSharedMaterial } from './viewer/materialHelpers.js';
 import type { StyledMaterial } from './StyleMaterial.js';
 import { assembleTileGeometry, LINE_PRIMITIVE, POINT_PRIMITIVE } from '../core/TileGeometry.js';
 import { bakeMercatorOffsets } from '../core/BakeMercator.js';
@@ -46,7 +47,7 @@ let splatMaterial: THREE.ShaderMaterial | null = null;
 
 /** 泼溅材质全瓦片共享：同一套 program / uniform，不为每块瓦片单独编译 */
 function getSplatMaterial(): THREE.ShaderMaterial {
-  splatMaterial ??= createSplatMaterial();
+  splatMaterial ??= markSharedMaterial(createSplatMaterial());
   return splatMaterial;
 }
 
@@ -216,11 +217,13 @@ function medianLongAxis(scales: Float32Array, count: number): number {
 let pointCloudMaterial: THREE.PointsMaterial | null = null;
 function getPointCloudMaterial(): THREE.PointsMaterial {
   if (!pointCloudMaterial) {
-    pointCloudMaterial = new THREE.PointsMaterial({
-      size: 2,
-      sizeAttenuation: false,
-      vertexColors: true,
-    });
+    pointCloudMaterial = markSharedMaterial(
+      new THREE.PointsMaterial({
+        size: 2,
+        sizeAttenuation: false,
+        vertexColors: true,
+      })
+    );
   }
   return pointCloudMaterial;
 }

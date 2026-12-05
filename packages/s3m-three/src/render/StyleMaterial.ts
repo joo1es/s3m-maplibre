@@ -1268,7 +1268,11 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
       .replace('#include <common>', `#include <common>\n${VERT_PARS}`)
       .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>\n${VERT_SETUP}`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>\n${VERT_ELEVATION}`)
-      .replace('#include <worldpos_vertex>', VERT_WORLD);
+      // `VERT_WORLD` 只写自己的 varying，**不能**顺手把 three 的 `worldpos_vertex` 删掉：
+      // 那个 include 才会声明 `worldPosition`，而 `#include <shadowmap_vertex>` /
+      // `#include <envmap_vertex>` 都在读它。替换掉就等于把变量声明一起删了 ——
+      // 一旦启用阴影或 `setEnvironment()`（USE_ENVMAP），GLSL 直接编译失败、整层黑屏。
+      .replace('#include <worldpos_vertex>', `${VERT_WORLD}\n#include <worldpos_vertex>`);
 
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>\n${FRAG_PARS}${direct ? FRAG_DIRECT_PARS : ''}`)
@@ -1500,5 +1504,7 @@ export function createOutlineMaterial(
     polygonOffsetUnits: 1,
   }) as OutlineMaterial;
   (mat.userData as Record<string, unknown>).isOutline = true;
+  // viewer 级单例：所有选中网格共用这一份，卸载任意一块瓦片都不能把它 dispose 掉
+  (mat.userData as Record<string, unknown>).s3mShared = true;
   return mat;
 }

@@ -72,6 +72,7 @@ export class TilePlacement {
       datasetAnchor: entry.anchor,
       sceneAnchor,
       datasetOffset: entry.offset,
+      heightOffset: entry.heightOffset ?? 0,
       geo: this.host.geo(),
     });
     if (!p) return;
@@ -180,10 +181,17 @@ export class TilePlacement {
   reapply(): void {
     for (const entry of this.host.datasets()) {
       if (!entry.anchor) continue;
+      let touched = false;
       for (const child of entry.root.children) {
         const c = (child.userData as { tileCenter?: { x: number; y: number; z: number } }).tileCenter;
-        if (c) this.apply(child, c, entry);
+        if (c) {
+          this.apply(child, c, entry);
+          touched = true;
+        }
       }
+      // 这里改的是 `group.matrix`，three 不会自动往下重算 world 矩阵；紧接着的
+      // `HeightIndex.refreshAll()`（读 `mesh.matrixWorld`）、拾取反解、渲染都要求它已经是新的。
+      if (touched) entry.root.updateMatrixWorld(true);
     }
   }
 }

@@ -19,11 +19,14 @@
  * 所以这里对 fetch / performance.now / console.warn 的替换都在每个用例内成对还原。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as THREE from 'three';
 import { buildTileObjects } from '../../packages/s3m-three/src/render/GeometryBuilder';
 import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages/s3m-three/src/tileset/S3MTileset';
+import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
+import { createDatasetUniforms } from '../../packages/s3m-three/src/render/DatasetStyle';
+import { isSharedMaterial } from '../../packages/s3m-three/src/render/viewer/materialHelpers';
 import { S3MLayer } from '../../packages/s3m-maplibre/src/index';
 import { TileRegistry } from '../../packages/s3m-three/src/render/viewer/TileRegistry';
 import { composeLeafAtlas } from '../../packages/s3m-three/src/core/S3MBlockParser';
@@ -963,5 +966,212 @@ describe('leaf 图集按声明格子裁剪', () => {
     // 右格子必须是 B，不能被 A 越界覆盖
     expect(at(2, 0)).toBe(10);
     expect(at(3, 0)).toBe(10);
+  });
+});
+
+/* ==================================================================
+ * 15~22：第二次审计（边界条件与逻辑漏洞）确认过的真 bug
+ * ================================================================== */
+
+/* ---------------------------------------------------------------- 15. 提交闸门 */
+
+/**
+ * `_flushHeldCommits()` 用 `_lastFrameMs > 16` 判「上一帧是不是卡了」，但
+ * `_lastFrameMs` 记的是**相邻两帧起点的墙钟间隔**（60Hz 恒 ≥ 16.67ms），
+ * 而不是 `renderFrame()` 自己的执行耗时。
+ *
+ * 后果：60Hz 屏幕上，交互期暂缓的瓦片被永久拒收（每次进来都 `_requestRepaint()`
+ * 自我续命，于是不停重绘又永远不放闸）。真正要防的是「渲染本身已经超预算」，
+ * 那必须看耗时，不能看间隔。
+ */
+describe('15. 提交闸门看「渲染耗时」，不看「帧间隔」', () => {
+  function viewerWithHeldTile() {
+    const v = new S3MViewer({ canvas: null, container: null } as never);
+    const box = { flushed: 0, repaints: 0 };
+    const tileset = {
+      heldCommits: 1,
+      flushHeldCommits: () => {
+        box.flushed++;
+        return 1;
+      },
+      dispose: () => {},
+    };
+    (v as unknown as { _datasetManager: { datasets: Map<string, unknown> } })._datasetManager.datasets.set('d', {
+      id: 'd',
+      root: new THREE.Group(),
+      options: {},
+      visible: true,
+      error: null,
+      tileset,
+    });
+    const internals = v as unknown as Record<string, unknown>;
+    internals._onRequestRepaint = () => {
+      box.repaints++;
+    };
+    // 相机早就停手了，只剩闸门这一条判据
+    internals._lastMovingAt = performance.now() - 5000;
+    return { v, box, internals };
+  }
+
+  test('60Hz（帧间隔 16.8ms）下暂缓的瓦片必须放行', () => {
+    const { v, box, internals } = viewerWithHeldTile();
+    internals._lastFrameMs = 16.8; // 60Hz 的正常帧间隔
+    (internals._flushHeldCommits as () => void).call(v);
+    expect(box.flushed).toBe(1);
+    v.dispose();
+  });
+
+  test('渲染真的超预算（耗时 > 16ms）时仍然拒收', () => {
+    const { v, box, internals } = viewerWithHeldTile();
+    internals._lastFrameMs = 5; // 间隔很短，但上一帧渲染很慢
+    internals._frameCostMs = 30;
+    (internals._flushHeldCommits as () => void).call(v);
+    expect(box.flushed).toBe(0);
+    expect(box.repaints).toBeGreaterThan(0);
+    v.dispose();
+  });
+});
+
+/* ------------------------------------------------------------ 16. 共享 Worker */
+
+/**
+ * `TileSource._worker()` 取的是**进程级单例**，而 `dispose()` 直接对它调用
+ * `dispose()` → `_die('dispose')`：终止 Worker、拒绝所有数据集的在途请求，
+ * 并把 `sharedClient.dead` 置 true；`getSharedS3MWorker()` 见到 dead 之后
+ * **永久返回 null**，整个页面（含后续新加的数据集）全部退回主线程解析。
+ */
+describe('16. 数据集 dispose 不能殃及进程级共享 Worker', () => {
+  test('TileSource.dispose() 只解除本数据集的引用，不 terminate 单例', () => {
+    const src = new TileSource(
+      {
+        authenticate: undefined,
+        groupCache: new Map(),
+        groupCacheLimit: () => 24,
+        useWorker: () => true,
+        vertexAttributeDescript: () => undefined,
+        classicParser: async () => ({ tile: {} }),
+        blockParser: async () => ({ groups: [] }),
+      } as never,
+      null
+    );
+    let terminated = 0;
+    (src as unknown as { _workerClient: unknown })._workerClient = {
+      dead: false,
+      dispose: () => {
+        terminated++;
+      },
+    };
+    src.dispose();
+    expect(terminated).toBe(0);
+  });
+});
+
+/* -------------------------------------------------------- 17. 共享单例材质 */
+
+/**
+ * `unregisterTile()` / `S3MTileset.dispose()` 无条件 `obj.material.dispose()`。
+ * 但泼溅材质、点云材质、选中外扩材质都是**跨瓦片共用的单例**：淘汰任意一块
+ * 瓦片就会把同场景（甚至同页面其他图层）的材质一起销毁 —— program、uniform
+ * 全部作废，其他瓦片直接不画或画错。
+ *
+ * 共享的单例打 `userData.s3mShared` 标记，卸载时跳过。
+ */
+describe('17. 卸载瓦片不能 dispose 跨瓦片共用的单例材质', () => {
+  function buildRegistry() {
+    const host: Record<string, unknown> = {
+      picks: { pickables: new Map() },
+      releasePickId: () => {},
+      edges: { unregisterNativeLine: () => {} },
+      pointClouds: new Set(),
+      animator: { unregister: () => {} },
+      sel: { selectedMeshes: [], selection: null, replayOnto: () => {} },
+      select: () => {},
+      smidMeshes: new Map(),
+      unindexMeshSmids: () => {},
+      heights: { remove: () => {} },
+      featureStyles: { disposeMesh: () => {} },
+    };
+    return new TileRegistry(host as never);
+  }
+
+  test('标了 s3mShared 的材质不释放，普通逐瓦材质照旧释放', () => {
+    const reg = buildRegistry();
+    const shared = new THREE.MeshBasicMaterial();
+    (shared.userData as Record<string, unknown>).s3mShared = true;
+    let sharedDisposed = 0;
+    shared.addEventListener('dispose', () => sharedDisposed++);
+
+    const own = new THREE.MeshBasicMaterial();
+    let ownDisposed = 0;
+    own.addEventListener('dispose', () => ownDisposed++);
+
+    const group = new THREE.Group();
+    group.add(new THREE.Mesh(new THREE.BufferGeometry(), shared));
+    group.add(new THREE.Mesh(new THREE.BufferGeometry(), own));
+
+    reg.unregisterTile({ url: 'http://example.com/a.s3mb', group } as never);
+
+    expect(sharedDisposed).toBe(0);
+    expect(ownDisposed).toBe(1);
+  });
+
+  test('viewer 级外扩材质带共享标记（选中装饰复用它）', () => {
+    const v = new S3MViewer({ canvas: null, container: null } as never);
+    expect(isSharedMaterial(v.outlineMaterial as never)).toBe(true);
+    v.dispose();
+  });
+});
+
+/* ------------------------------------------------------ 18. worldpos_vertex */
+
+/**
+ * `StyleMaterial` 用 `VERT_WORLD` **整体替换** `#include <worldpos_vertex>`，
+ * 于是 three 自己的 `worldPosition` 声明没了，而 `shadowmap_vertex` /
+ * `envmap_vertex` 还在引用它 —— 一旦启用阴影或环境贴图（`setEnvironment`），
+ * GLSL 直接编译失败，整层黑屏。
+ */
+describe('18. 换掉 worldpos_vertex 时必须保留 three 的 worldPosition', () => {
+  test('注入后的顶点着色器仍含 #include <worldpos_vertex>', () => {
+    // 先钉住前提：three 的模板里确实有这个名字。改名后 `replace` 会静默 no-op，
+    // 这条断言就是「注入点还在」的哨兵。
+    expect(THREE.ShaderLib.physical.vertexShader).toContain('#include <worldpos_vertex>');
+    const mat = createStyledMaterial({ uniforms: createSharedUniforms() } as never);
+    const shader = {
+      uniforms: {} as Record<string, unknown>,
+      vertexShader: THREE.ShaderLib.physical.vertexShader,
+      fragmentShader: THREE.ShaderLib.physical.fragmentShader,
+    };
+    (mat as unknown as { onBeforeCompile: (s: unknown, r: unknown) => void }).onBeforeCompile(shader, null);
+    expect(shader.vertexShader).toContain('#include <worldpos_vertex>');
+  });
+});
+
+/* ------------------------------------------------------- 19. 逐数据集 shading */
+
+/**
+ * `createDatasetUniforms()` 用 `{ ...base }` 浅拷贝，`uFlatShading` 的 `{ value }`
+ * 对象被所有数据集共用。而 `TileRegistry` 是**逐瓦片**写 `uFlatShading.value` 的，
+ * 于是任一数据集配了 `shading` 就会改掉图层那份，连带污染所有没写 shading 的数据集，
+ * `StyleController.applyShading()` 里的 `s3mDatasetShading` 跳过判断也一起失效。
+ */
+describe('19. 逐数据集 shading 必须各持一份 uniform', () => {
+  test('两个数据集各写 shading 互不影响，图层那份也不动', () => {
+    const base = createSharedUniforms();
+    const flat = createDatasetUniforms(base, { shading: 'flat' });
+    const smooth = createDatasetUniforms(base, { shading: 'smooth' });
+
+    expect(flat.uFlatShading).not.toBe(base.uFlatShading);
+    expect(smooth.uFlatShading).not.toBe(base.uFlatShading);
+    expect(flat.uFlatShading).not.toBe(smooth.uFlatShading);
+    expect(flat.uFlatShading.value).toBe(1);
+    expect(smooth.uFlatShading.value).toBe(0);
+    // 图层那份不受影响：默认 flat
+    expect(base.uFlatShading.value).toBe(1);
+  });
+
+  test('没写 shading 的数据集继续共享图层那份（图层切换照样自动跟随）', () => {
+    const base = createSharedUniforms();
+    const ds = createDatasetUniforms(base, { colorA: '#8fa3b8' });
+    expect(ds.uFlatShading).toBe(base.uFlatShading);
   });
 });
