@@ -409,6 +409,9 @@ export class S3MTileset {
         // 淘汰还在提交闸门里排队的节点时同步摘除，避免死节点连同 DataTexture 缓冲滞留在 _heldCommits
         const heldIdx = self._heldCommits.indexOf(node);
         if (heldIdx >= 0) self._heldCommits.splice(heldIdx, 1);
+        // 根瓦片被淘汰 → 回候选池。挂在**这里**而不是 `_evictTileNode`：预算淘汰
+        // （`TileBudget.evictOne` / `_trimBudget`）也走这条回调，漏了就永久空洞。
+        self._recycleRoot(node);
         self._onTileRemoved(node);
       },
       maxTiles: () => self.maxTiles,
@@ -613,19 +616,30 @@ export class S3MTileset {
 
   /** 淘汰单块瓦片节点并释放专属纹理（实现在 tileset/TileBudget.ts） */
   _evictTileNode(victim: TileNode): void {
+    // 只委托：回池（`_recycleRoot`）挂在 `onTileRemoved` 接线处，预算淘汰
+    // （`TileBudget.evictOne` / `_trimBudget`）也走那条回调，两路共用一份逻辑。
     this._budget.evictTileNode(victim);
-    // 根瓦片被预算淘汰后必须回到候选池：否则镜头拉远（被淘汰）→ 再拉近（该加载）
-    // 时它既不在 nodes 里、也不在池里，整个数据集就再也不回来了。
-    // 候选池是懒根的唯一来源，这里漏一个就多一块永久空洞。
-    if (this._lazyRoots && victim.sphere && this._rootUrlSet.has(victim.url)) {
-      const c = victim.sphere.center;
-      this._rootCandidates.push({
-        url: victim.url,
-        center: { x: c.x, y: c.y, z: c.z },
-        radius: victim.sphere.radius,
-        rangeValue: victim.sphere.radius,
-      });
-    }
+  }
+
+  /**
+   * 根瓦片被淘汰后放回候选池。
+   *
+   * 候选池是懒根的唯一来源：漏一个，镜头拉远（被淘汰）→ 再拉近（该加载）时
+   * 它既不在 `nodes` 里、也不在池里，这块地方就是永久空洞。
+   *
+   * 必须挂在 `onTileRemoved` 上而不是 `_evictTileNode` 里：预算淘汰走的是
+   * `TileBudget.evictOne` → `TileBudget.evictTileNode` → `host.onTileRemoved`，
+   * **不经过** `_evictTileNode`。
+   */
+  private _recycleRoot(victim: TileNode): void {
+    if (!this._lazyRoots || !victim.sphere || !this._rootUrlSet.has(victim.url)) return;
+    const c = victim.sphere.center;
+    this._rootCandidates.push({
+      url: victim.url,
+      center: { x: c.x, y: c.y, z: c.z },
+      radius: victim.sphere.radius,
+      rangeValue: victim.sphere.radius,
+    });
   }
 
   /** 图集补齐全部委托给 tileset/BlockAtlas.ts；保留同名转发供既有单测调用 */

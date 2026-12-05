@@ -25,6 +25,10 @@ import * as THREE from 'three';
 import { buildTileObjects } from '../../packages/s3m-three/src/render/GeometryBuilder';
 import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages/s3m-three/src/tileset/S3MTileset';
 import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
+import { parsePickInfoEntries } from '../../packages/s3m-three/src/core/S3MBParser';
+import { BinaryReader } from '../../packages/s3m-three/src/core/BinaryReader';
+import { makeCubeDistanceSampler } from '../../packages/s3m-three/src/analysis/viewshed';
+import { packRGBADepth } from '../../packages/s3m-three/src/analysis/depth';
 import { createDatasetUniforms } from '../../packages/s3m-three/src/render/DatasetStyle';
 import { isSharedMaterial } from '../../packages/s3m-three/src/render/viewer/materialHelpers';
 import { S3MLayer } from '../../packages/s3m-maplibre/src/index';
@@ -1305,36 +1309,6 @@ describe('21. 重试成功后必须清掉 _retryAt / _retryCount 残留', () => 
 /* -------------------------------------------------------- 23. 相对导入后缀 */
 
 /**
- * 包内所有相对导入都必须带 `.js` 后缀（ESM 规范要求）。
- * bun / vite 会自动补后缀，所以少写一个在本地永远看不出来；但 Node 原生 ESM /
- * Deno / 浏览器 Import Map 下加载即 `ERR_MODULE_NOT_FOUND`，整包起不来。
- */
-describe('23. 源码里的相对导入必须带 .js 后缀', () => {
-  test('两个包的 src 下没有无后缀的相对导入', () => {
-    const roots = ['packages/s3m-three/src', 'packages/s3m-maplibre/src'];
-    const bad: string[] = [];
-    const walk = (dir: string) => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full);
-        } else if (entry.name.endsWith('.ts')) {
-          const text = readFileSync(full, 'utf8');
-          for (const m of text.matchAll(/from\s+'(\.\.?\/[^']+)'/g)) {
-            const spec = m[1]!;
-            if (!/\.(js|json|css)$/.test(spec)) bad.push(`${full}: ${spec}`);
-          }
-        }
-      }
-    };
-    for (const r of roots) walk(r);
-    expect(bad).toEqual([]);
-  });
-});
-
-/* --------------------------------------------------- 22. dispose 后不复活 */
-
-/**
  * `dispose()` 没有 `_disposed` 标记，也不终止在途请求与队列：`_load()` 跨多个
  * `await` 恢复后照样建几何、建纹理、写 `nodes` 并触发 `_onTile()`，
  * `.finally()` 还会继续 `_pump()` 拉新瓦片 —— 已销毁的数据集继续发请求、
@@ -1377,5 +1351,208 @@ describe('22. dispose 之后在途的加载不能把瓦片插回场景', () => {
     expect(ts.nodes.has(url)).toBe(false);
     expect(committed).toEqual([]);
     expect(ts.pendingWork).toBe(0);
+  });
+});
+
+/**
+ * 包内所有相对导入都必须带 `.js` 后缀（ESM 规范要求）。
+ * bun / vite 会自动补后缀，所以少写一个在本地永远看不出来；但 Node 原生 ESM /
+ * Deno / 浏览器 Import Map 下加载即 `ERR_MODULE_NOT_FOUND`，整包起不来。
+ */
+describe('23. 源码里的相对导入必须带 .js 后缀', () => {
+  test('两个包的 src 下没有无后缀的相对导入', () => {
+    const roots = ['packages/s3m-three/src', 'packages/s3m-maplibre/src'];
+    const bad: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.name.endsWith('.ts')) {
+          const text = readFileSync(full, 'utf8');
+          for (const m of text.matchAll(/from\s+'(\.\.?\/[^']+)'/g)) {
+            const spec = m[1]!;
+            if (!/\.(js|json|css)$/.test(spec)) bad.push(`${full}: ${spec}`);
+          }
+        }
+      }
+    };
+    for (const r of roots) walk(r);
+    expect(bad).toEqual([]);
+  });
+});
+
+/* ==================================================================
+ * 24~27：第二轮审计里剩下的四条 P0
+ * ================================================================== */
+
+/* ------------------------------------------------ 24. 根瓦片淘汰后回池 */
+
+/**
+ * `TileBudget.evictOne` / `_trimBudget` 的淘汰链路是
+ * `TileBudget.evictTileNode` → `host.onTileRemoved`，**不经过**
+ * `S3MTileset._evictTileNode`。而「根瓦片被淘汰后放回 `_rootCandidates`」原来只在
+ * `_evictTileNode` 里 —— 于是懒根被预算淘汰后，既不在 `nodes` 也不在池里：
+ * 镜头拉远被淘汰、再拉近时它永远回不来，那块地方就是永久空洞。
+ */
+describe('24. 预算淘汰的根瓦片必须回到候选池', () => {
+  test('TileBudget.evictTileNode 之后，_rootCandidates 里要重新出现它', () => {
+    const ts = mkTileset() as any;
+    const node = {
+      url: 'rootA',
+      tile: {},
+      group: new THREE.Group(),
+      sphere: { center: { x: 1, y: 2, z: 3 }, radius: 50 },
+      rangeValue: 50,
+      rangeMode: 1,
+      childUrls: [],
+      childUrl: null,
+      parentUrl: null,
+      state: 'ready',
+      stats: { meshes: 0, vertices: 0, triangles: 0, memory: 0 },
+    };
+    ts.nodes.set('rootA', node);
+    ts.rootUrls.push('rootA');
+    ts._rootUrlSet.add('rootA');
+    expect(ts._rootCandidates).toHaveLength(0);
+
+    // 就是预算淘汰走的那条路：TileBudget → host.onTileRemoved
+    ts._budget.evictTileNode(node);
+
+    expect(ts.nodes.has('rootA')).toBe(false);
+    const pooled = [...ts._rootCandidates].map((c: { url: string }) => c.url);
+    expect(pooled).toContain('rootA');
+    // 池里的包围球要能直接用来判视锥，不能塞个空壳
+    const back = [...ts._rootCandidates].find((c: { url: string }) => c.url === 'rootA');
+    expect(back.radius).toBe(50);
+    expect(back.center).toEqual({ x: 1, y: 2, z: 3 });
+  });
+});
+
+/* ------------------------------------------------------ 25. 泼溅进排序集合 */
+
+/**
+ * 3DGS 瓦片是 `InstancedMesh`（`isPoints === false`），所以
+ * `isPointCloudObject()` 判定为假 —— 它既不进 `_pointClouds`、也不
+ * `splats.markDirty()`，`SplatLayer.sort()` 遍历的集合永远是空的：
+ * 泼溅一次都没排过序，移动中 alpha 混合顺序错，画面是彩色噪点。
+ */
+describe('25. 泼溅网格必须进入排序集合', () => {
+  function splatMesh(): THREE.InstancedMesh {
+    const mesh = new THREE.InstancedMesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial(), 1);
+    (mesh.userData as Record<string, unknown>).isPointCloud = true;
+    (mesh.userData as Record<string, unknown>).isGaussianSplat = true;
+    return mesh;
+  }
+
+  test('注册后进入 splatMeshes 并标记待排序；注销后摘除', () => {
+    const v = new S3MViewer({ canvas: null, container: null } as never);
+    const group = new THREE.Group();
+    const mesh = splatMesh();
+    group.add(mesh);
+    const entry = { id: 'd', root: new THREE.Group(), options: {} };
+    const internals = v as unknown as {
+      _registerTile: (n: unknown, e: unknown) => void;
+      _unregisterTile: (n: unknown) => void;
+      _splatMeshes: Set<THREE.Object3D>;
+      _pointClouds: Set<THREE.Points>;
+      _splats: { _sorted: boolean };
+    };
+    // 先假装已经排过：注册必须把它重新置脏
+    internals._splats._sorted = true;
+
+    internals._registerTile({ group, tile: null }, entry);
+
+    expect(internals._splatMeshes.has(mesh)).toBe(true);
+    // 泼溅不是 THREE.Points，不能混进点云集合
+    expect(internals._pointClouds.has(mesh as never)).toBe(false);
+    expect(internals._splats._sorted).toBe(false);
+
+    internals._unregisterTile({ group, tile: null });
+    expect(internals._splatMeshes.has(mesh)).toBe(false);
+    v.dispose();
+  });
+});
+
+/* ------------------------------------------- 26. 立方体采样 V 与回读对齐 */
+
+/**
+ * `DepthPass.readFlipped()` 把回读的像素翻成「行 0 = 画面顶部」，
+ * 而 `makeCubeDistanceSampler` 仍按「行 0 = 底部」取 `py` → V 方向镜像：
+ * 上半边读下半边的深度。对可视域 / 通视来说就是「远处的墙看着不挡」。
+ */
+describe('26. 立方体距离采样器的 V 要和 readFlipped 对齐', () => {
+  const SIZE = 4;
+  /** 每行不同的深度，行号 = 顶部起算（与 readFlipped 的口径一致） */
+  const rowDepth = (row: number) => (row + 1) / (SIZE + 1);
+
+  function face(): Uint8Array {
+    const bytes = new Uint8Array(SIZE * SIZE * 4);
+    for (let row = 0; row < SIZE; row++) {
+      const px = packRGBADepth(rowDepth(row));
+      for (let col = 0; col < SIZE; col++) bytes.set(px, (row * SIZE + col) * 4);
+    }
+    return bytes;
+  }
+
+  const sample = (dir: [number, number, number]) =>
+    makeCubeDistanceSampler([face(), face(), face(), face(), face(), face()], SIZE, 100)(dir);
+
+  test('v = +0.75 落在画面顶部那行', () => {
+    // +X 面：v = -y/d，取 y = -0.75d 让 v = +0.75
+    const d = sample([1, -0.75, 0]);
+    expect(d).toBeCloseTo(rowDepth(0) * 100, 1);
+  });
+
+  test('v = -0.75 落在画面底部那行', () => {
+    const d = sample([1, 0.75, 0]);
+    expect(d).toBeCloseTo(rowDepth(SIZE - 1) * 100, 1);
+  });
+});
+
+/* --------------------------------------------------- 27. pickInfo 不能串位 */
+
+/**
+ * 单体信息按「几何体名 → 若干条 selectCount 记录」排列。某个几何体名字在本瓦片的
+ * `geoPackage` 里找不到（跨块引用 / 导出缺件）时，旧实现读完 `selectCount` 就
+ * `continue`，那 `selectCount` 条记录却留在流里 → 指针停在半条记录上，
+ * **后面所有几何体**的 SMID → 批次号全部串位（点 A 楼选中 B 楼）。
+ */
+describe('27. pickInfo 缺几何体时不能把后面的数据读串', () => {
+  function buffer(): ArrayBuffer {
+    const parts: number[] = [];
+    const u32 = (v: number) => parts.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff);
+    const str = (s: string) => {
+      const b = new TextEncoder().encode(s);
+      u32(b.length);
+      parts.push(...b);
+    };
+    u32(2); // 条目数
+    // ① 缺失的几何体：1 个单体，2 段顶点区间
+    str('Missing');
+    u32(1);
+    u32(7); // smid
+    u32(2); // 段数
+    u32(0); u32(3);
+    u32(3); u32(3);
+    // ② 存在的几何体：1 个单体，1 段
+    str('Present');
+    u32(1);
+    u32(9); // smid
+    u32(1); // 段数
+    u32(0); u32(6);
+    return new Uint8Array(parts).buffer;
+  }
+
+  test('跳过缺失条目后，后面的几何体仍按正确边界解析', () => {
+    const r = new BinaryReader(buffer());
+    const vp = { verticesCount: 6, instanceIndex: -1, vertexAttributes: [] as unknown[], attrLocation: {} };
+    const result = parsePickInfoEntries(r, { Present: { vertexPackage: vp } } as never, 3);
+
+    expect(Object.keys(result)).toEqual(['Present']);
+    const info = (result.Present as Record<number, { batchId: number; segments: unknown[] }>)[9];
+    expect(info.segments).toEqual([{ vertexOffset: 0, vertexCount: 6 }]);
+    // 整段刚好读完：没有多读也没有少读
+    expect(r.offset).toBe(r.view.byteLength);
   });
 });

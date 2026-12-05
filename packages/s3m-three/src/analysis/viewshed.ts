@@ -150,7 +150,12 @@ export function makeCubeDistanceSampler(
     const face = faces[faceIndex];
     if (!face) return Infinity;
     const px = Math.min(size - 1, Math.max(0, Math.floor(((u + 1) / 2) * size)));
-    const py = Math.min(size - 1, Math.max(0, Math.floor(((v + 1) / 2) * size)));
+    // `faces` 是 `DepthPass` 用 `readFlipped()` 回读的：**行 0 = 画面顶部**（NDC y = +1）。
+    // 而 `v` 是立方体面的 t 坐标（自下而上增大），所以行号必须翻过来数 ——
+    // 少这一步就是 V 方向镜像：上半边读下半边的深度，远处的墙看着不挡、
+    // 近处的遮挡看着不挡，可视域整体上下颠倒。
+    const rowFromBottom = Math.min(size - 1, Math.max(0, Math.floor(((v + 1) / 2) * size)));
+    const py = size - 1 - rowFromBottom;
     const d = unpackRGBADepth(face, (py * size + px) * 4);
     // 打包值是归一化距离：1 = 远平面（该方向没有几何）。three 的 pack 对 v>=1
     // 直接返回全白，解包正好是 1.0，所以阈值取 0.9999 就够。

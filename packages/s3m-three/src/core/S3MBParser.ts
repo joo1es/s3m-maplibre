@@ -524,8 +524,10 @@ export function parsePickInfo(
   if (version >= 3) flags = r.u32();
   if ((flags & 1) !== 1) return null;
 
-  r.u32(); // streamSize
-  return parsePickInfoEntries(r, geoPackage, version);
+  const streamSize = r.u32();
+  // 段末偏移交给 entries：缺几何体时（v3 以前的记录布局无从判断）可以整段跳过，
+  // 而不是把后面的字节当成单体信息接着读
+  return parsePickInfoEntries(r, geoPackage, version, r.offset + streamSize);
 }
 
 /**
@@ -535,7 +537,9 @@ export function parsePickInfo(
 export function parsePickInfoEntries(
   r: BinaryReader,
   geoPackage: Record<string, GeoPackageEntry>,
-  version: number
+  version: number,
+  /** 段末偏移（含）；缺省 = 读到 Buffer 末尾。缺几何体时用它兜底跳过本段 */
+  endOffset?: number
 ): Record<string, unknown> {
   const count = r.u32();
   const result: Record<string, unknown> = {};
@@ -545,7 +549,32 @@ export function parsePickInfoEntries(
     const geo = geoPackage[geometryName];
     const selectCount = r.u32();
     const pickInfo: Record<number, PickEntry> = {};
-    if (!geo) continue;
+    if (!geo) {
+      // 这条几何体不在本瓦片里（跨块引用 / 导出缺件）。**必须把 selectCount 条记录
+      // 消费掉**，否则流指针停在半条记录上，后面所有几何体的 SMID → 批次号全串位
+      // （症状是点 A 楼选中 B 楼）。
+      //
+      // 每条记录的形状：`u32 id + u32 子项数`，然后每条子项：
+      //   · 非实例化：vertexOffset(u32) + vertexCount(u32)
+      //   · 实例化：  instanceId(u32)，version ≥ 3 时再跟一个 u32
+      // 两者在 v3 下都是 8 字节/条，可以直接按 2 个 u32 跳过；v3 以前的实例化布局
+      // 只有 4 字节/条，缺少几何体就无从判断，只能整段放弃（宁可少几条单体信息，
+      // 也不要把后面的数据当成单体解析）。
+      if (version >= 3) {
+        for (let j = 0; j < selectCount; j++) {
+          r.u32(); // id
+          const n = r.u32();
+          for (let k = 0; k < n; k++) {
+            r.u32();
+            r.u32();
+          }
+        }
+      } else {
+        r.offset = endOffset ?? r.offset + r.remaining;
+        return result;
+      }
+      continue;
+    }
 
     const vp = geo.vertexPackage;
     const instanced = vp.instanceIndex !== -1;

@@ -307,6 +307,16 @@ export class S3MViewer {
 
   /** 点云对象集合：透明度动画时只刷它们，避免每帧遍历全部 pickables */
   private readonly _pointClouds = new Set<THREE.Points>();
+  /**
+   * 3DGS 泼溅对象（`InstancedMesh`）。
+   *
+   * 单独一份集合，**不能**塞进 `_pointClouds`：那个集合的语义是 `THREE.Points`
+   * （样式 / 拾取 / 卸载都按 `isPoints` 判），而泼溅是 `InstancedMesh`，
+   * `isPointCloudObject()` 返回 false —— 以前它一个集合都进不去，于是
+   * `SplatLayer.sort()` 永远遍历空集，泼溅从来就没排过序（移动中 alpha 混合顺序错，
+   * 画面是彩色噪点）。
+   */
+  private readonly _splatMeshes = new Set<THREE.Object3D>();
   /** 泼溅排序调度（见 viewer/SplatLayer.ts） */
   private readonly _splats = new SplatLayer();
   /** 当前材质是否处于 transparent 状态，用来避免逐帧重复切换 program */
@@ -596,6 +606,7 @@ export class S3MViewer {
       placement: this._placement,
       featureStyles: this._featureStyleManager,
       pointClouds: this._pointClouds,
+      splatMeshes: this._splatMeshes,
       smidMeshes: this._smidMeshes,
       style: this.style,
       opacityTransparent: () => this._opacityTransparent,
@@ -2405,7 +2416,9 @@ export class S3MViewer {
 
   /** @internal 泼溅按视深重排，见 viewer/SplatLayer.ts */
   _sortSplats(): void {
-    this._splats.sort(this.camera, this._pointClouds);
+    // 两个集合都要扫：`_pointClouds` 里可能有 `Points` 形态的泼溅，
+    // 3DGS 的 `InstancedMesh` 只在 `_splatMeshes` 里
+    this._splats.sort(this.camera, [this._splatMeshes, this._pointClouds]);
   }
 
   /**

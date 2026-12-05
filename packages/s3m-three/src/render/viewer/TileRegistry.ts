@@ -46,8 +46,15 @@ export interface TileRegistryHost {
   readonly splats: SplatLayer;
   readonly placement: TilePlacement;
   readonly featureStyles: FeatureStyleManager;
-  /** 泼溅 / 点云网格集合（注册时往里加，注销时摘） */
+  /** 点云网格集合（`THREE.Points`，注册时往里加，注销时摘） */
   readonly pointClouds: Set<THREE.Points>;
+  /**
+   * 泼溅对象集合（`InstancedMesh`，`userData.isGaussianSplat`）。
+   *
+   * 和 `pointClouds` 分开：泼溅不是 `THREE.Points`，判定、样式、排序都不同。
+   * 以前它哪份集合都没进 → 排序层永远遍历空集 → 泼溅从来没排过。
+   */
+  readonly splatMeshes: Set<THREE.Object3D>;
   /** smid → 引用它的网格（注销时给「同 smid 的其它网格」兜底查找） */
   readonly smidMeshes: Map<number, Set<THREE.Mesh>>;
   /** 图层当前样式（注册时新瓦片要继承不透明度 / 扁平着色 / 淡入时长） */
@@ -135,8 +142,14 @@ export class TileRegistry {
       const mesh = child as THREE.Mesh;
       if (!mesh.isMesh && !isPoints) continue;
       if (isPoints) this.host.pointClouds.add(child as THREE.Points);
-      // 新瓦片里的泼溅实例还没按当前视角排过，下一帧要重排
+      // 新瓦片里的泼溅实例还没按当前视角排过，下一帧要重排。
+      // 注意泼溅是 `InstancedMesh`，`isPoints` 为假，必须单独登记 —— 否则
+      // `SplatLayer.sort()` 遍历的集合永远是空的，泼溅一次都不排序。
       if (isPoints) this.host.splats.markDirty();
+      if ((mesh.userData as MeshUserData).isGaussianSplat) {
+        this.host.splatMeshes.add(child);
+        this.host.splats.markDirty();
+      }
       const ud = mesh.userData as MeshUserData;
       ud.pickId = this.host.picks.allocPickId();
       ud.datasetId = entry.id;
@@ -283,6 +296,7 @@ export class TileRegistry {
         this.host.edges.unregisterNativeLine(child as THREE.LineSegments);
       }
       if (isPointCloudObject(child)) this.host.pointClouds.delete(child);
+      else if (obj.userData?.isGaussianSplat) this.host.splatMeshes.delete(child);
       // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
       if (obj.userData?.tileFadeKey) {
         this.host.animator.unregister(obj.userData.tileFadeKey);
