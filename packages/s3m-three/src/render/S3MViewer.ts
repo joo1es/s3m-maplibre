@@ -40,7 +40,7 @@ import { EdgeDecorator } from './viewer/EdgeDecorator.js';
 import { PickService } from './viewer/PickService.js';
 import { SelectionDecorator } from './viewer/SelectionDecorator.js';
 import { AnalysisService } from './viewer/AnalysisService.js';
-import { OPACITY_EPS, styledMaterialOf } from './viewer/materialHelpers.js';
+import { OPACITY_EPS, isPointCloudObject, styledMaterialOf } from './viewer/materialHelpers.js';
 import { TilePlacement } from './viewer/TilePlacement.js';
 import { PathFollow } from './viewer/PathFollow.js';
 import { TileRegistry } from './viewer/TileRegistry.js';
@@ -1530,10 +1530,22 @@ export class S3MViewer {
       e.root.traverse((o) => {
         const mesh = o as THREE.Mesh;
         const ud = mesh.userData as MeshUserData;
+        // 淡入通道：不收掉就会对着已释放的材质继续写（和 `unregisterTile` 同一理由）
+        if (ud.tileFadeKey) {
+          this.animator.unregister(ud.tileFadeKey);
+          ud.tileFadeKey = undefined;
+        }
         if (ud.pickId != null) {
           this._picks.pickables.delete(ud.pickId);
           this._releasePickId(ud.pickId);
           ud.pickId = undefined;
+        }
+        // 集合类登记也要摘：只删场景节点的话，点云 / 泼溅 / 原生棱线会永久留在
+        // 集合里继续被排序、被样式刷新（指向已释放的几何）
+        if (isPointCloudObject(o)) this._pointClouds.delete(o as THREE.Points);
+        if (ud.isGaussianSplat) this._splatMeshes.delete(o);
+        if ((o as unknown as THREE.LineSegments).isLineSegments && ud.isEdgeLines) {
+          this._edges.unregisterNativeLine(o as THREE.LineSegments);
         }
         this._unindexMeshSmids(mesh);
         this._heights.remove(mesh);
@@ -1544,7 +1556,18 @@ export class S3MViewer {
         this._featureStyleManager.disposeMesh(mesh);
       });
     });
-    for (const [pickId, p] of this._picks.pickables) if (p.datasetId === id) this._picks.pickables.delete(pickId);
+    // 兜底：不在场景树上的残留 pickId 也要还池（以前只 delete 不归还，池子越用越小）
+    for (const [pickId, p] of this._picks.pickables) {
+      if (p.datasetId !== id) continue;
+      this._picks.pickables.delete(pickId);
+      this._releasePickId(pickId);
+    }
+    // 移除数据集会重算场景锚点（剩下的数据集位置整体变），已放置的瓦片与高度索引
+    // 都得跟着重来；不重摆的话剩余数据集停在旧锚点上，整块错位。
+    if (this.datasets.size > 0) {
+      this._placement.reapply();
+      this._heights.refreshAll();
+    }
     this.onStats(this.stats);
     this._requestRepaint();
   }

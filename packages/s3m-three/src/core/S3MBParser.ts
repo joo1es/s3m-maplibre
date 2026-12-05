@@ -174,8 +174,10 @@ function parseTexCoord(r: BinaryReader, vp: VertexPackage): void {
  *   16    → 每实例一个 4x4 矩阵（另有 2/4 字节 per-instance 前缀，v3 与 v1/v2 不同）
  *   17/29 → 每实例一个矩阵 + 颜色
  * 其余情况按 dimension * count * 4 字节整体跳过。
+ *
+ * 导出**仅供单测**直接喂合成 buffer（不进 `index.ts`，不属于公共 API）。
  */
-function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number): void {
+export function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number): void {
   const count = r.u16();
   r.skip(2);
 
@@ -185,7 +187,10 @@ function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number):
 
     if (dim === 16) {
       r.offset -= 2; // 官方此处回退 2 字节，perInstance 前缀直接计入行长
-      const prefix = version === 3 ? 2 : 4;
+      // `version` 是 `Number(f32().toFixed(2))`，真实 v3 瓦片多为 **3.01 / 3.02**，
+      // 严格判等 `=== 3` 会错取 4 字节前缀 → 每实例多读 2 字节，`instanceBuffer`
+      // 整体错位 2 字节，后续流也跟着偏 `2 * instanceCount` 字节。
+      const prefix = version >= 3 ? 2 : 4;
       const rowLen = dim * 4 + prefix;
       const total = instanceCount * rowLen;
       const raw = r.bytes(total);

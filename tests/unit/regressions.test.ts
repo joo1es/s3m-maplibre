@@ -25,7 +25,7 @@ import * as THREE from 'three';
 import { buildTileObjects } from '../../packages/s3m-three/src/render/GeometryBuilder';
 import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages/s3m-three/src/tileset/S3MTileset';
 import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
-import { parsePickInfoEntries } from '../../packages/s3m-three/src/core/S3MBParser';
+import { parseInstanceInfo, parsePickInfoEntries } from '../../packages/s3m-three/src/core/S3MBParser';
 import { authFetch } from '../../packages/s3m-three/src/core/AuthFetch';
 import { planDegradations } from '../../packages/s3m-three/src/core/degradations';
 import { createOutlineMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
@@ -1826,5 +1826,124 @@ describe('34. 外扩轮廓的法线只能旋转一次', () => {
     expect(mat.vertexShader).toContain('normal * uWidth');
     // 整个 p 仍然要绕 pivot 旋转一次
     expect(mat.vertexShader).toContain('p = s3mRot * ( p - s3mPivot ) + s3mPivot');
+  });
+});
+
+/* ------------------------------------------------ 35. v3.01 的实例化前缀 */
+
+/**
+ * `version` 是 `Number(f32().toFixed(2))`，真实 v3 瓦片多为 **3.01 / 3.02**。
+ * `version === 3` 判等在这些瓦片上不成立 → 前缀取 4 字节（应为 2）→ 每个实例
+ * 多读 2 字节，`instanceBuffer` 整体错位、后续流也跟着偏 `2 * instanceCount`。
+ */
+describe('35. v3.01 的实例化前缀必须是 2 字节', () => {
+  function buffer(): ArrayBuffer {
+    // 布局：u16 段数、2 字节跳过、u32 instanceCount、u16 dim、64 字节矩阵
+    const bytes = new Uint8Array(2 + 2 + 4 + 2 + 64);
+    const dv = new DataView(bytes.buffer);
+    dv.setUint16(0, 1, true); // 段数
+    dv.setUint32(4, 1, true); // 第一段：instanceCount
+    dv.setUint16(8, 16, true); // dim = 16（4x4 矩阵）
+    // dim 之后就是 64 字节矩阵；v3 的前缀恰好是 dim 那 2 字节本身
+    bytes.fill(0x11, 10, 10 + 64);
+    return bytes.buffer;
+  }
+
+  function parse(version: number) {
+    const vp = {
+      verticesCount: 0,
+      instanceIndex: -1,
+      vertexAttributes: [] as unknown[],
+      attrLocation: {} as Record<string, number>,
+    };
+    parseInstanceInfo(new BinaryReader(buffer()), vp as never, version);
+    return vp;
+  }
+
+  test('3.01：矩阵逐字节对齐，不吞掉两个字节', () => {
+    const vp = parse(3.01);
+    expect(vp.instanceCount).toBe(1);
+    const buf = vp.instanceBuffer as Uint8Array;
+    expect(buf.length).toBe(64);
+    expect([...buf].every((b) => b === 0x11)).toBe(true);
+  });
+});
+
+/* ---------------------------------------- 36. removeDataset 的清理与重摆 */
+
+/**
+ * `removeDataset()` 移除数据集会重算场景锚点（剩余数据集整体位移），但原来
+ * 既不 `reapply()` 也不 `refreshAll()`：剩下的数据集停在旧锚点上，整块错位。
+ * 同时遍历清理只做了 pickId / 高度 / 几何，漏了 `_pointClouds`、泼溅集合、
+ * 原生棱线与淡入通道；兜底那圈 `pickables.delete()` 还只删不还池。
+ */
+describe('36. removeDataset 要还池、摘集合、并重摆剩余数据集', () => {
+  const ANCHOR = { lon: 116, lat: 40, height: 0 };
+
+  function setup() {
+    const v = new S3MViewer({ canvas: null, container: null } as never);
+    v.scene = new THREE.Scene();
+    const internals = v as unknown as {
+      _datasetManager: { registerDataset: (o: { id: string }) => any; datasets: Map<string, any> };
+      _picks: { pickables: Map<number, unknown>; _freePickIds?: number[] };
+      _pointClouds: Set<THREE.Points>;
+      _registerTile: (n: unknown, e: unknown) => void;
+      _placement: { reapply: () => void };
+      _heights: { refreshAll: () => void };
+    };
+
+    const entry = internals._datasetManager.registerDataset({ id: 'a' });
+    entry.anchor = ANCHOR;
+    entry.offset = [0, 0, 0];
+    entry.tileset = { dispose: () => {} };
+    internals._datasetManager.datasets.set('b', {
+      id: 'b',
+      root: new THREE.Group(),
+      anchor: ANCHOR,
+      offset: [0, 0, 0],
+      options: {},
+      visible: true,
+      error: null,
+      tileset: { dispose: () => {} },
+    });
+
+    const group = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial());
+    group.add(mesh);
+    const points = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial());
+    (points.userData as Record<string, unknown>).isPointCloud = true;
+    (points.userData as Record<string, unknown>).isGaussianSplat = true;
+    group.add(points);
+    // `removeDataset` 的遍历清理是从 `entry.root` 往下走，测试里要真的挂上去
+    entry.root.add(group);
+    internals._registerTile({ group, tile: null }, entry);
+
+    return { v, internals, entry, mesh, points };
+  }
+
+  test('点云 / 泼溅集合摘干净，pickId 还池，剩余数据集重摆', () => {
+    // `removeDataset` 依赖场景锚点；直接用真实常量
+    const { v, internals, mesh, points } = setup();
+    // 点云进了 `_pointClouds`（`isPoints` 判定），泼溅集合手动补上（注册流程的结果）
+    expect(internals._pointClouds.has(points as never)).toBe(true);
+    (v as unknown as { _splatMeshes: Set<THREE.Object3D> })._splatMeshes.add(points);
+    const pickId = (mesh.userData as { pickId?: number }).pickId;
+    expect(pickId).not.toBeUndefined();
+
+    let reapplied = 0;
+    let refreshed = 0;
+    internals._placement.reapply = () => void reapplied++;
+    internals._heights.refreshAll = () => void refreshed++;
+
+    v.removeDataset('a');
+
+    expect((v as unknown as { _splatMeshes: Set<THREE.Object3D> })._splatMeshes.has(points)).toBe(false);
+    expect(internals._picks.pickables.has(pickId!)).toBe(false);
+    // 还池：两块网格（mesh + 点云）的 pickId 都回到池里，重新分配只拿得到这两个
+    const alloc = () => (v as unknown as { _allocPickId: () => number })._allocPickId();
+    expect([alloc(), alloc()].sort()).toEqual([0, 1]);
+    expect(reapplied).toBeGreaterThan(0);
+    expect(refreshed).toBeGreaterThan(0);
+    v.dispose();
   });
 });
