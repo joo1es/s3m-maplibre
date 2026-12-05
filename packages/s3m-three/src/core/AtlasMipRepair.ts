@@ -70,14 +70,22 @@ export function hasMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect)
  * 布局与 `StyleMaterial.s3mAtlasLod` 严格对应：第 m 级块的顶边在 rect 高度的
  * `(2^(m-1)-1)/2^(m-1)` 处（m1 @ 0、m2 @ h/2、m3 @ 3h/4、m4 @ 7h/8 …），
  * 每级宽 = 左 2/3 宽的 1/2^m，左对齐到列首。
+ *
+ * 列宽只有 `w/3`，而 `baseW / 2^m` 常常比它大半个像素（例如 w=16 → baseW=11，
+ * m=1 时 5.5）。旧实现拿 `Math.round` 取整后一旦超过列宽就 `break` —— 对
+ * `w ≡ 4 (mod 6)`（含全部 2 的偶数次幂：16/64/256/1024/4096）**一级都不补**，
+ * 调用方却照常记「已修复」。现在按列宽夹住，补齐整列。
+ *
+ * @returns 实际写入的像素数（0 = 什么都没补，调用方据此决定要不要算「修过」）
  */
-export function repairMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect): void {
+export function repairMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect): number {
   const baseW = Math.round((rect.w * 2) / 3);
   const colW = rect.w - baseW;
-  if (colW <= 0) return;
+  if (colW <= 0) return 0;
+  let written = 0;
   const levels = Math.floor(Math.log2(Math.max(2, Math.min(baseW, rect.h))));
   for (let m = 1; m <= levels; m++) {
-    const cw = Math.max(1, Math.round(baseW / 2 ** m));
+    const cw = Math.min(colW, Math.max(1, Math.round(baseW / 2 ** m)));
     const ch = Math.max(1, Math.round(rect.h / 2 ** m));
     if (cw > colW || ch > rect.h) break;
     const oy = rect.y + Math.round((rect.h * (2 ** (m - 1) - 1)) / 2 ** (m - 1));
@@ -103,9 +111,11 @@ export function repairMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRe
         rgba[o + 1] = Math.round(g / k);
         rgba[o + 2] = Math.round(b / k);
         rgba[o + 3] = Math.round(a / k);
+        written++;
       }
     }
   }
+  return written;
 }
 
 /**
@@ -120,8 +130,9 @@ export function repairAtlasMipColumns(rgba: Uint8Array, atlasW: number, rects: r
     const baseW = Math.round((rect.w * 2) / 3);
     if (rect.w - baseW !== Math.round(rect.w / 3)) continue;
     if (hasMipColumn(rgba, atlasW, rect)) continue;
-    repairMipColumn(rgba, atlasW, rect);
-    fixed++;
+    // 只有真的写进去了才算「修过」：旧实现无论补没补都 `fixed++`，
+    // 于是「零修补」也会报告成功，排查时完全看不出问题。
+    if (repairMipColumn(rgba, atlasW, rect) > 0) fixed++;
   }
   return fixed;
 }

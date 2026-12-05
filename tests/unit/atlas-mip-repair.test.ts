@@ -160,3 +160,56 @@ describe('图集内联 mip 列', () => {
     expect(MIP_COLUMN_MAX_ERROR).toBeLessThan(40);
   });
 });
+
+/**
+ * 列宽只有 `w/3`，而 `baseW / 2^m` 经常比它大半个像素。`w ≡ 4 (mod 6)` 的宽度
+ * —— 包含 16/64/256/1024/4096 这些**全部 2 的偶数次幂** —— m=1 时
+ * `round(baseW/2) = colW + 1`，旧实现直接 `break`：一级都不补，`fixed++` 却照常加，
+ * 调用方看到「已修复」而图集一个像素没变。
+ */
+test('w ≡ 4 (mod 6)（含 16/64/256）也必须补齐整列', () => {
+  for (const w of [16, 64, 256]) {
+    const baseW = Math.round((w * 2) / 3);
+    const colW = w - baseW;
+    expect(baseW + colW).toBe(w); // 布局前提：左 2/3 + 右 1/3 = w
+
+    const atlasW = w + 8;
+    const rect: SpriteRect = { x: 2, y: 0, w, h: 32 };
+    const rgba = new Uint8Array(atlasW * 32 * 4);
+    // 只画左 2/3 的内容（右列留空，模拟「缺列」）
+    for (let y = 0; y < rect.h; y++) {
+      for (let x = 0; x < baseW; x++) {
+        const o = (y * atlasW + rect.x + x) * 4;
+        const v = 40 + ((x * 7 + y * 13) % 160);
+        rgba[o] = v;
+        rgba[o + 1] = 255 - v;
+        rgba[o + 2] = (v * 3) % 255;
+        rgba[o + 3] = 255;
+      }
+    }
+
+    const written = repairMipColumn(rgba, atlasW, rect);
+    expect(written).toBeGreaterThan(0);
+
+    // m=1 整个区域必须被写满（不再是一片 0）
+    const cw = Math.min(colW, Math.max(1, Math.round(baseW / 2)));
+    const ch = Math.round(rect.h / 2);
+    let nonZero = 0;
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const o = (y * atlasW + rect.x + baseW + x) * 4;
+        if (rgba[o] || rgba[o + 1] || rgba[o + 2]) nonZero++;
+      }
+    }
+    expect(nonZero).toBe(cw * ch);
+    expect(hasMipColumn(rgba, atlasW, rect)).toBe(true);
+  }
+});
+
+test('确实没写任何像素时不能报告「修过」', () => {
+  // w=1 → baseW=1、colW=0：没有列可补
+  const rect: SpriteRect = { x: 0, y: 0, w: 1, h: 32 };
+  const rgba = blank();
+  expect(repairMipColumn(rgba, W, rect)).toBe(0);
+  expect(repairAtlasMipColumns(rgba, W, [rect])).toBe(0);
+});

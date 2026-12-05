@@ -157,25 +157,27 @@ function copyVec3(raw: Float32Array, numPoints: number, comps: number): Float32A
   return out;
 }
 
-function decodeColorRgba8(
+/** @internal 仅供单测：颜色归一化（u8/u16/u32/f32 × RGB/RGBA） */
+export function decodeColorRgba8(
   raw: Float32Array | Uint8Array | Uint16Array | Uint32Array,
   numPoints: number,
   comps: number
 ): Uint8Array {
   const out = new Uint8Array(numPoints * 4);
   const isFloat = raw instanceof Float32Array;
+  // 整数色可能是 u8 / u16 / u32：后两者按各自量程归一化。
+  // 之前直接把 u16/u32 写进 Uint8Array —— 相当于 mod 256，颜色整片乱掉。
+  const maxValue = raw instanceof Uint16Array ? 65535 : raw instanceof Uint32Array ? 4294967295 : 255;
+  const toByte = (v: number): number =>
+    isFloat ? clamp255(v) : Math.round(Math.max(0, Math.min(1, v / maxValue)) * 255);
   for (let p = 0; p < numPoints; p++) {
     const o = p * comps;
-    if (isFloat) {
-      out[p * 4] = clamp255(raw[o] ?? 1);
-      out[p * 4 + 1] = clamp255(raw[o + 1] ?? 1);
-      out[p * 4 + 2] = clamp255(raw[o + 2] ?? 1);
-    } else {
-      out[p * 4] = raw[o] ?? 255;
-      out[p * 4 + 1] = raw[o + 1] ?? 255;
-      out[p * 4 + 2] = raw[o + 2] ?? 255;
-    }
-    out[p * 4 + 3] = comps >= 4 && !isFloat ? (raw[o + 3] ?? 255) : 255;
+    out[p * 4] = toByte(raw[o] ?? (isFloat ? 1 : maxValue));
+    out[p * 4 + 1] = toByte(raw[o + 1] ?? (isFloat ? 1 : maxValue));
+    out[p * 4 + 2] = toByte(raw[o + 2] ?? (isFloat ? 1 : maxValue));
+    // 四分量时 alpha 必须真的取过来 —— 浮点颜色的 alpha 也是 0..1，之前写死 255
+    // 等于把所有半透明点云变实心。
+    out[p * 4 + 3] = comps >= 4 ? toByte(raw[o + 3] ?? (isFloat ? 1 : maxValue)) : 255;
   }
   return out;
 }

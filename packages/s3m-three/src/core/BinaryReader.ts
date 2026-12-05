@@ -67,38 +67,62 @@ export class BinaryReader {
     return v;
   }
 
+  /**
+   * 越界检查的统一点。
+   *
+   * 之前这些方法都按 `this.buffer.byteLength` 切片，而 `view` 可能只是 buffer 的一段
+   * （`subReader` 切出来的段）。畸形长度字段一旦越过段尾，就会**静默**读进相邻段的
+   * 字节 —— 解析不报错、结果全错。这里统一按 `view.byteLength` 判，越界当场抛。
+   */
+  private _need(n: number): void {
+    if (!Number.isInteger(n) || n < 0) {
+      throw new RangeError(`[s3m] BinaryReader: 非法读取长度 ${n}`);
+    }
+    if (this.offset + n > this.view.byteLength) {
+      throw new RangeError(
+        `[s3m] BinaryReader: 越过段尾（需要 ${n} 字节，剩余 ${this.view.byteLength - this.offset}）`
+      );
+    }
+  }
+
   /** 返回原始字节视图（不拷贝，生命周期绑定底层 buffer） */
   bytes(n: number): Uint8Array {
-    const a = new Uint8Array(this.buffer, this.base + this.offset, n);
+    this._need(n);
+    const a = new Uint8Array(this.buffer, this.view.byteOffset + this.offset, n);
     this.offset += n;
     return a;
   }
 
   /** 返回拷贝，用于纹理等需要脱离源 buffer 的数据 */
   bytesCopy(n: number): Uint8Array {
-    const a = new Uint8Array(this.buffer, this.base + this.offset, n);
+    this._need(n);
+    const a = new Uint8Array(this.buffer, this.view.byteOffset + this.offset, n);
     this.offset += n;
     return a.slice();
   }
 
   string(): string {
     const len = this.u32();
-    const a = new Uint8Array(this.buffer, this.base + this.offset, len);
+    this._need(len);
+    const a = new Uint8Array(this.buffer, this.view.byteOffset + this.offset, len);
     this.offset += len;
     return this._decoder.decode(a);
   }
 
   skip(n: number): void {
+    this._need(n);
     this.offset += n;
   }
 
   /**
    * 4 字节对齐。rel 是对齐基准在流中的偏移，默认 0（即整个流起点）。
    * 纹理流用的是「纹理流起点」而不是文件起点，所以要显式传。
+   *
+   * 对齐量夹在段尾：流末尾本来就可能不满 4 字节，补齐越界不是错误。
    */
   align4(rel = 0): void {
     const m = (this.offset - rel) % 4;
-    if (m !== 0) this.skip(4 - m);
+    if (m !== 0) this.offset = Math.min(this.view.byteLength, this.offset + (4 - m));
   }
 
   vec3f64(): Vec3 {
@@ -113,7 +137,8 @@ export class BinaryReader {
 
   /** 切出长度 `size` 的子视图并将当前偏移向前推进 `size` 字节 */
   subReader(size: number): BinaryReader {
-    const r = new BinaryReader(this.buffer, this.base + this.offset, size);
+    this._need(size);
+    const r = new BinaryReader(this.buffer, this.view.byteOffset + this.offset, size);
     this.offset += size;
     return r;
   }
@@ -147,6 +172,11 @@ export function safeJson(s: string): unknown {
   }
 }
 
+/** 单个元素占几字节（f64 只在解析期存在，上传前统一降成 f32） */
+function elementBytes(dtype: AttrDType): number {
+  return dtype === 'u8' ? 1 : dtype === 'u16' ? 2 : dtype === 'f64' ? 8 : 4;
+}
+
 export function pushVertexAttr(
   vp: VertexPackage,
   semantic: string,
@@ -162,7 +192,9 @@ export function pushVertexAttr(
     semantic,
     data,
     components,
-    stride: stride || components * 4,
+    // 步长缺省必须按**元素宽度**算：`components * 4` 对 u16 / f64 都会让解交错
+    // 一进循环就越界（RangeError）或读串位。
+    stride: stride || components * elementBytes(dtype),
     offsetInBytes: offset,
     divisor,
     dtype,

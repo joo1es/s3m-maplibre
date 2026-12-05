@@ -23,7 +23,14 @@ export interface BoundingBox {
 
 /* ------------------------------------------------------------------ 几何 */
 
-export type AttrDType = 'f32' | 'u8' | 'u16' | 'u32';
+/**
+ * 顶点属性元素的存储类型。
+ *
+ * `f64` 只出现在解析阶段（S3M 的属性扩展里 type=2 是 double）：WebGL 没有双精度
+ * 顶点属性，解交错时统一降成 f32。留着这个成员是为了让「8 字节步长」这条信息不丢 ——
+ * 少了它，按 f32 解 8 字节字段会一路读飞。
+ */
+export type AttrDType = 'f32' | 'f64' | 'u8' | 'u16' | 'u32';
 
 export interface VertexAttribute {
   semantic: string;

@@ -22,15 +22,28 @@ const METERS_PER_DEG_LON_EQUATOR = 111320;
  * 退化框尤其危险：拿它去 fitBounds 会把视角甩到几内亚湾 (0,0)，
  * 拿它去校验 position 又会把唯一正确的 position 判成异常。
  */
-export function usableGeoBounds(b: unknown): GeoBounds | null {
+/**
+ * 只校验**形状**：4 个有限数且不是退化成一点。不看数值是否落在经纬度范围内。
+ *
+ * 平面/工程米制数据的 `geoBounds` 就是米，必然超出 ±180/±90 ——
+ * `applyAnchorOverride()` 要拿它做米→度换算，那种框必须先通过这一步。
+ */
+function shapeValidBounds(b: unknown): GeoBounds | null {
   if (!b || typeof b !== 'object') return null;
   const g = b as Partial<GeoBounds>;
   const v = [g.left, g.bottom, g.right, g.top];
   if (!v.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
   const { left, bottom, right, top } = g as GeoBounds;
-  if (Math.abs(left) > 180 || Math.abs(right) > 180 || Math.abs(top) > 90 || Math.abs(bottom) > 90) return null;
   if (right === left && top === bottom) return null;
   return { left, bottom, right, top };
+}
+
+export function usableGeoBounds(b: unknown): GeoBounds | null {
+  const box = shapeValidBounds(b);
+  if (!box) return null;
+  const { left, bottom, right, top } = box;
+  if (Math.abs(left) > 180 || Math.abs(right) > 180 || Math.abs(top) > 90 || Math.abs(bottom) > 90) return null;
+  return box;
 }
 
 /** 兼容解析 JSON 与 XML 格式的 SuperMap .scp / config 配置文件（导出以便单测与自建数据集列表复用） */
@@ -294,7 +307,10 @@ export function applyAnchorOverride(
   const { lon, lat, height } = normalizeOverride(override);
   const ref = readSpatialReference(config);
   const src = resolveAnchor(config);
-  const b = usableGeoBounds(config.geoBounds);
+  // 这里必须用**形状**校验而不是 `usableGeoBounds`：平面数据的框是米，
+  // 必然超出 ±180/±90，用后者门控等于「永远不转换」—— geoBounds 残留原始米值，
+  // `getBounds()` / `fitBounds()` 把米当经纬度用，镜头直接飞到几内亚湾。
+  const b = shapeValidBounds(config.geoBounds);
 
   let geoBounds: unknown = config.geoBounds;
   if (b) {
@@ -315,6 +331,10 @@ export function applyAnchorOverride(
       bottom: lat + toDeg(cy - hh, false),
       top: lat + toDeg(cy + hh, false),
     };
+    // 换算结果仍要落在经度/纬度范围内，否则说明这份 config 的框根本不是地理数据
+    // （例如「地理」标记 + 米值）。与其把一串越界数字交给 `getBounds()`，不如
+    // 保留原值 —— 调用方至少能看出异常，而不是被一个看似合法的框骗过去。
+    if (!usableGeoBounds(geoBounds)) geoBounds = config.geoBounds;
   }
 
   return {

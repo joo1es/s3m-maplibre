@@ -153,13 +153,21 @@ export function splatScreenAxes(o: SplatScreenAxesOptions): SplatScreenAxes | nu
   const l2 = Math.max(mid - disc, 0);
 
   let v1x = c01, v1y = l1 - d00;
-  const vlen = Math.hypot(v1x, v1y);
-  if (vlen > 1e-20) {
-    v1x /= vlen;
-    v1y /= vlen;
+  if (c01 === 0) {
+    // 对角矩阵：特征向量就是坐标轴。必须显式取，不能靠 `l1 - d00` 归一化 ——
+    // 对 d00 > d11 的**水平**椭圆，l1 与 d00 只差 1 ULP（~1e-18），归一化
+    // `(0, ±1e-18)` 会得到 `(0, ±1)`，长短轴当场互换（椭圆被转 90°）。
+    v1x = d00 >= d11 ? 1 : 0;
+    v1y = d00 >= d11 ? 0 : 1;
   } else {
-    v1x = 1;
-    v1y = 0;
+    const vlen = Math.hypot(v1x, v1y);
+    if (vlen > 1e-20) {
+      v1x /= vlen;
+      v1y /= vlen;
+    } else {
+      v1x = 1;
+      v1y = 0;
+    }
   }
 
   let r1 = SPLAT_SIGMA * Math.sqrt(Math.max(l1, 0));

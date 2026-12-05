@@ -37,7 +37,7 @@ export const POINT_PRIMITIVE = 1;
 /* ------------------------------------------------------------------ 顶点流工具 */
 
 function bytesPerElement(dtype: AttrDType): number {
-  return dtype === 'u8' ? 1 : dtype === 'u16' ? 2 : 4;
+  return dtype === 'u8' ? 1 : dtype === 'u16' ? 2 : dtype === 'f64' ? 8 : 4;
 }
 
 /** 解交错后的属性流：数组 + 分量数 + 是否归一化（对应 THREE.BufferAttribute 三参） */
@@ -52,6 +52,9 @@ const TYPED_ARRAY = {
   u16: Uint16Array,
   u32: Uint32Array,
   f32: Float32Array,
+  // 双精度源数据落到这里就是降精度：WebGL 没有 f64 顶点属性，留着 8 字节步长
+  // 只为把源数据正确解出来，最终上传出去的一定是 f32。
+  f64: Float32Array,
 } as const;
 
 function plainF32(src: number | Float32Array, components: number): PlainAttribute {
@@ -69,7 +72,9 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
   const normalized = dtype === 'u8';
   const Ctor = TYPED_ARRAY[dtype] ?? Float32Array;
 
-  if (actualStride === itemBytes && actualOffset === 0) {
+  // 直通分支要求「源字节的内存布局恰好等于输出数组」：f64 不满足（输出是 f32），
+  // 走直通等于把 8 字节的浮点当成两个 4 字节读，整段数据错位。
+  if (actualStride === itemBytes && actualOffset === 0 && dtype !== 'f64') {
     return { array: new Ctor(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)), components, normalized };
   }
 
@@ -87,7 +92,9 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
             ? dv.getUint16(o, true)
             : dtype === 'u32'
               ? dv.getUint32(o, true)
-              : dv.getFloat32(o, true);
+              : dtype === 'f64'
+                ? dv.getFloat64(o, true)
+                : dv.getFloat32(o, true);
     }
   }
   return { array: out, components, normalized };

@@ -25,11 +25,13 @@ import * as THREE from 'three';
 import { buildTileObjects } from '../../packages/s3m-three/src/render/GeometryBuilder';
 import { S3MTileset, classifyDatasetKind, parseConfigText } from '../../packages/s3m-three/src/tileset/S3MTileset';
 import { TileSource } from '../../packages/s3m-three/src/tileset/TileSource';
-import { parseInstanceInfo, parsePickInfoEntries } from '../../packages/s3m-three/src/core/S3MBParser';
+import { parseInstanceInfo, parsePickInfoEntries, parseVertexAttrExtension } from '../../packages/s3m-three/src/core/S3MBParser';
 import { authFetch } from '../../packages/s3m-three/src/core/AuthFetch';
 import { planDegradations } from '../../packages/s3m-three/src/core/degradations';
 import { createOutlineMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
 import { BinaryReader } from '../../packages/s3m-three/src/core/BinaryReader';
+import { deinterleave } from '../../packages/s3m-three/src/core/TileGeometry';
+import { decodeColorRgba8 } from '../../packages/s3m-three/src/core/Draco';
 import { makeCubeDistanceSampler } from '../../packages/s3m-three/src/analysis/viewshed';
 import { packRGBADepth } from '../../packages/s3m-three/src/analysis/depth';
 import { createDatasetUniforms } from '../../packages/s3m-three/src/render/DatasetStyle';
@@ -2329,5 +2331,133 @@ describe('45. addDataset 异步回来要确认数据集还在', () => {
     } finally {
       (S3MTileset.prototype as unknown as { init: () => Promise<void> }).init = origInit;
     }
+  });
+});
+
+/* ==================================================================
+ * 46~50：P1 收尾（第一批：解析/颜色的边界）
+ * ================================================================== */
+
+/* ------------------------------------ 46. BinaryReader 不能跨段读 */
+
+/**
+ * `bytes()` / `string()` / `subReader()` 原来都按 `buffer.byteLength` 切片，而
+ * `view` 常常只是 buffer 的一段（`subReader` 切出来的段）。畸形长度字段一旦越过
+ * 段尾，就会**静默**读进相邻段的字节 —— 解析不报错，结果全错，而且越读越偏。
+ * `skip()` 更是完全不判界。
+ */
+describe('46. BinaryReader: 任何读取都不能越过段尾', () => {
+  const bytes = (...v: number[]) => new Uint8Array(v);
+
+  test('子视图越界要当场抛，而不是读进相邻段', () => {
+    const r = new BinaryReader(bytes(1, 2, 3, 4, 5, 6, 7, 8).buffer);
+    const sub = r.subReader(4);
+    expect(sub.remaining).toBe(4);
+    // 越界读取：旧实现会拿到第 5 个字节起的内容
+    expect(() => sub.bytesCopy(5)).toThrow(RangeError);
+    expect(() => sub.bytes(5)).toThrow(RangeError);
+    expect(() => sub.skip(5)).toThrow(RangeError);
+    // 越界之后偏移不能已经被推进（失败就是不变量：什么都不改）
+    expect(sub.offset).toBe(0);
+  });
+
+  test('string() 的长度字段越过段尾也抛', () => {
+    // len = 100，但段里只有 2 个字节
+    const r = new BinaryReader(bytes(100, 0, 0, 0, 65, 66).buffer);
+    const sub = r.subReader(6);
+    expect(() => sub.string()).toThrow(RangeError);
+  });
+
+  test('subReader 自己也不能超界', () => {
+    const r = new BinaryReader(bytes(1, 2, 3, 4).buffer);
+    expect(() => r.subReader(5)).toThrow(RangeError);
+    expect(r.offset).toBe(0);
+  });
+
+  test('段尾 4 字节对齐夹住，不越界（合法尾部的补齐不算错）', () => {
+    const r = new BinaryReader(bytes(1, 2, 3).buffer);
+    r.skip(3);
+    r.align4();
+    expect(r.remaining).toBe(0);
+    expect(r.offset).toBe(3);
+  });
+});
+
+/* ------------------------------- 47. 属性扩展的 dtype 分派 */
+
+/**
+ * 属性扩展里 `type` 决定元素宽度：0/1 = 4 字节、2 = 8 字节(double)、3 = 2 字节(u16)。
+ * 旧实现一律按 f32 解（`pushAttr` 省略 dtype）：
+ *   - type=2：按 4 字节读 double，值全错；
+ *   - type=3：`stride = dim*2` 而 `deinterleave` 按 4 字节读，尾顶点直接 RangeError。
+ */
+describe('47. 属性扩展必须按 type 选 dtype', () => {
+  function build(type: number, dim: number, count: number, payload: Uint8Array): ArrayBuffer {
+    const head = new Uint8Array(12);
+    const dv = new DataView(head.buffer);
+    dv.setUint32(0, 1, true); // 属性条数
+    dv.setUint32(4, count, true);
+    dv.setUint16(8, dim, true);
+    dv.setUint16(10, type, true);
+    const all = new Uint8Array(head.length + payload.length);
+    all.set(head);
+    all.set(payload, head.length);
+    return all.buffer;
+  }
+  const vp = () => ({ verticesCount: 2, instanceIndex: -1, vertexAttributes: [] as unknown[], attrLocation: {} });
+
+  test('type=2(double)：按 8 字节步长解，值精确', () => {
+    const payload = new Uint8Array(2 * 3 * 8);
+    const dv = new DataView(payload.buffer);
+    [1.5, 2.5, 3.5, 4.5, 5.5, 6.5].forEach((v, i) => dv.setFloat64(i * 8, v, true));
+
+    const p = vp();
+    const [attr] = parseVertexAttrExtension(new BinaryReader(build(2, 3, 2, payload)), p as never);
+    expect(attr.dtype).toBe('f64');
+    expect(attr.stride).toBe(24);
+    expect([...deinterleave(attr).array]).toEqual([1.5, 2.5, 3.5, 4.5, 5.5, 6.5]);
+  });
+
+  test('type=3(u16)：步长 2 字节/分量，尾顶点不越界', () => {
+    const payload = new Uint8Array(2 * 2 * 2);
+    const dv = new DataView(payload.buffer);
+    [7, 8, 9, 10].forEach((v, i) => dv.setUint16(i * 2, v, true));
+
+    const p = vp();
+    const [attr] = parseVertexAttrExtension(new BinaryReader(build(3, 2, 2, payload)), p as never);
+    expect(attr.dtype).toBe('u16');
+    expect(attr.stride).toBe(4);
+    expect(() => deinterleave(attr)).not.toThrow();
+    expect([...deinterleave(attr).array]).toEqual([7, 8, 9, 10]);
+  });
+});
+
+/* ------------------------------------ 48. Draco 颜色归一化 */
+
+/**
+ * `decodeColorRgba8` 两处：
+ *  - 整数色可能是 u16 / u32，直接写进 `Uint8Array` 等于 mod 256（颜色整片乱）；
+ *  - 浮点色（0..1）的 alpha 被写死 255，半透明点云全变实心。
+ */
+describe('48. Draco 颜色必须按 dtype 归一化', () => {
+  test('u16 按量程归一化，不是 mod 256', () => {
+    const out = decodeColorRgba8(new Uint16Array([0, 32768, 65535, 65535]), 1, 4);
+    expect([...out]).toEqual([0, 128, 255, 255]);
+  });
+
+  test('u32 同理（取中间值才区分得出「归一化」和「mod 256」）', () => {
+    const out = decodeColorRgba8(new Uint32Array([0, 0x80000000, 0xffffffff]), 1, 3);
+    // mod 256 会把 0x80000000 变成 0，归一化才是 128
+    expect([...out]).toEqual([0, 128, 255, 255]);
+  });
+
+  test('浮点颜色的 alpha 要真的取过来', () => {
+    const out = decodeColorRgba8(new Float32Array([1, 0.5, 0, 0.25]), 1, 4);
+    expect([...out]).toEqual([255, 128, 0, 64]);
+  });
+
+  test('u8 三通道保持原值，alpha 补满', () => {
+    const out = decodeColorRgba8(new Uint8Array([10, 20, 30]), 1, 3);
+    expect([...out]).toEqual([10, 20, 30, 255]);
   });
 });

@@ -46,6 +46,12 @@ const CompressOption = {
 } as const;
 
 const AttrTypeSize: Record<number, number> = { 0: 4, 1: 4, 2: 8, 3: 2 };
+/**
+ * 属性扩展的 `type` → 元素类型。缺了这张表时一律按 f32 解：
+ * type=2（8 字节 double）会被当 4 字节读，type=3（u16）的步长按 4 算 ——
+ * 一进 `deinterleave` 就 `RangeError`（尾顶点越界），或者读串位。
+ */
+const AttrTypeDType: Record<number, 'f32' | 'f64' | 'u16'> = { 0: 'f32', 1: 'f32', 2: 'f64', 3: 'u16' };
 
 export type InflateFn = (data: Uint8Array) => Promise<Uint8Array> | Uint8Array;
 
@@ -224,7 +230,8 @@ export function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: n
 
 export { applyCustomAttributeSemantics } from './CustomAttributes.js';
 
-function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): VertexAttribute[] {
+/** @internal 仅供单测喂合成 buffer：属性扩展的 dtype 分派 */
+export function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): VertexAttribute[] {
   const n = r.u32();
   const attrs: VertexAttribute[] = [];
   for (let i = 0; i < n; i++) {
@@ -232,7 +239,8 @@ function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): VertexAtt
     const dim = r.u16();
     const type = r.u16();
     const size = AttrTypeSize[type] ?? 4;
-    attrs.push(pushAttr(vp, `custom${i}`, r.bytes(count * dim * size), dim, dim * size));
+    const dtype = AttrTypeDType[type] ?? 'f32';
+    attrs.push(pushAttr(vp, `custom${i}`, r.bytes(count * dim * size), dim, dim * size, 0, undefined, dtype));
   }
   return attrs;
 }

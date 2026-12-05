@@ -325,3 +325,27 @@ test('没有 iCenter 的几何返回 null（不假装算出一个 [-1,1] 立方�
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0]), 3));
   expect(splatCenterBounds(geo)).toBeNull();
 });
+
+/**
+ * 对角协方差（`c01 === 0`）的特征向量就是坐标轴，只能靠 `l1 - d00` 求时：
+ * d00 > d11 的那些输入里，这一项是**相消后的舍入噪声**（如 (1.37, 1) 在 z=-10 处
+ * 恰好算成 0 或 1e-18 量级）。噪声非零时归一化 `(0, ±ε)` 直接得到 `(0, ±1)`，
+ * 长短轴互换 —— 横着的薄片在屏幕上变成竖条，整片泼溅朝向错乱。
+ *
+ * 这里的输入是扫描出来的真实触发点（z=-10、sx=1.37），不是构造的极端值。
+ */
+test('水平扁高斯：长轴必须沿 x，不能被相消噪声翻成 90°', () => {
+  const a = axes([0, 0, -10], UNIT_Q, [1.37, 1, 1])!;
+  expect(a).not.toBeNull();
+  // 长轴（A）在半轴仍归 A，但方向必须几乎纯 x
+  expect(Math.abs(a.ax)).toBeGreaterThan(Math.abs(a.ay));
+  expect(Math.abs(a.ay)).toBeLessThan(1e-6);
+  // 长短轴比 ≈ 1.37（形状不能被压圆或转 90°）
+  expect(Math.hypot(a.ax, a.ay) / Math.hypot(a.bx, a.by)).toBeCloseTo(1.37, 3);
+});
+
+test('竖直扁高斯：长轴沿 y（对称的另一种对角情形）', () => {
+  const a = axes([0, 0, -10], UNIT_Q, [1, 1.37, 1])!;
+  expect(Math.abs(a.ay)).toBeGreaterThan(Math.abs(a.ax));
+  expect(Math.abs(a.ax)).toBeLessThan(1e-6);
+});
