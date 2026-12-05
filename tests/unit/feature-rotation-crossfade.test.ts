@@ -153,11 +153,14 @@ describe('P2. 单体姿态旋转 (5 行状态纹理与 3x3 矩阵)', () => {
     const endEuler = extractEulerAngles(v.getFeatureStyle(301)?.rotation);
     expect(endEuler[2]).toBeCloseTo(Math.PI, 4);
 
-    // 旋转回 0 时恢复可信标记
+    // 旋转回 0：标记**不恢复**。
+    // 一块网格里合批了多个单体，301 归零不代表同网格的其他单体也归零；
+    // 这时把 sphereTrusted 恢复成 true 会让还在别处的单体被包围球粗筛误剔（拾取漏检）。
+    // 几何重建时 GeometryBuilder 会重新置 true。
     v.rotateFeature(301, 0, undefined, { duration: 50, easing: 'linear' });
     stepTo(v, 150);
     v.flushOverrides();
-    expect(mesh.userData.sphereTrusted).toBe(true);
+    expect(mesh.userData.sphereTrusted).toBe(false);
   });
 
   test('rotateFeatureBy 便捷增量旋转', () => {

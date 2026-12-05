@@ -1320,11 +1320,13 @@ export class S3MViewer {
             if (prop === 'translation' || prop === 'rotation') {
               const vec: [number, number, number] = [v[0], v[1], v[2]];
               this._featureStyleManager.setFeatureStyle(smid, { ...cur, [prop]: vec }, meshes);
-              // 位移 / 旋转后几何跑出了原始包围球，拾取粗筛必须退回全量（#36）
-              const other = prop === 'translation' ? extractEulerAngles(cur.rotation) : (cur.translation ?? [0, 0, 0]);
-              const moved = (a: readonly number[]) => Math.abs(a[0]) > 1e-6 || Math.abs(a[1]) > 1e-6 || Math.abs(a[2]) > 1e-6;
-              const sphereTrusted = !(moved(vec) || moved(other));
-              for (const mesh of meshes) (mesh.userData as Record<string, unknown>).sphereTrusted = sphereTrusted;
+              // 位移 / 旋转后几何跑出了原始包围球，拾取粗筛必须退回全量（#36）。
+              // ⚠️ 只降级、**不升级**：一个网格里合批了多个单体，某个 smid 归零不代表
+              // 同网格的其他单体也归零；这时把 sphereTrusted 恢复成 true 会让还在别处的
+              // 单体被包围球粗筛误剔（拾取漏检）。几何重建时 GeometryBuilder 会重新置 true。
+              for (const mesh of meshes) {
+                (mesh.userData as Record<string, unknown>).sphereTrusted = false;
+              }
             } else {
               const c = this._colorScratch.setRGB(v[0], v[1], v[2]);
               this._featureStyleManager.setFeatureStyle(
