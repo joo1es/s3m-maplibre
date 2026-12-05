@@ -54,7 +54,11 @@ const inQuart = poly(4);
 const inQuint = poly(5);
 const inSine: EasingFn = (t) => 1 - Math.cos((t * Math.PI) / 2);
 const inExpo: EasingFn = (t) => (t === 0 ? 0 : Math.pow(2, 10 * t - 10));
-const inCirc: EasingFn = (t) => 1 - Math.sqrt(1 - t * t);
+// 越界时先夹到 [0,1]：1 - t² 会变负，sqrt 出 NaN 灌进通道后整段动画消失。
+const inCirc: EasingFn = (t) => {
+  const x = t <= 0 ? 0 : t >= 1 ? 1 : t;
+  return 1 - Math.sqrt(1 - x * x);
+};
 
 const CURVES = {
   linear: (t) => t,
@@ -116,7 +120,11 @@ export type EasingName = keyof typeof CURVES;
 /** 按名字取曲线；名字不存在直接抛错，不做静默降级（拼错会变成「没动画」，很难查） */
 export function easing(name: EasingName | EasingFn): EasingFn {
   if (typeof name === 'function') return name;
-  const fn = (CURVES as Record<string, EasingFn>)[name];
+  // 只认自有键：'toString' / 'constructor' 会从原型链上摸到函数，
+  // 当作缓动曲线调用就得到 Object/Function 而非数字，动画全乱。
+  const fn = Object.prototype.hasOwnProperty.call(CURVES, name)
+    ? (CURVES as Record<string, EasingFn>)[name]
+    : undefined;
   if (!fn) throw new Error(`[s3m] 未知的缓动曲线: ${String(name)}`);
   return fn;
 }
@@ -167,7 +175,8 @@ export function cubicBezier(x1: number, y1: number, x2: number, y2: number): Eas
 
 /** 阶梯曲线：`'end'` 走完一档才跳，`'start'` 一进档就跳 */
 export function steps(count: number, position: 'start' | 'end' = 'end'): EasingFn {
-  const n = Math.max(1, Math.floor(count));
+  // Math.max(1, Math.floor(NaN)) = NaN，之后每次调用都返回 NaN。
+  const n = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
   const bump = position === 'start' ? 1 : 0;
   return (t: number): number => Math.min(1, (Math.floor(Math.min(1, Math.max(0, t)) * n) + bump) / n);
 }

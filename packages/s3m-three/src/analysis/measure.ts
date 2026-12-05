@@ -62,15 +62,23 @@ export function polygonPerimeter(points: readonly Vec3[]): number {
 export function polygonArea(points: readonly Vec3[]): number {
   const n = points.length;
   if (n < 3) return 0;
+  // 大坐标减原点：在 1e7 米量级，两个相邻点的差会丢掉低位精度。
+  // 先整体平移到首点（相对坐标），叉积结果不变，但精度损失小几个数量级。
+  const ox = points[0]![0], oy = points[0]![1], oz = points[0]![2];
+  if (!Number.isFinite(ox) || !Number.isFinite(oy) || !Number.isFinite(oz)) return 0;
   let nx = 0;
   let ny = 0;
   let nz = 0;
   for (let i = 0; i < n; i++) {
-    const a = points[i];
-    const b = points[(i + 1) % n];
-    nx += (a[1] - b[1]) * (a[2] + b[2]);
-    ny += (a[2] - b[2]) * (a[0] + b[0]);
-    nz += (a[0] - b[0]) * (a[1] + b[1]);
+    const a = points[i]!;
+    const b = points[(i + 1) % n]!;
+    if (!Number.isFinite(a[0]) || !Number.isFinite(a[1]) || !Number.isFinite(a[2]) ||
+        !Number.isFinite(b[0]) || !Number.isFinite(b[1]) || !Number.isFinite(b[2])) return 0;
+    const ax = a[0] - ox, ay = a[1] - oy, az = a[2] - oz;
+    const bx = b[0] - ox, by = b[1] - oy, bz = b[2] - oz;
+    nx += (ay - by) * (az + bz);
+    ny += (az - bz) * (ax + bx);
+    nz += (ax - bx) * (ay + by);
   }
   return Math.sqrt(nx * nx + ny * ny + nz * nz) / 2;
 }
@@ -84,11 +92,16 @@ export function polygonArea(points: readonly Vec3[]): number {
 export function polygonAreaHorizontal(points: readonly Vec3[]): number {
   const n = points.length;
   if (n < 3) return 0;
+  const ox = points[0]![0], oy = points[0]![1];
+  if (!Number.isFinite(ox) || !Number.isFinite(oy)) return 0;
   let sum = 0;
   for (let i = 0; i < n; i++) {
-    const a = points[i];
-    const b = points[(i + 1) % n];
-    sum += a[0] * b[1] - b[0] * a[1];
+    const a = points[i]!;
+    const b = points[(i + 1) % n]!;
+    if (!Number.isFinite(a[0]) || !Number.isFinite(a[1]) ||
+        !Number.isFinite(b[0]) || !Number.isFinite(b[1])) return 0;
+    // 平移到首点：鞋带公式对平移不变，但避免了大数相乘抵消
+    sum += (a[0] - ox) * (b[1] - oy) - (b[0] - ox) * (a[1] - oy);
   }
   return Math.abs(sum) / 2;
 }

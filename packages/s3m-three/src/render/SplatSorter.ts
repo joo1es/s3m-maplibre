@@ -46,6 +46,11 @@ export function sortSplatMesh(mesh: THREE.Mesh, viewMatrix: THREE.Matrix4): bool
   for (const name of SORTED_ATTRS) {
     const attr = geo.getAttribute(name) as THREE.InstancedBufferAttribute | undefined;
     if (!attr) continue;
+    // 四条属性必须等长：某条短了还按同一个 order 重排，就会从越界处读到
+    // undefined（写进 TypedArray 变 0），颜色/姿态被静默清零。
+    const instances = Math.floor(attr.count);
+    const divisor = Math.max(1, attr.meshPerAttribute ?? 1);
+    if (instances < count * divisor) continue;
     const src = attr.array;
     const itemSize = attr.itemSize;
     const needed = count * itemSize;

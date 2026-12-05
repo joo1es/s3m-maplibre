@@ -56,10 +56,12 @@ export function computeViewshed(
   sampleDistance: (dir: Vec3) => number,
   opts: ViewshedOptions
 ): ViewshedResult {
-  const radius = Math.max(1e-3, opts.radius);
-  const grid = Math.max(2, Math.floor(opts.grid ?? 96));
-  const bias = Math.max(0, opts.bias ?? 0.5);
-  const groundZ = opts.groundZ ?? 0;
+  // Math.max(1e-3, NaN) = NaN → cellSize / 坐标全 NaN，整张栅格废掉。
+  // 非有限值一律回落到默认值，不把 NaN 传下去。
+  const radius = Number.isFinite(opts.radius) ? Math.max(1e-3, opts.radius) : 100;
+  const grid = Number.isFinite(opts.grid) ? Math.max(2, Math.floor(opts.grid!)) : 96;
+  const bias = Number.isFinite(opts.bias) ? Math.max(0, opts.bias!) : 0.5;
+  const groundZ = Number.isFinite(opts.groundZ) ? opts.groundZ! : 0;
 
   const cellSize = (radius * 2) / grid;
   const minX = origin[0] - radius;
@@ -86,7 +88,9 @@ export function computeViewshed(
 
       const dir: Vec3 = [dx / dist, dy / dist, dz / dist];
       const blockedAt = sampleDistance(dir);
-      const ok = dist <= blockedAt + bias;
+      // NaN 不能拿去比较（恒 false，整片判成遮挡）；+Infinity 是合法的
+      // 「无遮挡」语义（测试与背景方向的采样器都用 Infinity），必须放行。
+      const ok = Number.isNaN(blockedAt) ? false : dist <= blockedAt + bias;
       raster[idx] = ok ? 1 : 0;
       counted++;
       if (ok) visible++;
@@ -120,6 +124,9 @@ export function makeCubeDistanceSampler(
 ): (dir: Vec3) => number {
   return (dir) => {
     const [x, y, z] = dir;
+    // 零向量 / NaN 方向没有主轴可选，除零会得到 NaN 再写成越界像素索引
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return Infinity;
+    if (x === 0 && y === 0 && z === 0) return Infinity;
     const ax = Math.abs(x);
     const ay = Math.abs(y);
     const az = Math.abs(z);

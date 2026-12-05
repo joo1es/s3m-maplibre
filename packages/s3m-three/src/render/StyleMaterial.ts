@@ -751,8 +751,11 @@ const FRAG_PARS = /* glsl */ `
    * 一个巨大导数，GPU 直接把整块砖采成最糊的 mip，表现为每块砖边缘一条暗线。
    */
   void s3mMipLevel( vec2 uv, vec2 texSize, float maxMip, out float mip ) {
-    vec2 dx = dFdx( uv * texSize.x );
-    vec2 dy = dFdy( uv * texSize.y );
+    // 导数是 vec2：x/y 分量必须各自乘对应的 texSize.x / texSize.y。
+    // 原来用标量 texSize.x / texSize.y 分别乘整个 uv，非方形图集
+    // 会把两个方向都按同一个尺度算，导数偏斜 → LOD 选错，远处整片糊或闪烁。
+    vec2 dx = dFdx( uv * texSize );
+    vec2 dy = dFdy( uv * texSize );
     float dotX = dot( dx, dx );
     float dotY = dot( dy, dy );
     float dMax = max( dotX, dotY );
@@ -1162,10 +1165,12 @@ export interface StyledMaterialOptions {
 const FRAG_NORMAL = /* glsl */ `
   if ( uFlatShading > 0.5 ) {
     vec3 s3mFlatN = normalize( cross( dFdx( vS3MViewPos ), dFdy( vS3MViewPos ) ) );
-    #ifdef USE_DOUBLE_SIDED
+    // three 的 define 是 DOUBLE_SIDED / FLIP_SIDED，没有 USE_ 前缀 —— 写错等于
+    // 分支永远不生效，双面材质的平面着色法线不翻面，背面光照整体反相。
+    #ifdef DOUBLE_SIDED
       s3mFlatN = s3mFlatN * ( float( gl_FrontFacing ) * 2.0 - 1.0 );
     #endif
-    #ifdef USE_FLIP_SIDED
+    #ifdef FLIP_SIDED
       s3mFlatN = - s3mFlatN;
     #endif
     normal = s3mFlatN;

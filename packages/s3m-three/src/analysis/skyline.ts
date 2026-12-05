@@ -66,9 +66,27 @@ export interface SkylineResult {
  */
 export function skylineFromDepth(args: SkylineArgs): SkylineResult {
   const { rgba, width, height, inverseViewProj, cameraPos } = args;
+  // 尺寸非法时 cols 会是 0/负数，Float32Array 抛 RangeError；截断的 rgba
+  // 会让 unpackRGBADepth 读到 undefined → NaN 污染整张结果。宁可返回空结果。
+  const w = Number.isFinite(width) ? Math.floor(width) : 0;
+  const h = Number.isFinite(height) ? Math.floor(height) : 0;
+  if (w <= 0 || h <= 0 || !Number.isFinite(args.step ?? 1)) {
+    return {
+      azimuths: new Float32Array(0),
+      elevations: new Float32Array(0),
+      maxElevation: -90,
+      minElevation: 90,
+      openRatio: 0,
+      screen: new Float32Array(0),
+      hasGeometry: new Uint8Array(0),
+    };
+  }
   const skyDepth = args.skyDepth ?? 0.9999;
   const step = Math.max(1, Math.floor(args.step ?? 1));
-  const cols = Math.ceil(width / step);
+  const cols = Math.ceil(w / step);
+  // 只扫描确实有完整 4 字节像素的行/列
+  const usableRows = Math.min(h, Math.floor(rgba.length / (w * 4)));
+  const usableCols = Math.min(w, Math.floor(rgba.length / 4));
 
   const azimuths = new Float32Array(cols);
   const elevations = new Float32Array(cols);
@@ -79,36 +97,47 @@ export function skylineFromDepth(args: SkylineArgs): SkylineResult {
   let open = 0;
 
   for (let c = 0; c < cols; c++) {
-    const x = Math.min(width - 1, c * step);
-    screen[c * 2] = (x + 0.5) / width;
+    const x = Math.min(w - 1, c * step);
+    screen[c * 2] = (x + 0.5) / w;
     let elevation = 0;
     let found = false;
-    for (let y = 0; y < height; y++) {
-      const depth = unpackRGBADepth(rgba, (y * width + x) * 4);
-      if (depth >= skyDepth) continue;
-      const [ndcX, ndcY] = pixelToNdc(x, y, width, height);
-      const res = azimuthElevation(cameraPos, unprojectNdc(ndcX, ndcY, depth, inverseViewProj));
-      azimuths[c] = res.azimuth;
-      elevation = res.elevation;
-      screen[c * 2 + 1] = (y + 0.5) / height;
-      hasGeometry[c] = 1;
-      found = true;
-      break;
+    // x 超出截断缓冲区时那一列没有像素，直接按天空列处理
+    if (x < usableCols) {
+      for (let y = 0; y < usableRows; y++) {
+        const depth = unpackRGBADepth(rgba, (y * w + x) * 4);
+        if (!Number.isFinite(depth) || depth >= skyDepth) continue;
+        const [ndcX, ndcY] = pixelToNdc(x, y, w, h);
+        const res = azimuthElevation(cameraPos, unprojectNdc(ndcX, ndcY, depth, inverseViewProj));
+        azimuths[c] = res.azimuth;
+        elevation = res.elevation;
+        screen[c * 2 + 1] = (y + 0.5) / h;
+        hasGeometry[c] = 1;
+        found = true;
+        break;
+      }
     }
     if (!found) {
       open++;
       screen[c * 2 + 1] = 1; // 贴到画面底部，画线时按 hasGeometry 断开
+      // 天空列的 0° 只是画图用的兜底，不是真实观测值：不能拿它去污染
+      // min/maxElevation（否则有一列天空就把整幅图的范围拉成 0°）。
+      elevations[c] = 0;
+      continue;
     }
     elevations[c] = elevation;
     if (elevation > maxElevation) maxElevation = elevation;
     if (elevation < minElevation) minElevation = elevation;
   }
 
+  // 全天空（一列几何都没有）时沿用旧契约：min/max 都是 0°（地平线），
+  // 而不是 ±90 这种「无数据」哨兵 —— 画图与既有调用方都按 0 处理。
+  const anyGeometry = hasGeometry.some((v) => v !== 0);
+
   return {
     azimuths,
     elevations,
-    maxElevation,
-    minElevation,
+    maxElevation: anyGeometry ? maxElevation : 0,
+    minElevation: anyGeometry ? minElevation : 0,
     openRatio: cols > 0 ? open / cols : 0,
     screen,
     hasGeometry,
