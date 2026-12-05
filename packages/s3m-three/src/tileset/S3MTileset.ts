@@ -531,6 +531,16 @@ export class S3MTileset {
       }
     }
 
+    // 所有 root url 都解析失败（相对路径基准非法等）时，下面会走到
+    // `this._load(undefined)`，fetch 一个 "undefined" 路径再抛出含混的错误。
+    // 这类配置没法加载，直接说清楚病因。
+    if (this.rootUrls.length === 0) {
+      throw new Error(
+        `数据集 ${datasetNameOf(this.configUrl)} 的 root tile URL 全部无效（${configTypeHint(config)}）——` +
+        `检查 configUrl 是否为可解析的绝对/相对地址，以及 rootTiles 的 url 字段`
+      );
+    }
+
     // 水面特效要在首棵树落地**之前**就位：材质是在 build 里一次性建好的，
     // 晚到一步，最先加载的那批瓦片就永远是旧的常量色。
     if (this._loadWaterEffect) await this._initWaterEffect();

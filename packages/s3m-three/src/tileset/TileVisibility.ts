@@ -212,7 +212,11 @@ export class TileVisibility {
       const dx = c.x - camEnu[0];
       const dy = c.y - camEnu[1];
       const dz = c.z - camEnu[2];
-      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
+      // ⚠️ 不能写 `|| 1e-6`：相机坐标混进 NaN 时 sqrt 也是 NaN，NaN 是 falsy，
+      // 会被兜成 1e-6 —— 每个瓦片都「近在眼前」，一帧内全部排队细化。
+      // NaN 说明算不出距离，按「极远」处理更安全（宁可少细化）。
+      const rawDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const dist = Number.isFinite(rawDist) && rawDist > 0 ? rawDist : Number.MAX_VALUE;
       node.distance = dist;
 
       let metric: number;

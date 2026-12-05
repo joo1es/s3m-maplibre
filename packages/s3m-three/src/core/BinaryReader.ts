@@ -217,24 +217,49 @@ export function isIdentity4(m: number[] | null | undefined): boolean {
 
 const XML_NS = '(?:[\\w.-]+:)?';
 
+/**
+ * 去掉 XML 注释：正则匹配 `<Tag>…</Tag>` 时，注释里的 `</Tag>` 会被当成真闭合，
+ * 把后面的兄弟节点一起吞掉（`.water` 配置里就有这种注释）。
+ */
+function stripXmlComments(s: string): string {
+  return s.replace(/<!--[\s\S]*?-->/g, '');
+}
+
+/**
+ * 把 `<Tag .../>` 展开成 `<Tag ...></Tag>`：否则块体正则会从自闭合标签
+ * 一路吞到下一个同名 `</Tag>`，把中间所有兄弟节点都算进去。
+ */
+function normalizeSelfClosed(s: string, name: string): string {
+  const re = new RegExp(`<(${XML_NS}${name})\b([^>]*)\/>`, 'g');
+  return s.replace(re, '<$1$2></$1>');
+}
+
 /** 抓第一个 `<Tag>text</Tag>` 叶子文本（支持命名空间前缀） */
 export function xmlTag(scope: string, name: string): string | null {
-  const m = new RegExp(`<${XML_NS}${name}\\b[^>]*>([^<]*)<\\/${XML_NS}${name}\\s*>`, 'i').exec(scope);
+  const scopeClean = stripXmlComments(scope);
+  // 只看第一个出现：它是自闭合 `<Tag/>` 时才没有文本；不能因为后面别处有个
+  // 自闭合标签就把前面正常标签的文本整个丢掉
+  const first = new RegExp(`<${XML_NS}${name}\\b[^>]*>`, 'i').exec(scopeClean);
+  if (!first) return null;
+  if (first[0].endsWith('/>')) return '';
+  const m = new RegExp(`<${XML_NS}${name}\\b[^>]*>([^<]*)<\\/${XML_NS}${name}\\s*>`, 'i')
+    .exec(scopeClean);
   return m ? m[1]!.trim() : null;
 }
 
 export function xmlAllTags(scope: string, name: string): string[] {
   const re = new RegExp(`<${XML_NS}${name}\\b[^>]*>([^<]*)<\\/${XML_NS}${name}\\s*>`, 'gi');
-  return [...scope.matchAll(re)].map((m) => m[1]!.trim());
+  return [...stripXmlComments(scope).matchAll(re)].map((m) => m[1]!.trim());
 }
 
 /** 抓第一个 `<Tag>...</Tag>` 块体（可含子标签） */
 export function xmlBlock(scope: string, name: string): string | null {
-  const m = new RegExp(`<${XML_NS}${name}\\b[^>]*>([\\s\\S]*?)<\\/${XML_NS}${name}\\s*>`, 'i').exec(scope);
+  const m = new RegExp(`<${XML_NS}${name}\\b[^>]*>([\\s\\S]*?)<\\/${XML_NS}${name}\\s*>`, 'i')
+    .exec(stripXmlComments(scope));
   return m ? m[1]! : null;
 }
 
 export function xmlBlocks(scope: string, name: string): string[] {
   const re = new RegExp(`<${XML_NS}${name}\\b[^>]*>([\\s\\S]*?)<\\/${XML_NS}${name}\\s*>`, 'gi');
-  return [...scope.matchAll(re)].map((m) => m[1]!);
+  return [...stripXmlComments(scope).matchAll(re)].map((m) => m[1]!);
 }

@@ -30,6 +30,7 @@ export function yieldToBrowser(): Promise<void> {
       const ch = new MessageChannel();
       ch.port1.onmessage = () => {
         ch.port1.close();
+        ch.port2.close(); // 两端都关：只关 port1 会留一条活的 MessagePort，泄漏 GC 句柄
         resolve();
       };
       ch.port2.postMessage(0);
@@ -93,8 +94,14 @@ export class LoadSlicer {
    */
   async breathe(): Promise<void> {
     if (this.budgetMs <= 0) return;
-    if (this._sliceStart === 0) this._sliceStart = now();
-    if (now() - this._sliceStart < this.budgetMs) return;
+    const t = now();
+    // 空闲太久（超过一个切片预算的 10 倍）说明中间歇了很长的空闲期，上一个切片
+    // 早就结束 —— 直接当新切片开始，不要拿陈旧的 _sliceStart 白白让出一帧
+    if (this._sliceStart === 0 || t - this._sliceStart > this.budgetMs * 10) {
+      this._sliceStart = t;
+      return;
+    }
+    if (t - this._sliceStart < this.budgetMs) return;
     await yieldToBrowser();
     this._sliceStart = now();
     this._yields++;

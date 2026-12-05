@@ -158,7 +158,12 @@ export function parseWaterEffect(text: string): WaterEffect | null {
     const floats = xmlAllTags(body, 'Float').map(finiteOrNull);
     if (name === 'waterColour' || name === 'tintColour' || name === 'bumpSpeed') {
       (out as unknown as Record<string, number[]>)[name] = vecOrDefault(floats, DEFAULT_WATER_EFFECT[name]);
-    } else if (floats[0] != null && name in DEFAULT_WATER_EFFECT) {
+    } else if (
+      floats[0] != null &&
+      Object.prototype.hasOwnProperty.call(DEFAULT_WATER_EFFECT, name)
+    ) {
+      // 裸 `name in DEFAULT_WATER_EFFECT` 会让 'toString'/'constructor' 命中
+      // Object.prototype，把函数写进数值字段，后续运算全 NaN。
       (out as unknown as Record<string, number>)[name] = floats[0];
     }
   }
