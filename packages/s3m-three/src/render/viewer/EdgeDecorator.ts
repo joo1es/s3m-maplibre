@@ -107,6 +107,8 @@ export class EdgeDecorator {
   private _modes: EdgeModes;
   /** 预制棱线缓存（Crease Cache）：外部载入的全局统一 LineSegments */
   private _creaseLines: THREE.LineSegments | null = null;
+  /** 预制棱线的加载代次：并发请求时后发起者获胜 */
+  private _creaseEpoch = 0;
   /** 数据自带的棱线对象：改颜色时只刷这些，不再全场景 traverse */
   private readonly _nativeLines = new Set<THREE.LineSegments>();
   /** GPU 描边后处理（深度 + 法线），只在 edges 含 'gpu' 时按帧执行 */
@@ -410,10 +412,18 @@ export class EdgeDecorator {
    * @param url  棱线缓存地址（二进制 Float32 序列：x,y,z,x,y,z,… 成对成段）
    */
   async loadCreases(url: string): Promise<void> {
+    // 竞态防护：并发两次 loadCreases 时，**后发起**的应当获胜。原先两次都跑到底，
+    // 先发起的那次后返回，clearCreases 会把新棱线摘掉再挂上旧棱线
+    const epoch = ++this._creaseEpoch;
     const resp = await authFetch(url, this.host.authenticate, 'creases');
     if (!resp.ok) throw new Error(`[s3m] 棱线缓存加载失败: ${resp.status} ${url}`);
     const buf = await resp.arrayBuffer();
-    const arr = new Float32Array(buf);
+    if (epoch !== this._creaseEpoch) return;
+    // 总字节数不是 4 的倍数时 Float32Array 构造会抛 RangeError —— 截掉尾巴
+    const usable = buf.byteLength - (buf.byteLength % 4);
+    if (usable <= 0) return;
+    const arr = new Float32Array(usable);
+    new Uint8Array(arr.buffer).set(new Uint8Array(buf, 0, usable));
     if (arr.length < 6) return;
 
     const geo = new THREE.BufferGeometry();
@@ -431,6 +441,12 @@ export class EdgeDecorator {
     lines.raycast = () => {};
 
     this.clearCreases();
+    if (epoch !== this._creaseEpoch) {
+      // 等待期间又来了一次请求：这次的成果直接丢掉，别挡住新请求的落地
+      geo.dispose();
+      mat.dispose();
+      return;
+    }
     this._creaseLines = lines;
     this.host.scene?.add(lines);
     this.host.requestRepaint();
@@ -494,7 +510,8 @@ export class EdgeDecorator {
     mat.polygonOffset = true;
     mat.polygonOffsetFactor = -1;
     mat.polygonOffsetUnits = -1;
-    mat.needsUpdate = true;
+    // 这里全是 uniform 级修改（color / opacity / polygonOffset），不需要重编译着色器。
+    // 每次都置 needsUpdate = true 会让 three 每帧重走 program 缓存比对，白白多花时间
   }
 
   /**

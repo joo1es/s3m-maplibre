@@ -206,6 +206,12 @@ export class LightRig {
     if (normalized.mainIntensity !== undefined && normalized.keyLightIntensity === undefined) {
       normalized.keyLightIntensity = normalized.mainIntensity;
     }
+    // NaN 强度 / 角度会原样写进 light.intensity 和光位三角函数，整个场景变黑。
+    // 非有限值一律丢弃（保留旧值），别让一个坏参数污染全部光照
+    for (const k of ['ambientIntensity', 'hemisphereIntensity', 'keyLightIntensity', 'fillLightIntensity', 'mainIntensity', 'azimuth', 'altitude'] as const) {
+      const v = (normalized as Record<string, unknown>)[k];
+      if (v !== undefined && !Number.isFinite(v)) delete (normalized as Record<string, unknown>)[k];
+    }
     Object.assign(this._state, normalized);
     this._applyOptions();
     this.update();
@@ -218,11 +224,12 @@ export class LightRig {
 
   setToneMapping(toneMapping: THREE.ToneMapping, exposure = 1.0): void {
     this.ctx.options.toneMapping = toneMapping;
-    this.ctx.options.toneMappingExposure = exposure;
+    // NaN 曝光会让整帧输出 NaN —— 回落 1
+    this.ctx.options.toneMappingExposure = Number.isFinite(exposure) ? exposure : 1.0;
     const r = this.ctx.renderer();
     if (r) {
       r.toneMapping = toneMapping;
-      r.toneMappingExposure = exposure;
+      r.toneMappingExposure = this.ctx.options.toneMappingExposure;
         this.ctx.repaint();
     }
   }

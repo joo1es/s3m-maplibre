@@ -44,7 +44,10 @@ export function isSharedMaterial(mat: THREE.Material | THREE.Material[] | undefi
  * 现在到 0 时 `renderFrame()` 直接跳过绘制（不写颜色也不写深度），语义就干净了。
  */
 export function clampOpacity(v: number | null | undefined): number {
+  // NaN 的两次比较都是 false，会原样穿透把 NaN 写进 material.opacity ——
+  // three 对 NaN 透明度的行为是整个 mesh 消失。非有限值一律按 1 处理。
   const n = v ?? 1;
+  if (!Number.isFinite(n)) return 1;
   return n < 0 ? 0 : n > 1 ? 1 : n;
 }
 

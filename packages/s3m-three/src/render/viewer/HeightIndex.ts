@@ -59,9 +59,13 @@ export class HeightIndex {
 
   /** 场景清空时重置 */
   clear(): void {
+    const had = this._meshHeight.size > 0;
     this._meshHeight.clear();
     this._min = Infinity;
     this._max = -Infinity;
+    // 重置后要把 Infinity / -Infinity 推给 uniform，否则依赖高度范围的
+    // 着色（按高度渐变等）还拿着旧范围在算
+    if (had) this._push();
   }
 
   /** 当前高度范围（未初始化时是 Infinity / -Infinity，调用方自己兜底） */

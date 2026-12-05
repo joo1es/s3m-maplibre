@@ -335,7 +335,15 @@ export class DatasetManager {
     maxMemory: number = Infinity
   ): Promise<S3MDatasetEntry> {
     const existing = this.datasets.get(ds.id);
-    if (existing) return existing;
+    if (existing) {
+      // registerDataset() 会先占坑（tileset = null 的空壳）；这里不能直接返回，
+      // 否则同 ID 的 addDataset 永远不会真正加载。空壳就让位给真正的加载流程
+      if (!existing.tileset) {
+        this.datasets.delete(ds.id);
+      } else {
+        return existing;
+      }
+    }
 
     const entry = this._createEntry(ds, uniforms as StyleUniforms);
     const root = entry.root;

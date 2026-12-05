@@ -102,12 +102,20 @@ function buildSplatGeometry(
 
   const geo = createQuadGeometry();
   geo.instanceCount = count;
+
+  // 实例化属性必须是 4 字节对齐的 Float32Array 视图：array 是共享大缓冲的 subarray
+  // 且 byteOffset % 4 !== 0 时，部分驱动的 gl.vertexAttribPointer 会直接报错。
+  // 拷一份对齐的出来兜底（正常数据不受影响，零拷贝路径照走）
+  const alignedF32 = (v: unknown): Float32Array => {
+    const a = v as Float32Array;
+    return a instanceof Float32Array && a.byteOffset % 4 === 0 ? a : Float32Array.from(a as ArrayLike<number>);
+  };
   geo.setAttribute(
     'iCenter',
-    new THREE.InstancedBufferAttribute(posAttr.array as Float32Array, 3)
+    new THREE.InstancedBufferAttribute(alignedF32(posAttr.array), 3)
   );
-  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(scales, 3));
-  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(quats, 4));
+  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(alignedF32(scales), 3));
+  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(alignedF32(quats), 4));
 
   // 颜色优先取 vp 的原始 color 流（u8×4，含 alpha）。
   // prim.attributes.aColor 现在也是 RGBA，但点云这条路径本来就要原始字节
@@ -117,8 +125,11 @@ function buildSplatGeometry(
   const colorAttr = vp.vertexAttributes.find((a) => a.semantic === 'color');
   if (colorAttr && colorAttr.dtype === 'u8') {
     const comp = colorAttr.components ?? 4;
-    // 异常包里 color 流可能比顶点数短：读不到的点保持默认白，不越界
-    const n = Math.min(count, Math.floor(colorAttr.data.length / colorAttr.stride));
+    // 异常包里 color 流可能比顶点数短：读不到的点保持默认白，不越界。
+    // 可用字节数要**先扣掉 offsetInBytes**（流是从数据中部开始的），否则最后一个
+    // 顶点的 o = (n-1)*stride + offsetInBytes 会越过 data 末尾读 undefined
+    const usable = Math.max(0, colorAttr.data.length - colorAttr.offsetInBytes);
+    const n = Math.min(count, Math.floor(usable / colorAttr.stride));
     for (let i = 0; i < n; i++) {
       const o = i * colorAttr.stride + colorAttr.offsetInBytes;
       rgba[i * 4] = colorAttr.data[o]! / 255;

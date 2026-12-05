@@ -242,7 +242,25 @@ export class S3MLayer extends HostRenderer {
       const addLayer = map.addLayer;
       const has = typeof getLayer === 'function' ? getLayer.call(map, this.id) : undefined;
       if (!has) {
-        if (typeof addLayer === 'function') addLayer.call(map, this);
+        // style 被销毁后重新 addLayer 必须等 style 就绪：style 还在重建中时
+        // addLayer 会抛「Style is not done loading」。等 load 事件再挂
+        const isReady =
+          typeof (map as unknown as { isStyleLoaded?: () => boolean }).isStyleLoaded === 'function'
+            ? (map as unknown as { isStyleLoaded: () => boolean }).isStyleLoaded()
+            : true;
+        if (isReady || typeof addLayer !== 'function') {
+          if (typeof addLayer === 'function') addLayer.call(map, this);
+        } else {
+          (map as unknown as { once: (ev: string, fn: () => void) => void }).once('load', () => {
+            try {
+              const stillMissing = typeof getLayer === 'function' ? !getLayer.call(map, this.id) : true;
+              if (stillMissing && typeof addLayer === 'function') addLayer.call(map, this);
+              map.triggerRepaint();
+            } catch (e2) {
+              console.warn('[s3m] style 就绪后重加图层失败，请手动 map.addLayer(layer)', e2);
+            }
+          });
+        }
       } else {
         // 极端情况下图层仍在（理论上不会）：确保 renderer 指向新上下文
         const gl = this._mapGl();
@@ -308,7 +326,9 @@ export class S3MLayer extends HostRenderer {
   private _syncHostDepthContract(arg: unknown, rest: unknown[]): void {
     if (this._hostDepthSynced) return;
     const params = rest[5];
-    const isMatrixArg = ArrayBuffer.isView(arg);
+    // Mapbox v3 传的第 2 参可能是 TypedArray，也可能是普通 Array —— 只查 isView
+    // 会让 Array 矩阵绕过深度契约的判定，告警永远不出现
+    const isMatrixArg = ArrayBuffer.isView(arg) || Array.isArray(arg);
     const isRenderParameters =
       rest.length >= 6 &&
       params !== null &&

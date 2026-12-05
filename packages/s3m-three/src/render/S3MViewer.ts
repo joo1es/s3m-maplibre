@@ -660,6 +660,12 @@ export class S3MViewer {
   }
 
   mount(canvas: HTMLCanvasElement, gl: WebGLRenderingContext | WebGL2RenderingContext): void {
+    // 重复 mount（挂了两次 canvas / 换容器）：旧 renderer 的 GL 资源没人管就是泄漏，
+    // 先按 unmount 的路径清掉，再走全新挂载
+    if (this.renderer) {
+      this.unmount();
+      (this._datasetQueue as unknown as unknown[]).length = 0;
+    }
     this.canvas = canvas;
 
     this.renderer = this._createRenderer(canvas, gl);
@@ -745,6 +751,11 @@ export class S3MViewer {
     // 覆盖物只摘不 dispose：几何与材质是使用者造的，只有他知道要不要复用
     this.overlay.dispose();
     this.scene?.clear();
+    // 拾取表 / 相机也一起清：scene 已清空，残留的 pickables 指向死网格，
+    // 重新 mount 后用旧 id 查会拿到已释放的几何体
+    this._picks.clear();
+    this.camera = null;
+    this.scene = null;
     this._sel.reset();
     this._smidMeshes.clear();
     this._heights.clear();
