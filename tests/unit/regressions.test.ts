@@ -33,7 +33,11 @@ import { createDatasetUniforms } from '../../packages/s3m-three/src/render/Datas
 import { isSharedMaterial } from '../../packages/s3m-three/src/render/viewer/materialHelpers';
 import { S3MLayer } from '../../packages/s3m-maplibre/src/index';
 import { TileRegistry } from '../../packages/s3m-three/src/render/viewer/TileRegistry';
-import { composeLeafAtlas } from '../../packages/s3m-three/src/core/S3MBlockParser';
+import {
+  composeLeafAtlas,
+  rebuildBlockTextureState,
+  unpackBlockTextures,
+} from '../../packages/s3m-three/src/core/S3MBlockParser';
 import { createSharedUniforms, createStyledMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
 import { Picker } from '../../packages/s3m-three/src/render/Picker';
 import { transcodeCRN } from '../../packages/s3m-three/src/core/CRNDecode';
@@ -1510,8 +1514,6 @@ describe('26. 立方体距离采样器的 V 要和 readFlipped 对齐', () => {
   });
 });
 
-/* --------------------------------------------------- 27. pickInfo 不能串位 */
-
 /**
  * 单体信息按「几何体名 → 若干条 selectCount 记录」排列。某个几何体名字在本瓦片的
  * `geoPackage` 里找不到（跨块引用 / 导出缺件）时，旧实现读完 `selectCount` 就
@@ -1554,5 +1556,66 @@ describe('27. pickInfo 缺几何体时不能把后面的数据读串', () => {
     expect(info.segments).toEqual([{ vertexOffset: 0, vertexCount: 6 }]);
     // 整段刚好读完：没有多读也没有少读
     expect(r.offset).toBe(r.view.byteLength);
+  });
+});
+
+
+/**
+ * `.s3mblock` 里可以同时有「内嵌图集」（`data` 有像素）和「外部图集」
+ * （`data == null`，像素在独立 `.texblock` 里，由 `_fillExternalAtlases` 补）。
+ *
+ * `packAtlases` 只拼有像素的条目，但 `packTexturePackage` 原来遍历**所有**条目，
+ * 把外部条目的 width/height/data 也覆写成拼图数据并设 `packed = true`、
+ * `origin.data = undefined`。于是：
+ *   - `unpackBlockTextures` 因为 `!origin.data` 跳过它 → 永远退不回原始状态；
+ *   - 二次拼图因为 `entries.some(t => t.packed)` 直接返回 null → 换完高清图不能重拼；
+ *   - 渲染侧拿到的是别张图集的像素 + 错的 flipY → 整块贴图错乱。
+ */
+describe('28. 混合内嵌 + 外部图集：拼图不能把外部条目一起覆写', () => {
+  const rgba = (v: number, w = 4, h = 4) => {
+    const data = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      data[i * 4] = v;
+      data[i * 4 + 1] = v;
+      data[i * 4 + 2] = v;
+      data[i * 4 + 3] = 255;
+    }
+    return data;
+  };
+
+  function blockTile() {
+    const sub = (name: string, size: number) => [
+      { subName: name, offsetX: 0, offsetY: 0, width: size, height: size, bindings: [] },
+    ];
+    return {
+      texturePackage: {
+        A: { id: 'A', width: 4, height: 4, compressType: 0, pixelFormat: 28, data: rgba(10), subTexInfos: sub('A', 4) },
+        B: { id: 'B', width: 4, height: 4, compressType: 0, pixelFormat: 28, data: rgba(20), subTexInfos: sub('B', 4) },
+        // 外部图集：像素在 .texblock 里，这里只有尺寸和格式
+        C: { id: 'C', width: 8, height: 8, compressType: 0, pixelFormat: 28, data: undefined, subTexInfos: sub('C', 8) },
+      },
+      geoPackage: {},
+    } as never;
+  }
+
+  test('外部条目保持原样：不被标 packed、尺寸不变、能原样退回', () => {
+    const tile = blockTile();
+    const tp = (tile as { texturePackage: Record<string, Record<string, unknown>> }).texturePackage;
+
+    rebuildBlockTextureState(tile);
+    // 两张内嵌图集拼成一张
+    expect(tp.A!.packed).toBe(true);
+    expect(tp.B!.packed).toBe(true);
+    expect(tp.A!.width).toBeGreaterThan(4);
+    // 外部图集没参与拼图，必须原样留着
+    expect(tp.C!.packed).not.toBe(true);
+    expect(tp.C!.width).toBe(8);
+    expect(tp.C!.height).toBe(8);
+
+    // 退回原始图集：内嵌的能回去，外部的不受影响
+    expect(unpackBlockTextures(tile)).toBe(true);
+    expect(tp.A!.width).toBe(4);
+    expect(tp.A!.packed).toBe(false);
+    expect(tp.C!.width).toBe(8);
   });
 });

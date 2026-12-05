@@ -276,7 +276,13 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
     `${packed.width}x${packed.height}#${[...packed.offsets.keys()].sort().join(',')}` +
     (leafSigs.length ? `@${[...leafSigs].sort().join(',')}` : '');
   const isCompressed = (packed.compressType ?? 0) !== 0;
-  for (const tex of entries) {
+  for (const [id, tex] of Object.entries(texturePackage)) {
+    // `packAtlases` 只拼**有像素**的条目（`data == null` 的是外部图集，像素在独立的
+    // `.texblock` 里，由 `_fillExternalAtlases` 补）。这些条目没参与拼图，绝不能跟着
+    // 被改写成拼图数据：一旦 `packed = true` + `origin.data = undefined`，
+    // `unpackBlockTextures` 会跳过它（无从还原），二次拼图又因为
+    // `entries.some(t => t.packed)` 直接拒绝 —— 整块瓦片的贴图就永久废了。
+    if (!packed.offsets.has(id)) continue;
     const t = tex as S3MBlockTexture & { origin?: AtlasOrigin };
     t.origin = {
       width: tex.width,
