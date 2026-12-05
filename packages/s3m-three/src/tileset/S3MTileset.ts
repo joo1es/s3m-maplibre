@@ -135,6 +135,28 @@ function rootVolumeOf(
   return null;
 }
 
+/**
+ * 释放一棵瓦片子树的 GPU 资源。
+ *
+ * 跳过跨瓦片共用的单例材质（泼溅 / 点云，标记见 `render/viewer/materialHelpers.ts`
+ * 的 `markSharedMaterial`）。这里只认 `userData.s3mShared` 这个约定，不 import
+ * 渲染层 —— `tileset/` 不依赖 `render/`。
+ */
+function disposeSubtree(root: { traverse: (cb: (o: unknown) => void) => void }): void {
+  root.traverse((o) => {
+    const node = o as {
+      geometry?: { dispose?: () => void };
+      material?: { dispose?: () => void; userData?: { s3mShared?: boolean } } | Array<{
+        dispose?: () => void;
+        userData?: { s3mShared?: boolean };
+      }>;
+    };
+    node.geometry?.dispose?.();
+    const mats = Array.isArray(node.material) ? node.material : node.material ? [node.material] : [];
+    for (const m of mats) if (!m?.userData?.s3mShared) m?.dispose?.();
+  });
+}
+
 export class S3MTileset {
   configUrl: string;
   config: Record<string, unknown> | null = null;
@@ -284,6 +306,8 @@ export class S3MTileset {
   private _textureOptions: TextureCreateOptions | undefined;
   private readonly _uniforms: StyleUniforms | null;
   private _queue: string[] = [];
+  /** 已 `dispose()`：在途 `_load()` 恢复后必须停手，`_pump` / `_enqueue` 也不再发请求 */
+  private _disposed = false;
   private _active = 0;
   /** 图集补齐（leaf / texblock 请求 + LRU + 整图替换验证），见 tileset/BlockAtlas.ts */
   private readonly _atlas: BlockAtlas;
@@ -566,6 +590,7 @@ export class S3MTileset {
 
   private _enqueue(url: string | null, parentUrl?: string): void {
     if (!url) return;
+    if (this._disposed) return;
     if (parentUrl) this._parentOf.set(url, parentUrl);
     if (this.nodes.has(url) || this.pending.has(url) || this.failed.has(url)) return;
     if (this._queue.includes(url)) return;
@@ -782,12 +807,14 @@ export class S3MTileset {
   }
 
   private _pump(): void {
+    if (this._disposed) return;
     while (this._active < this.maxConcurrent && this._queue.length) {
       const url = this._queue.shift()!;
       this._active++;
       void this._load(url).finally(() => {
         this._active--;
-        this._pump();
+        // dispose 之后不再续拉：否则销毁的数据集会继续发网络请求
+        if (!this._disposed) this._pump();
       });
     }
   }
@@ -827,21 +854,28 @@ export class S3MTileset {
   }
 
   private async _load(url: string): Promise<void> {
+    if (this._disposed) return;
     if (this.nodes.has(url) || this.pending.has(url) || this.failed.has(url)) return;
     this.pending.add(url);
     this.stats.loading++;
-    // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
-    // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
-    await this._slicer.breathe();
-
     try {
+      // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
+      // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
+      await this._slicer.breathe();
+      // 销毁之后必须停手：下面每一步都会建几何 / 建纹理 / 写 nodes / 触发 _onTile，
+      // 一路跑完就等于「已销毁的数据集继续发请求，还把瓦片插回场景并泄漏 GPU 资源」。
+      if (this._disposed) return;
+
       // 取源与解析全在 tileset/TileSource.ts：`#N` 组引用、块缓存、Worker 降级都在那里
       const { tile, geometry: assembled, groupNames, baseUrl, isBlock } = await this._source.load(url);
+      if (this._disposed) return;
       if (isBlock) {
         // 子瓦片的图集像素在独立 .texblock 里，必须先补齐，否则整块无贴图
         await this._fillExternalAtlases(tile, baseUrl);
+        if (this._disposed) return;
         // 块图集解码 + 拼装是主线程最大的单笔开销（实测整场 2.7s），让一次再继续
         await this._slicer.breathe();
+        if (this._disposed) return;
       }
 
       // 解析成功但能力不完整的（目前只有 3DGS），在花力气建几何之前先决定处置
@@ -854,6 +888,7 @@ export class S3MTileset {
       const shouldBake = this.shouldBakeMercator(lod?.boundingSphere?.radius);
       // build 里要做几何解交错、合批、建纹理（实测整场 2.75s），进去之前先让一次
       await this._slicer.breathe();
+      if (this._disposed) return;
       const build = await this._source.builder();
       const buildRes = await build(tile, {
         textureCache: this.textureCache,
@@ -870,6 +905,11 @@ export class S3MTileset {
         water: this._waterEffect,
       });
       const { group, stats } = buildRes;
+      if (this._disposed) {
+        // 销毁之后建出来的东西没人接手：自己释放掉，别留成显存垃圾
+        disposeSubtree(group);
+        return;
+      }
       const texKeys = (buildRes as any).textureKeys ?? (group.userData?.textureKeys as string[] | undefined) ?? Object.keys(tile.textures ?? {});
       this.registerTileTextures(url, texKeys);
 
@@ -927,6 +967,11 @@ export class S3MTileset {
       };
 
       this.nodes.set(url, node);
+      // 成功之后必须清掉退避记录：`pendingWork` 把它们算成「还有活要干」，
+      // 残留条目会让按需渲染的宿主永远 triggerRepaint() 空转（60fps 白耗 GPU）；
+      // `_retryCount` 不归零还会跨小时累计，把正常瓦片误判成永久失败。
+      this._retryAt.delete(url);
+      this._retryCount.delete(url);
       this.stats.tiles++;
       this.stats.meshes += stats.meshes ?? 0;
       this.stats.vertices += stats.vertices ?? 0;
@@ -991,6 +1036,7 @@ export class S3MTileset {
     isVisible?: TileVisibilityTest,
     options?: TileVisibilityOptions
   ): boolean {
+    if (this._disposed) return false;
     // 根瓦片先过一遍「值不值得请求」，再走常规的细化判定 —— 官方的遍历里
     // `pXe`（可见性）和 `calcPixFromCam`（`_isLessLodDis`）就发生在同一趟递归里。
     //
@@ -1105,8 +1151,16 @@ export class S3MTileset {
       const dy = c.y - camEnu[1];
       const dz = c.z - camEnu[2];
       const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
-      const pix = k * (node.sphere.radius / dist);
-      if (pix <= node.rangeValue * scale * RECLAIM_SLACK) far.add(url);
+      // `rangeMode` 决定 `rangeValue` 的单位（见 `TileVisibility` 同一处语义）：
+      //   0 = Distance_From_EyePoint，单位是**米**，越近越该细化 → 拿距离比；
+      //   1/2 = 屏幕像素 → 拿投影半径比。
+      // 旧实现一律按像素比，米制数据（`rangeMode === 0`）等于拿米和像素比大小，
+      // 阈值完全错位：近处的块被判远端，远处的块判不出去。
+      const tooFar =
+        node.rangeMode === 0
+          ? dist > (node.rangeValue * scale) / RECLAIM_SLACK
+          : (k * node.sphere.radius) / dist <= node.rangeValue * scale * RECLAIM_SLACK;
+      if (tooFar) far.add(url);
     }
 
     if (!far.size) return;
@@ -1114,6 +1168,10 @@ export class S3MTileset {
     const victims: TileNode[] = [];
     for (const [url, node] of this.nodes) {
       if (this._rootUrlSet.has(url)) continue;
+      // **正在显示的块一律留下。** `far` 只由隐藏节点算出来，但这里查的是**祖先**：
+      // 父瓦因为「子瓦已接手显示」而隐藏（正常状态）又被判远端时，它下面正在屏幕上
+      // 画的子瓦会被连坐淘汰 —— 当场开洞，下一帧再重拉，形成「卸 - 装」抖动。
+      if (node.group?.visible) continue;
       let cur: string | undefined = url;
       let guard = 0;
       while (cur && guard++ < 64) {
@@ -1155,18 +1213,16 @@ export class S3MTileset {
   }
 
   dispose(): void {
+    // 先立旗：在途的 `_load()` 跨 await 恢复后要能看到「已经没人要我了」，
+    // 否则它会照常建几何、写 nodes、触发 `_onTile()`，`.finally()` 还会继续 `_pump()`。
+    if (this._disposed) return;
+    this._disposed = true;
+    this._queue.length = 0;
+    this._rootCandidates.length = 0;
+    this._retryAt.clear();
+    this._retryCount.clear();
     this._source.dispose();
-    for (const node of this.nodes.values()) {
-      node.group.traverse((o) => {
-        const mesh = o as {
-          geometry?: { dispose?: () => void };
-          material?: { dispose?: () => void } | Array<{ dispose?: () => void }>;
-        };
-        mesh.geometry?.dispose?.();
-        if (Array.isArray(mesh.material)) mesh.material.forEach((m) => m.dispose?.());
-        else mesh.material?.dispose?.();
-      });
-    }
+    for (const node of this.nodes.values()) disposeSubtree(node.group);
     for (const tex of this.textureCache.values()) tex.dispose?.();
     this.textureCache.clear();
     this.nodes.clear();

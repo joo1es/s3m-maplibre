@@ -19,8 +19,8 @@
  * Mapbox GL JS v2/v3 都可以直接 `map.addLayer(layer)`，不引入任一方的类型依赖。
  */
 import { HostRenderer } from 's3m-three';
-import { resolveCameraEnu } from './cameraEnu';
-import type { MapTransformLike } from './cameraEnu';
+import { resolveCameraEnu } from './cameraEnu.js';
+import type { MapTransformLike } from './cameraEnu.js';
 import type {
   S3MViewer,
   HostRendererOptions,

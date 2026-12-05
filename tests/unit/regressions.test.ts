@@ -1175,3 +1175,207 @@ describe('19. 逐数据集 shading 必须各持一份 uniform', () => {
     expect(ds.uFlatShading).toBe(base.uFlatShading);
   });
 });
+
+/* ------------------------------------------------ 20. 回收不能挖掉可见瓦片 */
+
+/**
+ * `_reclaimFarSubtiles()` 的第二个循环按 `parentUrl` 链向上找「有祖先被判远端」，
+ * 命中就整棵摘掉。但 `far` 集合是**隐藏节点**的距离判据算出来的：父瓦因为
+ * 「子瓦已接手显示」而被隐藏、同时又被判远端，是很正常的状态 —— 这时它下面
+ * **正在屏幕上画**的子瓦会被一起淘汰，画面当场开洞，下一帧又重拉，形成抖动。
+ */
+describe('20. 回收远端子瓦时不能连带淘汰正在显示的瓦片', () => {
+  function tree() {
+    const ts = mkTileset() as any;
+    const node = (url: string, parentUrl: string | null, rangeValue: number, radius: number, visible: boolean) => ({
+      url,
+      tile: {},
+      group: Object.assign(new THREE.Group(), { visible }),
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius },
+      rangeValue,
+      rangeMode: 1,
+      childUrls: [],
+      childUrl: null,
+      parentUrl,
+      state: 'ready',
+      stats: { meshes: 1, vertices: 3, triangles: 1, memory: 1 },
+    });
+    const root = node('root', null, 50, 100, false);
+    const parent = node('p', 'root', 586, 100, false); // 已交棒给子瓦 → 隐藏
+    const child = node('c', 'p', 586, 100, true); // 正在显示
+    root.childUrls = ['p'];
+    parent.childUrls = ['c'];
+    ts.nodes.set('root', root);
+    ts.nodes.set('p', parent);
+    ts.nodes.set('c', child);
+    ts.rootUrls.push('root');
+    // `_rootUrlSet` 平时在 init() 里由 config 的 roots 填，这里直接补上
+    ts._rootUrlSet.add('root');
+    return ts;
+  }
+
+  test('父瓦被判远端时，可见的子瓦必须留下', () => {
+    const ts = tree();
+    // 相机挪到 10km 外：两个节点的 pix 都远小于 rangeValue
+    ts._reclaimFarSubtiles([10000, 0, 0], 1000, 1);
+    expect(ts.nodes.has('p')).toBe(false); // 隐藏的父瓦可以回收
+    expect(ts.nodes.has('c')).toBe(true); // 正在显示的绝不能动
+  });
+
+  test('rangeMode === 0 时 rangeValue 是米，不能拿去和像素比', () => {
+    const mk = (url: string, parentUrl: string | null, rangeValue: number, at: number) => ({
+      url,
+      tile: {},
+      group: Object.assign(new THREE.Group(), { visible: false }),
+      sphere: { center: { x: at, y: 0, z: 0 }, radius: 100 },
+      rangeValue,
+      rangeMode: 0, // Distance_From_EyePoint：rangeValue 单位是米
+      childUrls: [],
+      childUrl: null,
+      parentUrl,
+      state: 'ready',
+      stats: { meshes: 1, vertices: 3, triangles: 1, memory: 1 },
+    });
+
+    // 相机在原点。近处这块离 100 m、声明有效范围 4000 m —— 必须留下；
+    // 另一块离 6 km，超出 4000 m / 0.8 = 5000 m → 可以回收。
+    const ts = mkTileset() as any;
+    ts.nodes.set('root', mk('root', null, 4000, 0));
+    ts.nodes.set('near', mk('near', 'root', 4000, 100));
+    ts.nodes.set('far', mk('far', 'root', 4000, 6000));
+    ts.rootUrls.push('root');
+    ts._rootUrlSet.add('root');
+
+    ts._reclaimFarSubtiles([0, 0, 0], 1000, 1);
+    expect(ts.nodes.has('near')).toBe(true);
+    expect(ts.nodes.has('far')).toBe(false);
+  });
+});
+
+/* ------------------------------------------------------ 21. 退避残留不空转 */
+
+/**
+ * `_retryAt` / `_retryCount` 在成功加载或移出视口后从不清理。
+ * `pendingWork` 把它们算成「还有活要干」，于是按需渲染的宿主会永远
+ * `triggerRepaint()` —— 60fps 空转，白耗 GPU 与电。
+ */
+describe('21. 重试成功后必须清掉 _retryAt / _retryCount 残留', () => {
+  test('失败一次 + 重试成功：不留退避残留，pendingWork 归零', async () => {
+    const ts = mkTileset({ useWorker: false, maxRetries: 3, onError: () => {} }) as any;
+    let fakeNow = 1000;
+    performance.now = () => fakeNow;
+
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 1) throw new Error('瞬时抖动');
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(4) };
+    }) as never;
+    ts._parseClassicTile = async () => ({
+      tile: {
+        version: 1,
+        compressedType: 0,
+        options: 0,
+        groupNode: { pageLods: [] },
+        geoPackage: {},
+        textures: {},
+        materials: { materials: [] },
+        pickInfo: {},
+        bytesRead: 0,
+        bytesTotal: 0,
+      },
+    });
+
+    const url = 'http://example.com/retry.s3mb';
+    await ts._load(url);
+    expect(ts._retryAt.has(url)).toBe(true); // 第一次失败 → 进入退避
+
+    fakeNow += 10000;
+    await ts._load(url);
+    expect(ts.nodes.has(url)).toBe(true); // 第二次成功
+    expect(ts._retryAt.has(url)).toBe(false);
+    expect(ts._retryCount.has(url)).toBe(false);
+
+    // 瓦片日后被淘汰（不在 nodes 里）也不能再被 pendingWork 统计
+    ts.nodes.delete(url);
+    expect(ts.pendingWork).toBe(0);
+  });
+});
+
+/* -------------------------------------------------------- 23. 相对导入后缀 */
+
+/**
+ * 包内所有相对导入都必须带 `.js` 后缀（ESM 规范要求）。
+ * bun / vite 会自动补后缀，所以少写一个在本地永远看不出来；但 Node 原生 ESM /
+ * Deno / 浏览器 Import Map 下加载即 `ERR_MODULE_NOT_FOUND`，整包起不来。
+ */
+describe('23. 源码里的相对导入必须带 .js 后缀', () => {
+  test('两个包的 src 下没有无后缀的相对导入', () => {
+    const roots = ['packages/s3m-three/src', 'packages/s3m-maplibre/src'];
+    const bad: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.name.endsWith('.ts')) {
+          const text = readFileSync(full, 'utf8');
+          for (const m of text.matchAll(/from\s+'(\.\.?\/[^']+)'/g)) {
+            const spec = m[1]!;
+            if (!/\.(js|json|css)$/.test(spec)) bad.push(`${full}: ${spec}`);
+          }
+        }
+      }
+    };
+    for (const r of roots) walk(r);
+    expect(bad).toEqual([]);
+  });
+});
+
+/* --------------------------------------------------- 22. dispose 后不复活 */
+
+/**
+ * `dispose()` 没有 `_disposed` 标记，也不终止在途请求与队列：`_load()` 跨多个
+ * `await` 恢复后照样建几何、建纹理、写 `nodes` 并触发 `_onTile()`，
+ * `.finally()` 还会继续 `_pump()` 拉新瓦片 —— 已销毁的数据集继续发请求、
+ * 泄漏新建的 GPU 资源，甚至把瓦片插回场景。
+ */
+describe('22. dispose 之后在途的加载不能把瓦片插回场景', () => {
+  test('dispose 时还没回来的瓦片，回来后必须丢弃', async () => {
+    const ts = mkTileset({ useWorker: false }) as any;
+    let release: ((v: unknown) => void) | null = null;
+    globalThis.fetch = (() =>
+      new Promise((res) => {
+        release = res;
+      })) as never;
+    ts._parseClassicTile = async () => ({
+      tile: {
+        version: 1,
+        compressedType: 0,
+        options: 0,
+        groupNode: { pageLods: [] },
+        geoPackage: {},
+        textures: {},
+        materials: { materials: [] },
+        pickInfo: {},
+        bytesRead: 0,
+        bytesTotal: 0,
+      },
+    });
+    const committed: string[] = [];
+    ts._onTile = (n: { url: string }) => committed.push(n.url);
+
+    const url = 'http://example.com/late.s3mb';
+    const loading = ts._load(url);
+    // 等调度切片让出去、真正走到 fetch（`_slicer.breathe()` 是异步的）
+    await new Promise((r) => setTimeout(r, 30));
+    expect(typeof release).toBe('function');
+    ts.dispose();
+    release!({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(4) });
+    await loading;
+
+    expect(ts.nodes.has(url)).toBe(false);
+    expect(committed).toEqual([]);
+    expect(ts.pendingWork).toBe(0);
+  });
+});
