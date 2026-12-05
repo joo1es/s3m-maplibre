@@ -209,11 +209,15 @@ function parseBlockTextures(r: BinaryReader): Record<string, S3MBlockTexture> {
       });
     }
 
+    // 0×0 的图集不进表：拼图 / mip / 上传都会拿宽高做除数或循环上界，
+    // 一张 0 尺寸的贴图能让整块瓦片的图集产出变成全空（不是「少一张」）。
+    if (!saneTexSize || width <= 0 || height <= 0) continue;
+
     out[id] = {
       id,
       level,
-      width: saneTexSize ? width : 0,
-      height: saneTexSize ? height : 0,
+      width,
+      height,
       compressType,
       pixelFormat,
       data,
@@ -254,6 +258,8 @@ interface AtlasOrigin {
   dataLength: number;
   /** 原始像素。**必须留**：换高清图之后要重拼，没有它就退不回原始图集 */
   data?: Uint8Array;
+  /** 退回 origin 时要一起还原的 rect 参考倍率（高清升级过的是 2，普通瓦片是 1/未定义） */
+  rectScale?: number;
 }
 
 /**
@@ -276,7 +282,13 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
     `${packed.width}x${packed.height}#${[...packed.offsets.keys()].sort().join(',')}` +
     (leafSigs.length ? `@${[...leafSigs].sort().join(',')}` : '');
   const isCompressed = (packed.compressType ?? 0) !== 0;
-  for (const tex of entries) {
+  for (const [id, tex] of Object.entries(texturePackage)) {
+    // `packAtlases` 只拼**有像素**的条目（`data == null` 的是外部图集，像素在独立的
+    // `.texblock` 里，由 `_fillExternalAtlases` 补）。这些条目没参与拼图，绝不能跟着
+    // 被改写成拼图数据：一旦 `packed = true` + `origin.data = undefined`，
+    // `unpackBlockTextures` 会跳过它（无从还原），二次拼图又因为
+    // `entries.some(t => t.packed)` 直接拒绝 —— 整块瓦片的贴图就永久废了。
+    if (!packed.offsets.has(id)) continue;
     const t = tex as S3MBlockTexture & { origin?: AtlasOrigin };
     t.origin = {
       width: tex.width,
@@ -285,6 +297,10 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
       compressType: tex.compressType,
       dataLength: tex.data?.length ?? 0,
       data: tex.data ?? undefined,
+      // `rectScale` 必须一起存：高清升级后 `tex.width` 已经是 2×、rectScale = 2，
+      // 而 `subTexInfos` 还是缩略图坐标。退回 origin 时若把 rectScale 复位成 1，
+      // rect 就会用缩略图坐标除以 2× 宽度 —— UV 缩进图集左上角（重载瓦片整体贴错）。
+      rectScale: t.rectScale,
     };
     tex.width = packed.width;
     tex.height = packed.height;
@@ -321,7 +337,10 @@ export function unpackBlockTextures(tile: S3MBlockTile): boolean {
     // 原始 DXT 图集退回时是底朝上（flipY=true）；leaf 组合画布退回时本来就是自上而下
     t.flipY = t.composed ? false : true;
     t.packed = false;
-    t.rectScale = 1; // 像素退回原始尺寸，rect 参考倍率也要复位
+    // 退回 origin 里存的 rectScale（高清升级过的瓦片是 2，普通瓦片是 1）。
+    // 无条件写 1 会让「升级 → 拼图 → 退回 → 从 _groupCache 重载」的瓦片把
+    // 缩略图坐标当成像素坐标用，整块 UV 缩到图集左上角。
+    t.rectScale = t.origin.rectScale ?? 1;
     delete t.packKey;
     any = true;
   }
@@ -923,11 +942,14 @@ export async function parseS3MBlockGroups(
     }
 
     const version = Number(r.f32().toFixed(2));
-    const compressedType = version >= 3 ? r.u32() : 0;
+    // v3 起多了压缩类型字段：0 = **未压缩**，非 0 = deflate。旧版本没有这个字段，
+    // 一律按压缩处理（记 -1 作区分）—— 否则 v1/v2 会把压缩体原样当数据读，整组乱码。
+    const compressedType = version >= 3 ? r.u32() : -1;
     const unzipSize = r.u32();
     const zipSize = r.u32();
-    const raw = await inflate(r.bytesCopy(zipSize));
-    if (raw.length !== unzipSize) {
+    const body = r.bytesCopy(zipSize);
+    const raw = compressedType === 0 ? body : await inflate(body);
+    if (compressedType !== 0 && raw.length !== unzipSize) {
       throw new Error(`[s3m] S3MBLOCK 解压长度不符：声明 ${unzipSize}，实际 ${raw.length}`);
     }
 

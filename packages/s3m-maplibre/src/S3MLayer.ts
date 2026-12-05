@@ -19,8 +19,8 @@
  * Mapbox GL JS v2/v3 都可以直接 `map.addLayer(layer)`，不引入任一方的类型依赖。
  */
 import { HostRenderer } from 's3m-three';
-import { resolveCameraEnu } from './cameraEnu';
-import type { MapTransformLike } from './cameraEnu';
+import { resolveCameraEnu } from './cameraEnu.js';
+import type { MapTransformLike } from './cameraEnu.js';
 import type {
   S3MViewer,
   HostRendererOptions,
@@ -94,6 +94,7 @@ const VIEWER_METHODS = [
   'getAllMeshes', 'flushOverrides', '_applyOverridesToMesh',
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
   'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setAnisotropyCap', 'setMaxTextureSize',
+  'setCalmWhileInteracting',
   'getBounds',
 ] as const;
 
@@ -107,7 +108,7 @@ const VIEWER_READONLY_PROPS = [
   'datasets', 'attributeQuery', 'fps', 'stats',
 ] as const;
 
-const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor'] as const;
+const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor', 'calmWhileInteracting'] as const;
 
 
 export class S3MLayer extends HostRenderer {
@@ -202,7 +203,12 @@ export class S3MLayer extends HostRenderer {
   };
 
   /** 相机事件：只用来驱动 cameraMoving（程序飞行也要降预算），不再参与 interacting 判定 */
-  private readonly _onCameraActivity = (): void => { this._releaseWhenIdle(); };
+  private readonly _onCameraActivity = (): void => {
+    // 当帧就置位。旧实现只排一个 120ms 后的轮询，手势**开头**那两帧仍按全量提交 ——
+    // 而那两帧恰恰是最卡的（新瓦片进场景 + program 首编译）。
+    this.viewer.setCameraMoving(true);
+    this._releaseWhenIdle();
+  };
 
   /** 轮询式收尾：没有新输入、且宿主相机也不在动时才清状态 */
   private _releaseWhenIdle(): void {
@@ -236,7 +242,25 @@ export class S3MLayer extends HostRenderer {
       const addLayer = map.addLayer;
       const has = typeof getLayer === 'function' ? getLayer.call(map, this.id) : undefined;
       if (!has) {
-        if (typeof addLayer === 'function') addLayer.call(map, this);
+        // style 被销毁后重新 addLayer 必须等 style 就绪：style 还在重建中时
+        // addLayer 会抛「Style is not done loading」。等 load 事件再挂
+        const isReady =
+          typeof (map as unknown as { isStyleLoaded?: () => boolean }).isStyleLoaded === 'function'
+            ? (map as unknown as { isStyleLoaded: () => boolean }).isStyleLoaded()
+            : true;
+        if (isReady || typeof addLayer !== 'function') {
+          if (typeof addLayer === 'function') addLayer.call(map, this);
+        } else {
+          (map as unknown as { once: (ev: string, fn: () => void) => void }).once('load', () => {
+            try {
+              const stillMissing = typeof getLayer === 'function' ? !getLayer.call(map, this.id) : true;
+              if (stillMissing && typeof addLayer === 'function') addLayer.call(map, this);
+              map.triggerRepaint();
+            } catch (e2) {
+              console.warn('[s3m] style 就绪后重加图层失败，请手动 map.addLayer(layer)', e2);
+            }
+          });
+        }
       } else {
         // 极端情况下图层仍在（理论上不会）：确保 renderer 指向新上下文
         const gl = this._mapGl();
@@ -302,7 +326,9 @@ export class S3MLayer extends HostRenderer {
   private _syncHostDepthContract(arg: unknown, rest: unknown[]): void {
     if (this._hostDepthSynced) return;
     const params = rest[5];
-    const isMatrixArg = ArrayBuffer.isView(arg);
+    // Mapbox v3 传的第 2 参可能是 TypedArray，也可能是普通 Array —— 只查 isView
+    // 会让 Array 矩阵绕过深度契约的判定，告警永远不出现
+    const isMatrixArg = ArrayBuffer.isView(arg) || Array.isArray(arg);
     const isRenderParameters =
       rest.length >= 6 &&
       params !== null &&
@@ -357,6 +383,13 @@ export class S3MLayer extends HostRenderer {
   }
 
   onAdd(map: MapLike, gl: WebGLRenderingContext | WebGL2RenderingContext): void {
+    // 没走 onRemove 就直接挂到另一张地图上（宿主复用图层对象）：旧 map 上的监听器
+    // 必须在这里摘掉，否则它跟着旧地图活到进程结束，还会往这个图层推事件。
+    const prev = this._map;
+    if (prev && prev !== map && this._listenersAttached) {
+      this._toggleListeners(prev, false);
+      this._listenersAttached = false;
+    }
     // setter 会顺带把宿主地理坐标能力（MapLibre v5+ 任意 CRS / 自定义投影，老版本回退墨卡托）同步进 viewer
     this.map = map;
     // mountViewer 内部处理「上下文恢复（已挂载则原地换新 renderer，保留瓦片）」与「首次挂载」两条路径
@@ -372,8 +405,22 @@ export class S3MLayer extends HostRenderer {
     this._toggleListeners(this.map, false);
     this._listenersAttached = false;
     this._contextLost = false;
+    // 手势收尾是自续的 setTimeout 链：不清掉就会在图层摘掉之后每 120ms 醒一次，
+    // 一直对（可能已卸载的）内核写 interacting / cameraMoving，永不停止。
+    if (this._gestureTimer !== null) {
+      clearTimeout(this._gestureTimer);
+      this._gestureTimer = null;
+      // 链在跑说明它刚把 interacting 置过 true，这里要复位，否则内核会一直按
+      // 「手势进行中」的低预算走（瓦片永远不放出来）。
+      const v = this.viewer as Partial<S3MViewer>;
+      v.setInteracting?.(false);
+      v.setCameraMoving?.(false);
+    }
+    this._gestureUntil = 0;
     this.unmountViewer();
-    this.viewer.geo = null;
+    // 注意不要再先 `viewer.geo = null`：下面的 `map = null` 走 setter，
+    // 它自己会把 geo 重算成 `_userGeo ?? null` —— 先清一次只会让中途的
+    // setter 立刻把 `_userGeo` 写回去，等于什么都没清，还多跑一遍锚点重算。
     this.map = null;
   }
 
@@ -448,8 +495,16 @@ export class S3MLayer extends HostRenderer {
     if (typeof transform._fov === 'number' && Number.isFinite(transform._fov)) {
       return transform._fov;
     }
-    if (typeof transform.getFov === 'function' || typeof (this.map as any)?.getFov === 'function') {
-      const fovDeg = typeof transform.getFov === 'function' ? transform.getFov() : transform.fov;
+    const mapObj = this.map as unknown as { getFov?: () => number } | null;
+    if (typeof transform.getFov === 'function' || typeof mapObj?.getFov === 'function') {
+      // 旧写法在「只有 map.getFov、没有 transform.getFov」时去读 `transform.fov` ——
+      // 那个字段不存在，于是恒返回 undefined，静默退回默认 60°，真实 fov 被完全忽略。
+      const fovDeg =
+        typeof transform.getFov === 'function'
+          ? transform.getFov()
+          : typeof mapObj?.getFov === 'function'
+            ? mapObj.getFov()
+            : transform.fov;
       if (typeof fovDeg === 'number' && Number.isFinite(fovDeg) && fovDeg > 0) {
         return (fovDeg * Math.PI) / 180;
       }
@@ -536,9 +591,11 @@ export class S3MLayer extends HostRenderer {
     // 改用 transform 的公开字段反算，公式与依据见 cameraEnu.ts。
     const camEnu: [number, number, number] =
       resolveCameraEnu({
-        transform: (
-          map as unknown as { transform?: MapTransformLike }
-        ).transform,
+        // 走 `_getTransform()` 而不是直读 `map.transform`：MapLibre v6 起真源是
+        // `map._camera.transform`，`map.transform` 在部分构建里已经不存在 / 是过期快照，
+        // 直读会拿到 undefined → camEnu 静默退化成 [0,0,0]（LOD 全套判据失灵，
+        // 症状见 cameraEnu.ts 的注释）。本文件其它取 transform 的地方也都走这个入口。
+        transform: this._getTransform() as MapTransformLike | undefined,
         anchor,
         sEast,
         sNorth,
@@ -555,7 +612,7 @@ export class S3MLayer extends HostRenderer {
     this.driveFrame({
       mvp: mvpMat.elements,
       cameraEnu: camEnu,
-      fovRad: this._frameFov(arg),
+      fovRad: this._frameFov(inputArg ?? arg),
       canvasHeight: canvas.height,
     });
   }
@@ -581,10 +638,32 @@ export class S3MLayer extends HostRenderer {
    * 必须量四个角点再做单应反解。无 transform 时与历史实现逐像素一致。
    */
   pickFromEvent(e: MapMouseEventLike | MouseEvent): PickResult | null {
+    // 上下文丢失期间 renderer 已经失效，拾取会对着作废的 GL 对象渲染 —— 直接不响应
+    if (this._contextLost) return null;
     const canvas = this.map?.getCanvas();
     if (!canvas) return null;
-    const oe = (e as MapMouseEventLike).originalEvent ?? (e as MouseEvent);
-    const p = canvasPointFromClient(canvas, oe.clientX, oe.clientY);
+    const ev = e as MapMouseEventLike & {
+      point?: { x: number; y: number };
+      originalEvent?: MouseEvent & { touches?: TouchList; changedTouches?: TouchList };
+    };
+    // 宿主若已经给了 canvas 坐标（MapLibre 的事件对象带 `point`），直接用，
+    // 不必再从 clientX/clientY 反算 —— 移动端 `TouchEvent` 上根本没有 clientX。
+    const pt = ev.point;
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      return this.viewer.pick(pt.x, pt.y);
+    }
+    const oe = (ev.originalEvent ?? (e as MouseEvent)) as MouseEvent & {
+      touches?: TouchList;
+      changedTouches?: TouchList;
+    };
+    // 触摸事件：坐标在 touches / changedTouches[0] 上；旧实现读 `oe.clientX` 得到
+    // undefined → NaN，一路传进拾取器后被越界判定放行，点哪都拾不中（或随机命中）。
+    const touch = oe.touches?.[0] ?? oe.changedTouches?.[0];
+    const cx = touch ? touch.clientX : oe.clientX;
+    const cy = touch ? touch.clientY : oe.clientY;
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+    const p = canvasPointFromClient(canvas, cx, cy);
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
     return this.viewer.pick(p.x, p.y);
   }
 

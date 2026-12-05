@@ -243,3 +243,43 @@ describe('S3MTileset.init 集成 —— 官方 sculpture.scp 走完整链路', (
     expect(warns.some((w) => w.includes('anchorOverride'))).toBe(false);
   });
 });
+
+describe('applyAnchorOverride —— 平面米框必须换算，不能残留米值', () => {
+  /**
+   * `usableGeoBounds()` 会拒绝超出 ±180/±90 的框 —— 那对「拿它当经纬度用」的调用方
+   * 是对的，但 `applyAnchorOverride` 要处理的恰恰是**米制框**（必然超出）。
+   * 旧实现用它门控，等于「平面数据永远不换算」：`geoBounds` 残留米值，
+   * `getBounds()` / `fitBounds()` 把 50 万米当成 50 万度。
+   *
+   * 官方 sculpture.scp 的米值恰好落在 ±90 以内（4.99 / 6.15），所以这个 bug
+   * 在样例数据上看不出来 —— 换成真实的投影坐标立刻暴露。
+   */
+  test('米制框超出经纬度范围时也要换算成度', () => {
+    const planar = {
+      ...PLANAR_SCP,
+      // 典型 UTM 量级：50 万 / 340 万
+      geoBounds: { left: 500000, bottom: 3400000, right: 500300, top: 3400200 },
+      position: { point3D: { x: 500150, y: 3400100, z: 10 }, unit: 'Meter' },
+    };
+
+    const out = applyAnchorOverride(planar, BEIJING);
+    const b = usableGeoBounds(out.geoBounds);
+    expect(b).not.toBeNull(); // 换算后必须是合法经纬度框
+
+    // 框中心贴新锚点，跨度是米换算出来的小角度（不能是 150 度这种量级）
+    expect((b!.left + b!.right) / 2).toBeCloseTo(BEIJING.lon, 6);
+    expect((b!.bottom + b!.top) / 2).toBeCloseTo(BEIJING.lat, 6);
+    expect(b!.right - b!.left).toBeLessThan(0.01);
+    expect(b!.top - b!.bottom).toBeLessThan(0.01);
+  });
+
+  test('换算结果越界时保留原框（不把一串假经纬度交出去）', () => {
+    // 标记为地理、但框里全是米：换算结果会飞出 ±180，此时宁可原样保留
+    const weird = {
+      ...GEO_SCP,
+      geoBounds: { left: 500000, bottom: 3400000, right: 500300, top: 3400200 },
+    };
+    const out = applyAnchorOverride(weird, BEIJING);
+    expect(out.geoBounds).toEqual(weird.geoBounds);
+  });
+});

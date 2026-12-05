@@ -150,7 +150,10 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         float c11 = dot(J1, sJ1);
 
         // 抗锯齿低通：对角各加 0.3px 的方差（3DGS 论文口径）
-        vec2 lp = 2.0 * ${SPLAT_LOW_PASS_PIXELS.toFixed(1)} / uViewport;
+        // 视口为 0（画布还没布局 / 被隐藏）时除零会产出 Inf → 协方差 Inf → 整片 NaN，
+        // 所以先给个下限
+        vec2 vp = max( uViewport, vec2( 1.0 ) );
+        vec2 lp = 2.0 * ${SPLAT_LOW_PASS_PIXELS.toFixed(1)} / vp;
         float d00 = c00 + lp.x * lp.x;
         float d11 = c11 + lp.y * lp.y;
 
@@ -175,7 +178,7 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         // ② 亚像素剔除：官方 dot(cov.xy,cov.xy) < 4.0 && dot(cov.zw,cov.zw) < 4.0
         //    就 discard。泼溅数据被过度细化时一个像素压着几十个亚像素高斯，
         //    逐个抬成 1px 硬点就是满屏彩色马赛克；丢掉它们，粗层的大高斯接管。
-        vec2 pxScale = uViewport * 0.5;
+        vec2 pxScale = vp * 0.5;
         float la = length(A * pxScale);
         float lb = length(B * pxScale);
 
@@ -194,10 +197,10 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         }
 
         if (la < ${SPLAT_MIN_AXIS_PIXELS.toFixed(2)}) {
-          A = la > 1e-20 ? A * (${SPLAT_MIN_AXIS_PIXELS.toFixed(2)} / la) : vec2(${(SPLAT_MIN_AXIS_PIXELS * 2).toFixed(2)} / uViewport.x, 0.0);
+          A = la > 1e-20 ? A * (${SPLAT_MIN_AXIS_PIXELS.toFixed(2)} / la) : vec2(${(SPLAT_MIN_AXIS_PIXELS * 2).toFixed(2)} / vp.x, 0.0);
         }
         if (lb < ${SPLAT_MIN_AXIS_PIXELS.toFixed(2)}) {
-          B = lb > 1e-20 ? B * (${SPLAT_MIN_AXIS_PIXELS.toFixed(2)} / lb) : vec2(0.0, ${(SPLAT_MIN_AXIS_PIXELS * 2).toFixed(2)} / uViewport.y);
+          B = lb > 1e-20 ? B * (${SPLAT_MIN_AXIS_PIXELS.toFixed(2)} / lb) : vec2(0.0, ${(SPLAT_MIN_AXIS_PIXELS * 2).toFixed(2)} / vp.y);
         }
         if (uCullPixels > 0.0
             && length(A * pxScale) < uCullPixels
@@ -300,7 +303,12 @@ export function splatRaycast(
   const geo = this.geometry as THREE.InstancedBufferGeometry;
   const center = geo.getAttribute('iCenter');
   const scale = geo.getAttribute('iScale');
-  const n = geo.instanceCount ?? 0;
+  // `InstancedBufferGeometry.instanceCount` 的默认值是 **Infinity**（three 的原样），
+  // 直接当循环上限就是死循环 + 越界读。必须夹到属性真实长度上：
+  // 属性条数才是「到底有多少个高斯」的唯一可信来源。
+  const cap = Math.min(center?.count ?? 0, scale?.count ?? 0);
+  const raw = geo.instanceCount;
+  const n = Number.isFinite(raw) ? Math.max(0, Math.min(raw as number, cap)) : cap;
   if (!center || !scale || n <= 0) return;
 
   const sphere = geo.boundingSphere;
@@ -313,6 +321,11 @@ export function splatRaycast(
   _rayLocal.copy(raycaster.ray).applyMatrix4(_rayInv);
   const o = _rayLocal.origin;
   const d = _rayLocal.direction;
+  // 局部射线参数 → 世界距离的换算比例（transformDirection 会把方向归一化，
+  // 缩放信息只能从矩阵里另取）
+  const tScale = this.matrixWorld.getMaxScaleOnAxis();
+  const near = raycaster.near;
+  const far = raycaster.far;
 
   let bestT = Infinity;
   let bestIdx = -1;
@@ -328,6 +341,10 @@ export function splatRaycast(
     const vz = cz - o.z;
     const t = vx * d.x + vy * d.y + vz * d.z;
     if (t <= 0 || t >= bestT) continue;
+    // raycaster.near / far 是世界距离：区间外的命中不算（与 Mesh.raycast 口径一致），
+    // 否则被 near 裁掉的高斯仍能被点中
+    const worldT = t * tScale;
+    if (worldT < near || worldT > far) continue;
     // 垂距² 与球半径² 比较：半径 = 3 × 最长轴
     const r = SPLAT_SIGMA * Math.max(sa[i * 3]!, sa[i * 3 + 1]!, sa[i * 3 + 2]!);
     const perp2 = vx * vx + vy * vy + vz * vz - t * t;
@@ -343,8 +360,12 @@ export function splatRaycast(
     ca[bestIdx * 3 + 2]!
   ).applyMatrix4(this.matrixWorld);
 
+  const distance = raycaster.ray.origin.distanceTo(point);
+  // 再用精确距离复核一次（矩阵非均匀缩放时 tScale 只是近似）
+  if (distance < near || distance > far) return;
+
   intersects.push({
-    distance: raycaster.ray.origin.distanceTo(point),
+    distance,
     point,
     object: this,
     instanceId: bestIdx,
@@ -390,8 +411,8 @@ export function createSplatPickMaterial(objectId: number): THREE.ShaderMaterial 
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           return;
         }
-        // position ∈ [-1,1]，乘上「半个方块以 ndc 计」的尺寸
-        vec2 half2 = (${(PICK_MIN_PIXELS * 2).toFixed(1)} / uViewport);
+        // position ∈ [-1,1]，乘上「半个方块以 ndc 计」的尺寸（视口为 0 时给下限，避免除零）
+        vec2 half2 = (${(PICK_MIN_PIXELS * 2).toFixed(1)} / max( uViewport, vec2( 1.0 ) ));
         gl_Position = clip;
         gl_Position.xy += position.xy * half2 * clip.w;
       }

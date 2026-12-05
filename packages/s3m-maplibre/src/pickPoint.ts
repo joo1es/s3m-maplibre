@@ -137,7 +137,11 @@ function hasTransform(node: Element | null): boolean {
     if (cs.rotate && cs.rotate !== 'none') return true;
     if (cs.scale && cs.scale !== 'none') return true;
     if (cs.translate && cs.translate !== 'none') return true;
-    el = el.parentElement;
+    // Shadow DOM：parentElement 到 shadow 边界就断了，改从根节点 host 继续
+    // 往上爬，否则 canvas 在 shadow root 里时外层容器的 transform 会被漏判
+    const root = el.getRootNode?.();
+    const host = root && root !== el.ownerDocument ? (root as ShadowRoot).host : null;
+    el = el.parentElement ?? host ?? null;
   }
   return false;
 }
@@ -211,12 +215,26 @@ function quadMatchesRect(quad: Quad, rect: { left: number; top: number; width: n
   const maxX = Math.max(...xs);
   const maxY = Math.max(...ys);
   const tol = 1.5;
-  return (
+  const bboxOk =
     Math.abs(minX - rect.left) <= tol &&
     Math.abs(minY - rect.top) <= tol &&
     Math.abs(maxX - (rect.left + rect.width)) <= tol &&
-    Math.abs(maxY - (rect.top + rect.height)) <= tol
-  );
+    Math.abs(maxY - (rect.top + rect.height)) <= tol;
+  if (!bboxOk) return false;
+  // 包围盒相同 ≠ 四边形相同：canvas 自身被 180° 旋转 / 镜像时，探针四角是
+  // 「翻过来的」，包围盒却与 rect 完全重合 —— 单应逆变换仍能正确还原（保留）。
+  // 要拒的是**自交**（探针挂错包含块产生的蝴蝶结形）：四边叉积必须同号或退化平行
+  let pos = 0;
+  let neg = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = quad[i]!;
+    const b = quad[(i + 1) % 4]!;
+    const c = quad[(i + 2) % 4]!;
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (cross > 0) pos++;
+    else if (cross < 0) neg++;
+  }
+  return pos === 0 || neg === 0;
 }
 
 /**
@@ -234,7 +252,10 @@ export function canvasPointFromClient(
   const w = canvas.offsetWidth || canvas.clientWidth;
   const h = canvas.offsetHeight || canvas.clientHeight;
 
-  if (hasTransform(canvas)) {
+  // 非有限坐标走探针是纯浪费（结果注定不合法），直接跳到标量路径，
+  // 由调用方对 NaN 结果自行兜底
+  const finiteInput = Number.isFinite(clientX) && Number.isFinite(clientY);
+  if (finiteInput && hasTransform(canvas)) {
     const quad = measureQuad(canvas, w, h, rect);
     if (quad) {
       const inv = quadInverse(w, h, quad);

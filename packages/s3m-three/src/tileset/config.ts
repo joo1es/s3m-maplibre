@@ -22,15 +22,28 @@ const METERS_PER_DEG_LON_EQUATOR = 111320;
  * 退化框尤其危险：拿它去 fitBounds 会把视角甩到几内亚湾 (0,0)，
  * 拿它去校验 position 又会把唯一正确的 position 判成异常。
  */
-export function usableGeoBounds(b: unknown): GeoBounds | null {
+/**
+ * 只校验**形状**：4 个有限数且不是退化成一点。不看数值是否落在经纬度范围内。
+ *
+ * 平面/工程米制数据的 `geoBounds` 就是米，必然超出 ±180/±90 ——
+ * `applyAnchorOverride()` 要拿它做米→度换算，那种框必须先通过这一步。
+ */
+function shapeValidBounds(b: unknown): GeoBounds | null {
   if (!b || typeof b !== 'object') return null;
   const g = b as Partial<GeoBounds>;
   const v = [g.left, g.bottom, g.right, g.top];
   if (!v.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
   const { left, bottom, right, top } = g as GeoBounds;
-  if (Math.abs(left) > 180 || Math.abs(right) > 180 || Math.abs(top) > 90 || Math.abs(bottom) > 90) return null;
   if (right === left && top === bottom) return null;
   return { left, bottom, right, top };
+}
+
+export function usableGeoBounds(b: unknown): GeoBounds | null {
+  const box = shapeValidBounds(b);
+  if (!box) return null;
+  const { left, bottom, right, top } = box;
+  if (Math.abs(left) > 180 || Math.abs(right) > 180 || Math.abs(top) > 90 || Math.abs(bottom) > 90) return null;
+  return box;
 }
 
 /** 兼容解析 JSON 与 XML 格式的 SuperMap .scp / config 配置文件（导出以便单测与自建数据集列表复用） */
@@ -39,9 +52,23 @@ export function parseConfigText(text: string): Record<string, unknown> {
   if (trimmed.startsWith('<')) {
     const tagVal = (tag: string): string | null => xmlTag(trimmed, tag) || null;
     const num = (tag: string): number => parseFloat(tagVal(tag) ?? '');
-    const posX = num('X') || 0;
-    const posY = num('Y') || 0;
-    const posZ = num('Z') || 0;
+    // `<Position>` 里的 X/Y/Z 是成果原点。旧实现直接在整个文档里找 `<X>`：配置树里
+    // 只要别处也有同名标签（`<Files><BoundingSphere><CenterX>` 不同名，但某些自建
+    // 配置会把 `<X>` 塞进别的块），原点就被静默改掉，整片模型偏移。
+    // 有 `<Position>` 块就只在块内找，找不到再退回全局（保持旧行为）。
+    const posScope = xmlBlock(trimmed, 'Position');
+    const numPos = (tag: string): number => {
+      const scoped = posScope ? xmlTag(posScope, tag) : null;
+      return parseFloat(scoped ?? tagVal(tag) ?? '');
+    };
+    const rawPosX = numPos('X');
+    const rawPosY = numPos('Y');
+    const posX = Number.isFinite(rawPosX) ? rawPosX : 0;
+    const posY = Number.isFinite(rawPosY) ? rawPosY : 0;
+    const posZ = Number.isFinite(numPos('Z')) ? numPos('Z') : 0;
+    // 「原点是 0」是合法的（本初子午线与赤道交点）。旧实现用 `posX && posY` 判存在性，
+    // 0 被当成「没给」—— 正好落在这两条线上的数据反算出的 geoBounds 会整片丢失。
+    const hasPosition = Number.isFinite(rawPosX) && Number.isFinite(rawPosY);
 
     let left = num('Left');
     let right = num('Right');
@@ -52,7 +79,7 @@ export function parseConfigText(text: string): Record<string, unknown> {
     // 不反算的话 geoBounds 为全 0，会同时破坏 fitBounds 与 resolveAnchor。
     if (![left, right, top, bottom].every(Number.isFinite)) {
       const minX = num('MinX'), maxX = num('MaxX'), minY = num('MinY'), maxY = num('MaxY');
-      if ([minX, maxX, minY, maxY].every(Number.isFinite) && posX && posY) {
+      if ([minX, maxX, minY, maxY].every(Number.isFinite) && hasPosition) {
         const kx = METERS_PER_DEG_LON_EQUATOR * Math.cos((posY * Math.PI) / 180);
         if (kx > 1e-6) {
           left = posX + minX / kx;
@@ -108,7 +135,17 @@ export function parseConfigText(text: string): Record<string, unknown> {
       cacheType: tagVal('Type') ?? undefined,
       position: { x: posX, y: posY, z: posZ, units: 'Degree' },
       geoBounds: { left, right, top, bottom },
-      heightRange: Number.isFinite(minH) || Number.isFinite(maxH) ? { min: minH, max: maxH } : undefined,
+      // 单边缺失时用已知的那一边补齐：`{min: 120, max: NaN}` 会被
+      // `computeAlignOffset` 的 `-(min+max)/2` 变成 NaN，整片模型高度变成 NaN
+      // （变换矩阵里出现 NaN 后，这块网格直接被 GPU 丢弃）。单边声明本来就是
+      // 「我只知道一端」，把另一端视作同一值是最小可用的解释。
+      heightRange:
+        Number.isFinite(minH) || Number.isFinite(maxH)
+          ? {
+              min: Number.isFinite(minH) ? minH : maxH,
+              max: Number.isFinite(maxH) ? maxH : minH,
+            }
+          : undefined,
       rootTiles: tiles,
       tiles,
     };
@@ -212,9 +249,11 @@ export function resolveAnchor(config: Record<string, unknown>): Anchor {
 
   if (!okP) return { lon: centerLon ?? 0, lat: centerLat ?? 0, height: 0 };
 
-  // 两种写法都得认：老数据是 position.units，v3.01 起改成了 position.unit
-  const units = raw?.units ?? raw?.unit ?? 'Degree';
-  if (units !== 'Degree') return { lon: p!.x!, lat: p!.y!, height: z };
+  // 两种写法都得认：老数据是 position.units，v3.01 起改成了 position.unit。
+  // 大小写不敏感：`Degree` / `degree` / `DEGREE` 在同一批数据里都出现过，
+  // 旧实现按严格等于比较，后两种会被当成「米」—— 经纬度被原样当米算，位置全错。
+  const units = String(raw?.units ?? raw?.unit ?? 'Degree').trim();
+  if (units.toLowerCase() !== 'degree') return { lon: p!.x!, lat: p!.y!, height: z };
 
   const offLon = centerLon === undefined ? 0 : Math.abs(p!.x! - centerLon);
   const offLat = centerLat === undefined ? 0 : Math.abs(p!.y! - centerLat);
@@ -294,7 +333,10 @@ export function applyAnchorOverride(
   const { lon, lat, height } = normalizeOverride(override);
   const ref = readSpatialReference(config);
   const src = resolveAnchor(config);
-  const b = usableGeoBounds(config.geoBounds);
+  // 这里必须用**形状**校验而不是 `usableGeoBounds`：平面数据的框是米，
+  // 必然超出 ±180/±90，用后者门控等于「永远不转换」—— geoBounds 残留原始米值，
+  // `getBounds()` / `fitBounds()` 把米当经纬度用，镜头直接飞到几内亚湾。
+  const b = shapeValidBounds(config.geoBounds);
 
   let geoBounds: unknown = config.geoBounds;
   if (b) {
@@ -315,6 +357,10 @@ export function applyAnchorOverride(
       bottom: lat + toDeg(cy - hh, false),
       top: lat + toDeg(cy + hh, false),
     };
+    // 换算结果仍要落在经度/纬度范围内，否则说明这份 config 的框根本不是地理数据
+    // （例如「地理」标记 + 米值）。与其把一串越界数字交给 `getBounds()`，不如
+    // 保留原值 —— 调用方至少能看出异常，而不是被一个看似合法的框骗过去。
+    if (!usableGeoBounds(geoBounds)) geoBounds = config.geoBounds;
   }
 
   return {

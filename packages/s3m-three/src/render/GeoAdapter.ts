@@ -73,6 +73,24 @@ export function mercatorUnitPerMeterUp(latRad: number): number {
 }
 
 /**
+ * Web 墨卡托的有效纬度上限（度）：`atan(sinh(π)) ≈ 85.0511287798`。
+ *
+ * 纬度取到 ±90° 时 `(1+sin)/(1-sin)` 是 `Infinity` / `0`，`log` 之后 y 直接变成
+ * ±Infinity，整条瓦片链与相机定位一起崩。钳到这里就是墨卡托本身的定义域边界
+ * （再往外地图本来就不画），不损失任何真实可显示的范围。
+ */
+export const MERCATOR_MAX_LAT = 85.0511287798;
+
+/** 把经度回绕到 [-180, 180]：`enuToLngLat` 在锚点靠近日界线时会算出 181° 这种值 */
+export function wrapLon(lon: number): number {
+  if (!Number.isFinite(lon)) return lon;
+  if (lon >= -180 && lon <= 180) return lon;
+  const w = ((((lon + 180) % 360) + 360) % 360) - 180;
+  // -180 与 180 是同一条经线，统一落在 180 一侧，避免往返一次跳 360°
+  return w === -180 ? 180 : w;
+}
+
+/**
  * 局部 ENU 米坐标 (east, north) → 经纬度 [lon, lat] (度)
  * 基于 WGS84 椭球中点曲率半径反解，在 100 km 范围内误差 < 1 cm。
  */
@@ -94,7 +112,7 @@ export function enuToLngLat(
   const cosLat = Math.cos(latRad);
   const dLon = Math.abs(cosLat) < 1e-12 ? 0 : east / (N_lat * cosLat);
 
-  return [anchorLon + (dLon * 180) / Math.PI, (latRad * 180) / Math.PI];
+  return [wrapLon(anchorLon + (dLon * 180) / Math.PI), (latRad * 180) / Math.PI];
 }
 
 /**
@@ -114,7 +132,9 @@ export function lngLatToEnu(
 
   const N_lat = primeVerticalRadius(lat1);
   const cosLat = Math.cos(lat1);
-  const dLon = ((lon - anchorLon) * Math.PI) / 180;
+  // 跨日界线时 `lon - anchorLon` 会是 359° 这种值，直接乘半径等于绕地球一圈（4 万公里）。
+  // 先回绕到 [-180, 180] 再换算。
+  const dLon = (wrapLon(lon - anchorLon) * Math.PI) / 180;
   const east = dLon * N_lat * cosLat;
 
   return [east, north];
@@ -154,13 +174,22 @@ export function mercatorFromLngLat(
   lat: number,
   altitude = 0
 ): WorldCoordinateResult {
-  const latRad = (lat * Math.PI) / 180;
+  // 曲率半径与各向异性尺度仍按**原始纬度**算（口径不变，>85° 的高纬度区也要给出
+  // 正确的米制换算），只有 y 坐标需要钳制：极点处 (1+sin)/(1-sin) 是 Infinity / 0，
+  // log 之后 y 直接 ±Infinity，整条瓦片链与相机定位一起崩。
+  const latRad = (Number.isFinite(lat) ? lat : 0) * (Math.PI / 180);
+  const clampedLat = Number.isFinite(lat)
+    ? Math.max(-MERCATOR_MAX_LAT, Math.min(MERCATOR_MAX_LAT, lat))
+    : 0;
   const sinLat = Math.sin(latRad);
   const cosLat = Math.cos(latRad);
   const safeCosLat = Math.max(Math.abs(cosLat), 1e-12);
+  const sinClamped = Math.sin((clampedLat * Math.PI) / 180);
 
-  const x = (180 + lon) / 360;
-  const y = 0.5 - (0.25 * Math.log((1 + sinLat) / (1 - sinLat))) / Math.PI;
+  // 经度回绕：190° 与 -170° 是同一条经线，不回绕的话 x 会跑到 1.028，
+  // 跨日界线的场景直接偏出世界范围
+  const x = (180 + wrapLon(lon)) / 360;
+  const y = 0.5 - (0.25 * Math.log((1 + sinClamped) / (1 - sinClamped))) / Math.PI;
 
   const N = primeVerticalRadius(latRad);
   const M = meridianRadius(latRad);
@@ -184,6 +213,8 @@ export function mercatorFromLngLat(
 
 /** 墨卡托归一化坐标 → 经纬度 —— 默认墨卡托兜底 */
 export function lngLatFromMercator(x: number, y: number): [number, number] {
+  // 故意不回绕经度：调用方（MapLibreGeoAdapter 的差分反推、锚点平移补偿）依赖
+  // 「x 连续 → lon 连续」，回绕会把世界之外的点突然折回 ±180°，差分出一个假位移
   const lon = x * 360 - 180;
   const lat = (Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180) / Math.PI;
   return [lon, lat];

@@ -83,11 +83,52 @@ interface FeatureResultsJson {
  *   `"model":x'D7A34040...'`（byte[] 的 hex）、`"rotationX":0.0D`、`"id":423L`
  * 这些在 JSON.parse 里全是语法错误。model 恰好是我们唯一不想要的东西（占 90% 体积），
  * 直接在字符串上抹掉，连解析都省了。
+ *
+ * **必须跳过字符串字面量**：正则直接扫整段文本会把 `"Room 101F, Building A"`、
+ * `"Block 3D, Floor 2"`、`"Tank [500L]"` 里的 F/D/L 一起吃掉 —— 字段值当场变样，
+ * 而且只在含这类名字的数据集上出现，极难定位。
  */
-function sanitizeFastjson(text: string): string {
-  return text
-    .replace(/x'[0-9A-Fa-f]*'/g, 'null')
-    .replace(/(\d)[dDlLfF](?=\s*[,}\]])/g, '$1');
+export function sanitizeFastjson(text: string): string {
+  const out: string[] = [];
+  let i = 0;
+  let inString = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (inString) {
+      out.push(ch);
+      if (ch === '\\') {
+        out.push(text[i + 1] ?? '');
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out.push(ch);
+      i++;
+      continue;
+    }
+    // byte[] 字面量：x'D7A3…' → null（只在值位置出现，不在字符串里）
+    if (ch === 'x' && text[i + 1] === "'") {
+      const end = text.indexOf("'", i + 2);
+      if (end > 0) {
+        out.push('null');
+        i = end + 1;
+        continue;
+      }
+    }
+    // Java 数字后缀：123L / 0.5F / 1.0D，只在这个字符后面紧跟分隔符时才算
+    if (/[dDlLfF]/.test(ch) && /[0-9]/.test(text[i - 1] ?? '') && /[\s,}\]]/.test(text[i + 1] ?? '')) {
+      i++; // 丢掉后缀，数字本身已经写出去了
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join('');
 }
 
 export class AttributeQuery {
@@ -102,6 +143,8 @@ export class AttributeQuery {
   private readonly _fetch: typeof fetch;
   private readonly _authenticate: AuthenticateFn | undefined;
   private readonly _cache = new Map<number, AttributeRow>();
+  /** 进行中的分片请求（按 id 序列去重） */
+  private readonly _inflight = new Map<string, Promise<Map<number, AttributeRow>>>();
   private _schema: AttributeField[] | null = null;
   private _resolvedFields: string[] | null = null;
   private _format: 'fastjson' | 'json' | null = null;
@@ -112,13 +155,22 @@ export class AttributeQuery {
     const full = options.datasetName?.includes(':') ? options.datasetName : `DataSource:${options.datasetName ?? ''}`;
     const [ds, name] = full.split(':');
     if (!name) throw new Error(`[s3m] datasetName 格式应为 "数据源:数据集"，收到 "${options.datasetName}"`);
+    // 数据源也不能为空：`":foo"` 会拼出 `/datasources/name//datasets/name/foo`，
+    // 服务端 404，报错信息里看不出是配置写错了。
+    if (!ds) throw new Error(`[s3m] datasetName 缺少数据源（收到 "${options.datasetName}"）`);
 
     this.dataServiceUrl = options.dataServiceUrl.replace(/\/+$/, '');
     this.datasourceName = ds;
     this.datasetName = name;
     this.idField = options.idField ?? DEFAULT_ID_FIELD;
     this._fields = options.fields?.length ? options.fields : null;
-    this._chunkSize = Math.max(1, options.chunkSize ?? DEFAULT_CHUNK_SIZE);
+    // `??` 只挡 null / undefined，NaN / 0 / 负数会原样进来：
+    //   NaN → `todo.slice(0, 0 + NaN)` 是空数组，于是发出一个 `SmID IN ()` 的空查询，
+    //         之后再也不会请求（i += NaN 直接跳出循环）—— 表现是「查不到任何属性」。
+    //   0 / 负数 → 每轮切出空块，死循环发空请求。
+    const cs = options.chunkSize;
+    this._chunkSize =
+      typeof cs === 'number' && Number.isFinite(cs) && cs >= 1 ? Math.floor(cs) : DEFAULT_CHUNK_SIZE;
     this._formatOption = options.format ?? 'auto';
     this._fetch = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this._authenticate = options.authenticate;
@@ -178,7 +230,15 @@ export class AttributeQuery {
     const fields = await this._resolveFields();
     for (let i = 0; i < todo.length; i += this._chunkSize) {
       const chunk = todo.slice(i, i + this._chunkSize);
-      const rows = await this._queryChunk(chunk, fields);
+      // 同一批 id 的并发查询（多个图层 / 多次 hover 同时触发）共享同一次请求：
+      // 旧实现每个调用各发一遍，N 个调用 = N 倍流量，而结果完全一样。
+      const key = chunk.join(',');
+      let inflight = this._inflight.get(key);
+      if (!inflight) {
+        inflight = this._queryChunk(chunk, fields).finally(() => this._inflight.delete(key));
+        this._inflight.set(key, inflight);
+      }
+      const rows = await inflight;
       for (const [id, row] of rows) {
         this._cache.set(id, row);
         result.set(id, row);
@@ -213,6 +273,10 @@ export class AttributeQuery {
     try {
       const res = await this._request(`${this.datasetPath}/features.json?fromIndex=0&toIndex=1`);
       this._stats.requests++;
+      // 必须先看 res.ok：404 / 500 的响应体往往是一段 HTML 或 `{"error":…}`，
+      // `res.json()` 要么抛、要么解出没有 geometryType 的对象 —— 后者会被判成
+      // 「二维数据集」从而永久锁死在 json 格式（模型数据集的体积要翻好几倍）。
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as { geometryType?: string };
       const isModel = String(json.geometryType ?? '').toUpperCase().includes('MODEL');
       this._format = isModel ? 'fastjson' : 'json';
@@ -253,9 +317,16 @@ export class AttributeQuery {
       const values = f.fieldValues ?? [];
       const row: AttributeRow = {};
       for (let i = 0; i < names.length; i++) row[names[i]] = values[i];
-      // 优先用 idField（SmID）关联，拿不到才退回要素 ID
+      // 优先用 idField（SmID）关联，拿不到才退回要素 ID。
+      // `Number('')` 和 `Number(null)` 都是 0 —— 空字符串 / null 的 ID 会被当成
+      // 「SmID = 0 的那一行」写进结果与缓存，之后查 0 号永远命中这条假数据。
       const rawId = row[this.idField] ?? f.ID;
-      const id = Number(rawId);
+      const id =
+        typeof rawId === 'number'
+          ? rawId
+          : typeof rawId === 'string' && rawId.trim() !== ''
+            ? Number(rawId)
+            : NaN;
       if (Number.isFinite(id)) out.set(id, row);
     }
     return out;
@@ -277,6 +348,9 @@ export class AttributeQuery {
   }
 
   private _parse(text: string): FeatureResultsJson {
-    return JSON.parse(text.includes("x'") || /\d[dDlL](?=\s*[,}\]])/.test(text) ? sanitizeFastjson(text) : text) as FeatureResultsJson;
+    // 判据要和净化器认的后缀集合一致：漏了 f/F 时 `{"v":0.5F}` 不触发净化，
+    // JSON.parse 直接抛语法错，整次属性查询失败。
+    const needsFix = text.includes("x'") || /\d[dDlLfF](?=\s*[,}\]])/.test(text);
+    return JSON.parse(needsFix ? sanitizeFastjson(text) : text) as FeatureResultsJson;
   }
 }

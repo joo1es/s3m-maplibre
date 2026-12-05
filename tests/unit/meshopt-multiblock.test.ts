@@ -244,4 +244,55 @@ describe('MeshOpt 多块骨架（blockCount > 1）', () => {
     const vp = tile.geoPackage.GeoTest.vertexPackage;
     expect(vp.customVertexAttribute).toEqual({ TextureCoordMatrix: 1, VertexWeight: 0 });
   });
+
+  /**
+   * 多块里「前块缺某属性、后块有」时，拼接必须按各块的**顶点基数**写。
+   * 按「已累计长度」顺序写会把后块的数据顶到前块的顶点范围上（前块该是 0 的位置
+   * 被填了别的块的顶点），而且块间 stride 不同时 `out.set` 直接越界。
+   */
+  test('前块缺 color / uv：后块数据不能覆写到前块顶点上', async () => {
+    const blocks: BlockSpec[] = [
+      {
+        vertexCount: 4,
+        vertScale: 1,
+        min: [0, 0, 0],
+        texScale: [1, 1],
+        texOffset: [0, 0],
+        indexPacks: [[0, 1, 2, 3]],
+        omit: ['color', 'uv'],
+      },
+      {
+        vertexCount: 4,
+        vertScale: 1,
+        min: [10, 0, 0],
+        texScale: [2, 2],
+        texOffset: [0, 0],
+        indexPacks: [[0, 1, 2, 3]],
+      },
+    ];
+    const tile = await parse(blocks);
+    const vp = tile.geoPackage.GeoTest.vertexPackage;
+    expect(vp.verticesCount).toBe(8);
+
+    const color = u8Attr(vp, 'color');
+    expect(color.length).toBe(8 * 4);
+    // 前块（0..3）没颜色 → 必须留 0，不能被后块的顶点色顶上
+    for (let v = 0; v < 4; v++) {
+      expect([...color.slice(v * 4, v * 4 + 4)]).toEqual([0, 0, 0, 0]);
+    }
+    // 后块（4..7）是自己那份
+    for (let v = 4; v < 8; v++) {
+      const [r, g, b, a] = vertexColor(v - 4);
+      expect([...color.slice(v * 4, v * 4 + 4)]).toEqual([r, g, b, a]);
+    }
+
+    const uv = f32Attr(vp, 'uv');
+    expect(uv.length).toBe(8 * 2);
+    for (let i = 0; i < 8; i++) expect(uv[i]).toBe(0); // 前块 8 个分量全 0
+    const b1 = blocks[1]!;
+    // 顶点 4 = 块 1 的局部第 0 个
+    const [tu, tv] = quantizedTexCoord(b1, 0);
+    expect(uv[4 * 2]).toBeCloseTo(b1.texOffset![0] + tu * b1.texScale![0], 4);
+    expect(uv[4 * 2 + 1]).toBeCloseTo(b1.texOffset![1] + tv * b1.texScale![1], 4);
+  });
 });

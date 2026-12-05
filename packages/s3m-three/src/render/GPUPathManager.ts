@@ -20,16 +20,32 @@ import { Path } from '../anim/Path.js';
 
 export const SAMPLES_PER_PATH = 256;
 
+/**
+ * 路径 ID 上限。
+ *
+ * 纹理高度 = `max(id) + 1`，一个 `id = 1e9` 会让 `_bake` 去申请
+ * `256 × 1e9 × 4` 个 float（≈ 4 TB）—— 直接把标签页撑死。行数本身没有语义上限，
+ * 取 4096 行（≈ 16 MB 显存）足够覆盖真实场景里同时在跑的路径条数。
+ */
+export const MAX_PATH_ID = 4095;
+
 export interface GPUPathInfo {
   id: number;
   name?: string;
   path: Path;
 }
 
-function createPathDataTexture(data: Float32Array, height: number): THREE.DataTexture {
+function createPathDataTexture(
+  data: Float32Array,
+  height: number,
+  linearFilter = true
+): THREE.DataTexture {
   const tex = new THREE.DataTexture(data, SAMPLES_PER_PATH, height, THREE.RGBAFormat, THREE.FloatType);
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
+  // FloatType + LinearFilter 需要 `OES_texture_float_linear`；缺扩展时采样结果是
+  // 不完整的（黑 / 未定义），路径动画会整条消失。调用方探测不到就退回最近邻。
+  const filter = linearFilter ? THREE.LinearFilter : THREE.NearestFilter;
+  tex.minFilter = filter;
+  tex.magFilter = filter;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   return tex;
@@ -41,6 +57,7 @@ export class GPUPathManager {
   private _texture: THREE.DataTexture | null = null;
   private _data: Float32Array | null = null;
   private _dirty = false;
+  private _linearFilter = true;
 
   /** 默认空纹理，防止 WebGL 未绑定报错 */
   static readonly DUMMY_PATH_TEX: THREE.DataTexture = (() => {
@@ -48,6 +65,22 @@ export class GPUPathManager {
     tex.needsUpdate = true;
     return tex;
   })();
+
+  /**
+   * 声明当前上下文是否支持 `OES_texture_float_linear`。
+   * 不支持时烘焙出的纹理改用最近邻过滤（轨迹变成折线，但至少画得出来）。
+   */
+  setLinearFilterSupported(supported: boolean): void {
+    if (this._linearFilter === supported) return;
+    this._linearFilter = supported;
+    // 已有纹理是按旧过滤方式建的：标记脏，下一次 getTexture 重建
+    if (this._texture && this._texture !== GPUPathManager.DUMMY_PATH_TEX) {
+      this._disposeTexture();
+      this._texture = null;
+      this._data = null;
+      this._dirty = true;
+    }
+  }
 
   private _disposeTexture(): void {
     if (this._texture && this._texture !== GPUPathManager.DUMMY_PATH_TEX) {
@@ -60,6 +93,7 @@ export class GPUPathManager {
    * @param pointsOrPath 折线点数组或现有的 Path 实例
    * @param opts 注册选项（可指定固定 id 或 name）
    * @returns 分配的路径 ID (从 0 开始的连续或离散索引)
+   * @throws 显式指定的 id 不是 [0, MAX_PATH_ID] 内的整数时抛错
    */
   registerPath(
     pointsOrPath: Path | ArrayLike<number> | Array<[number, number, number]>,
@@ -76,7 +110,17 @@ export class GPUPathManager {
       while (this._paths.has(id)) {
         id = this._nextId++;
       }
+      if (id > MAX_PATH_ID) {
+        throw new Error(`[s3m] GPU 路径数量超出上限 ${MAX_PATH_ID + 1}`);
+      }
     } else {
+      // 小数会破坏行对齐（rowOffset = id * N * 4 落到半个像素上），
+      // NaN / 负数 / 超大值会越界或爆显存 —— 显式 id 是使用者的承诺，错了就早失败
+      if (!Number.isInteger(id) || id < 0 || id > MAX_PATH_ID) {
+        throw new Error(
+          `[s3m] GPU 路径 id 必须是 [0, ${MAX_PATH_ID}] 内的整数，收到 ${String(id)}`
+        );
+      }
       if (id >= this._nextId) {
         this._nextId = id + 1;
       }
@@ -180,7 +224,7 @@ export class GPUPathManager {
     if (!this._data || this._data.length !== bufferLength) {
       this._disposeTexture();
       this._data = new Float32Array(bufferLength);
-      this._texture = createPathDataTexture(this._data, height);
+      this._texture = createPathDataTexture(this._data, height, this._linearFilter);
     } else {
       this._data.fill(0);
     }
@@ -258,6 +302,9 @@ export class GPUPathManager {
    * 纯数学模拟采样烘焙纹理（用于单测验证硬件线性插值精度）
    */
   sampleBaked(pathId: number, t: number): { position: [number, number, number]; yaw: number } {
+    // 与 getTexture() 同一条口径：路径刚注册 / 刚注销时 _dirty 为真，
+    // 不先烘焙就会读到上一版（甚至还没有）数据 —— 表现是「注册完立刻采样全是 0」
+    if (this._dirty || !this._data) this._bake();
     if (!this._data || !this._paths.has(pathId)) {
       return { position: [0, 0, 0], yaw: 0 };
     }
@@ -267,7 +314,7 @@ export class GPUPathManager {
     }
 
     const N = SAMPLES_PER_PATH;
-    const clampedT = Math.min(1.0, Math.max(0.0, t));
+    const clampedT = Number.isFinite(t) ? Math.min(1.0, Math.max(0.0, t)) : 0;
     const sampleCoord = clampedT * (N - 1);
     const i0 = Math.floor(sampleCoord);
     const i1 = Math.min(N - 1, i0 + 1);

@@ -290,3 +290,56 @@ describe('Issue #31 - 可见性更新容器复用与 GC 抖动优化', () => {
     expect(sharedMat.polygonOffsetUnits).toBe(0);
   });
 });
+
+  /**
+   * 淘汰「细化中的父瓦」时，它的 childUrls 里**还没加载**的那些兄弟也必须转移到
+   * 祖父上。旧实现只搬 `nodes` 里已有的子瓦：父瓦是「这片区域该细分成哪几块」的
+   * 唯一记录，只搬已加载的几块，剩下的兄弟从此没有任何引用 —— 那片区域再也
+   * 细化不出来（永久局部缺块）。
+   */
+  test('8. 淘汰细化中的父瓦：未加载的兄弟要转移到祖父', () => {
+    const ts = createTileset({ maxTiles: 8 });
+    const r = createMockNode('R', 10, ['N1'], null);
+    const n1 = createMockNode('N1', 20, ['L1', 'L2'], null, 'R');
+    const l1 = createMockNode('L1', 40, [], null, 'N1');
+    ts.rootUrls.push('R');
+    for (const n of [r, n1, l1]) {
+      ts.nodes.set(n.url, n);
+      if (n.parentUrl) ts._parentOf.set(n.url, n.parentUrl);
+    }
+    // 父瓦已被子瓦接手（不参与显示）：这是「可以安全淘汰」的前提
+    n1.group.visible = false;
+
+    expect(ts._evictOne(false)).toBe(true);
+    expect(ts.nodes.has('N1')).toBe(false);
+
+    const childUrls = getNodeChildUrls(ts.nodes.get('R')!);
+    expect(childUrls).toContain('L1');
+    // L2 从没加载过，也必须还在「该细化成什么」的清单里
+    expect(childUrls).toContain('L2');
+  });
+
+  /**
+   * 「已覆盖」必须是全部子瓦都在显示。旧实现用 `some`：只显示了一块子瓦时，
+   * 父瓦其余区域的几何还在画面上，踢掉就是那些区域的洞。
+   */
+  test('9. 只显示一块子瓦时，父瓦不算「已被覆盖」', () => {
+    const ts = createTileset();
+    // 只放 P 与它的两个子瓦：祖父不进 nodes，`_pickVictim` 的候选就只有 P
+    const p = createMockNode('P', 20, ['C1', 'C2'], null, null);
+    const c1 = createMockNode('C1', 40, [], null, 'P');
+    const c2 = createMockNode('C2', 40, [], null, 'P');
+    for (const n of [p, c1, c2]) {
+      ts.nodes.set(n.url, n);
+      if (n.parentUrl) ts._parentOf.set(n.url, n.parentUrl);
+    }
+
+    p.group.visible = true;
+    c1.group.visible = true;
+    c2.group.visible = false;
+    // 只有一块子瓦在显示 → 父瓦不能当成「已被接手的过度层」
+    expect(ts._pickVictim(true, false)).toBeNull();
+
+    c2.group.visible = true;
+    expect(ts._pickVictim(true, false)).toBe(p);
+  });

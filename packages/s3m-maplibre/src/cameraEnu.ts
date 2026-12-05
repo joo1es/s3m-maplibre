@@ -76,6 +76,8 @@ export interface MapTransformLike {
   pitch?: number;
   /** 度 */
   bearing?: number;
+  /** 视口中心点的高程（米）；地形抬升时 MapLibre 写在这里 */
+  elevation?: number;
 }
 
 export interface ResolveCameraEnuInput {
@@ -118,17 +120,35 @@ export function resolveCameraEnu(p: ResolveCameraEnuInput): [number, number, num
     return null;
   }
 
-  const latRad = (c.lat * Math.PI) / 180;
+  // 纬度必须钳制在墨卡托可表示范围内：
+  //   lat = -90° 时 `tan(-45°...)` 与 `1/cos` 相加正好抵消成 0，`log(0)` 是 -Infinity，
+  //   于是 camEnu[1] 变 +Infinity —— 所有距离都成 Infinity，LOD 判据全废。
+  //   85.051129° 是 Web Mercator 的极限纬度，取它等价于「极点按极限纬度算」。
+  const latClamped = Math.max(-85.051129, Math.min(85.051129, c.lat));
+  const latRad = (latClamped * Math.PI) / 180;
   const cosLat = Math.cos(latRad);
-  const world = p.worldFromLngLat?.(c.lng, c.lat, p.anchor.altitude ?? 0);
+  const world = p.worldFromLngLat?.(c.lng, latClamped, p.anchor.altitude ?? 0);
   const mx = world && Number.isFinite(world.x) ? world.x : (c.lng + 180) / 360;
   const my =
     world && Number.isFinite(world.y)
       ? world.y
       : (1 - Math.log(Math.tan(latRad) + 1 / cosLat) / Math.PI) / 2;
 
+  // 跨 ±180° 日界线要回绕：墨卡托 x 归一化在 [0,1)，中心 179.9° 与锚点 −179.9°
+  // 的差值算出来是 0.99（≈ 4 万公里），而真实距离只有 20 公里 —— camEnu 一错，
+  // 整片瓦片被判成「远到该回收」，镜头一转过来全是粗模。
+  let dxWorld = mx - p.anchor.x;
+  if (Math.abs(dxWorld) > 0.5) dxWorld -= Math.round(dxWorld);
+
+  // 中心点高程：旧实现写死 0，高海拔锚点（山城、矿区）上相机的垂直位置整个偏掉，
+  // 斜视时 LOD 距离误差可达几百米。`transform.elevation` 是**海拔**，
+  // 与 anchor.altitude 同基准，相减才是相对场景的高度。
+  const elev = (t as MapTransformLike).elevation;
+  const centerZ =
+    typeof elev === 'number' && Number.isFinite(elev) ? elev - (p.anchor.altitude ?? 0) : 0;
+
   return cameraEnuFromDistance({
-    centerEnu: [(mx - p.anchor.x) / p.sEast, -(my - p.anchor.y) / p.sNorth, 0],
+    centerEnu: [dxWorld / p.sEast, -(my - p.anchor.y) / p.sNorth, centerZ],
     cameraToCenterDistance: ccd,
     worldSize: ws,
     latRad,

@@ -22,8 +22,12 @@ export interface PlaneLike {
 }
 
 function normalize(v: Vec3): Vec3 {
+  if (!v || !Number.isFinite(v[0]) || !Number.isFinite(v[1]) || !Number.isFinite(v[2])) {
+    return [0, 0, 1];
+  }
   const len = Math.hypot(v[0], v[1], v[2]);
-  if (len < 1e-9) return [0, 0, 1];
+  // NaN < 1e-9 是 false：混合 NaN 分量会一路除下去，产出 NaN 法线的裁剪平面
+  if (!Number.isFinite(len) || len < 1e-9) return [0, 0, 1];
   return [v[0] / len, v[1] / len, v[2] / len];
 }
 
@@ -34,7 +38,11 @@ function dot(a: Vec3, b: Vec3): number {
 /** 过一个点、法线指向**保留侧**的平面 */
 export function planeFromPointNormal(normal: Vec3, point: Vec3): PlaneLike {
   const n = normalize(normal);
-  return { normal: n, constant: -dot(n, point) };
+  // 点上带 NaN 时 constant 会变 NaN，所有片元的判定都 false（整片消失）
+  const p = point && Number.isFinite(point[0]) && Number.isFinite(point[1]) && Number.isFinite(point[2])
+    ? point
+    : ([0, 0, 0] as Vec3);
+  return { normal: n, constant: -dot(n, p) };
 }
 
 /** 点是否在保留侧（含边界）；用于调试与单测 */

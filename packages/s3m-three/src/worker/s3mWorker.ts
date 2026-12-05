@@ -24,7 +24,7 @@ import { decodeAtlasImage } from '../core/AtlasPack.js';
 import { assembleTileGeometry } from '../core/TileGeometry.js';
 import type { ParsedTile, S3MTexture } from '../core/types.js';
 import type { TileGeometryData } from '../core/TileGeometry.js';
-import { collectTransferables } from './transferables.js';
+import { collectTransferables, mergeTransfer } from './transferables.js';
 
 type ParseRequest = {
   type: 'parse';
@@ -83,8 +83,19 @@ function texTransferList(data: Awaited<ReturnType<typeof decodeTextureData>>): A
   return list;
 }
 
+/**
+ * 合并多份传输清单并去重。
+ *
+ * 必须去重：`tile` 与 `geometry` 可能引用**同一个** `atlasRects` 缓冲
+ * （几何组装时直接复用了瓦片里的数组），两份清单拼起来就出现重复条目 ——
+ * 浏览器的结构化克隆会当场抛 `DataCloneError`，整块瓦片解析失败。
+ */
 ctx.onmessage = async (e: MessageEvent<Request>) => {
-  const msg = e.data;
+  const msg = e.data as Request | null | undefined;
+  // 消息体可能是 null / 非对象（`postMessage(null)`、结构化克隆失败的空帧）：
+  // 解构 `id` 会直接 TypeError，而这一句在 try 之外 —— 整个 Worker 静默失效，
+  // 主线程所有请求一起挂死（它们的 Promise 永远不会 settle）。
+  if (!msg || typeof msg !== 'object') return;
   const { id } = msg;
   try {
     if (msg.type === 'parse') {
@@ -92,9 +103,10 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
       const geometry = msg.assemble
         ? assembleTileGeometry(tile, { batching: msg.batching, vertexAttributeDescript: msg.vertexAttributeDescript })
         : undefined;
-      const transfer = geometry
-        ? [...collectTransferables(tile), ...collectTransferables(geometry)]
-        : collectTransferables(tile);
+      const transfer = mergeTransfer(
+        collectTransferables(tile),
+        geometry ? collectTransferables(geometry) : undefined
+      );
       ctx.postMessage({ id, ok: true, tile, ...(geometry ? { geometry } : {}) } satisfies ParseResponse, transfer);
     } else if (msg.type === 'block') {
       // 整个 .s3mblock 容器在这里解析：inflate（DecompressionStream）+ 逐组段目录 +
@@ -115,14 +127,14 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
         // 只 transfer 我们自己新分配的（RGBA 快路径返回的是输入缓冲本身，不能转）
         if (img.rgba.buffer !== it.data.buffer) transfer.push(img.rgba.buffer as ArrayBuffer);
       }
-      ctx.postMessage({ id, ok: true, images } satisfies AtlasResponse, transfer);
+      ctx.postMessage({ id, ok: true, images } satisfies AtlasResponse, mergeTransfer(transfer));
     } else {
       const data = await decodeTextureData(msg.tex, {
         compressed: msg.compressed,
         maxSize: msg.maxSize,
         ...msg.opts,
       });
-      ctx.postMessage({ id, ok: true, data } satisfies TexResponse, texTransferList(data));
+      ctx.postMessage({ id, ok: true, data } satisfies TexResponse, mergeTransfer(texTransferList(data)));
     }
   } catch (err) {
     const permanent = (err as { permanent?: boolean } | null)?.permanent === true;

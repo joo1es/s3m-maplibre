@@ -22,8 +22,10 @@
  *     永远共享，不逐帧镜像。
  *
  * 不支持的键：`edges`（棱线材质是图层级一份）、选中态（`selectColor` / `selectMode` /
- * `selectOpacity` / `selectEmissive` / `outline*` / `dimOthers`）、`shading`。
- * `shading` 不是 uniform 而是逐材质的 `uFlatShading`，在 `TileRegistry` 注册瓦片时处理。
+ * `selectOpacity` / `selectEmissive` / `outline*` / `dimOthers`）。
+ * `shading` 特殊处理：它不是「写一次就生效」的 uniform，而是逐材质由 `TileRegistry`
+ * 在注册瓦片时写入的 `uFlatShading`，所以这里只负责**分裂出数据集自己的一份对象**
+ * （见下方 `patch.shading` 处理），值由注册流程写入。
  */
 import * as THREE from 'three';
 import type { StyleUniforms } from '../core/types.js';
@@ -81,6 +83,16 @@ export function createDatasetUniforms(base: StyleUniforms, patch: Partial<S3MSty
     const v = patch[styleKey as keyof typeof COLOR_UNIFORMS];
     if (typeof v !== 'string' || v === '') continue;
     target[uniformKey] = { value: new THREE.Color(v) };
+  }
+
+  // `shading` 不是普通样式键：它落到**逐材质**的 `uFlatShading`，由 `TileRegistry`
+  // 在注册每块瓦片时写 `.value`。浅拷贝会让所有数据集共用同一个 `{ value }`，
+  // 于是「任一数据集配了 shading」就等于改掉了图层那份 —— 没写 shading 的数据集
+  // 跟着变、`StyleController.applyShading()` 的 `s3mDatasetShading` 跳过判断也失效。
+  // 所以只要数据集写了 shading，就必须分裂出自己的一份（取值口径与 TileRegistry 一致）。
+  const shading = patch.shading;
+  if (shading === 'smooth' || shading === 'flat') {
+    target.uFlatShading = { value: shading === 'smooth' ? 0 : 1 };
   }
 
   return out;

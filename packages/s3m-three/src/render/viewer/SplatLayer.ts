@@ -29,15 +29,20 @@ export class SplatLayer {
    * （见 `S3MViewer.renderFrame`）。所以这里自己由 `camera.position`（ENU 米）构造
    * `T(−camEnu)`，与旧口径逐位一致。
    *
-   * @param pointClouds 场景里的点云集合（含非泼溅的，按 `userData.isGaussianSplat` 过滤）
+   * @param collections 可能装着泼溅对象的集合（含非泼溅的，按 `userData.isGaussianSplat`
+   *   过滤）。传多个是因为泼溅有两种载体：`THREE.Points`（点云集合里）和
+   *   `InstancedMesh`（3DGS，`splatMeshes` 里）。以前只扫点云集合，实例化的泼溅
+   *   一次都没排过序。
    */
-  sort(camera: THREE.Camera | null, pointClouds: Iterable<THREE.Points>): void {
+  sort(camera: THREE.Camera | null, collections: readonly Iterable<THREE.Object3D>[]): void {
     if (!camera) return;
     const view = this._view.makeTranslation(-camera.position.x, -camera.position.y, -camera.position.z);
     if (this._sorted && this._lastView.equals(view)) return;
-    for (const pc of pointClouds) {
-      if (!(pc.userData as { isGaussianSplat?: boolean }).isGaussianSplat) continue;
-      sortSplatMesh(pc as unknown as THREE.Mesh, view);
+    for (const collection of collections) {
+      for (const pc of collection) {
+        if (!(pc.userData as { isGaussianSplat?: boolean }).isGaussianSplat) continue;
+        sortSplatMesh(pc as unknown as THREE.Mesh, view);
+      }
     }
     this._lastView.copy(view);
     this._sorted = true;

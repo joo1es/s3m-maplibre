@@ -198,6 +198,49 @@ describe('覆盖物底座 / 锚点重锚', () => {
     expect(seen).toEqual([false, true, false]);
   });
 
+
+  /**
+   * 根节点的 position 只在重锚时累加位移（pivot 里的 ENU 是按旧锚点算的）。
+   *
+   * 两处坑：
+   *   1. 连续两次重锚时用 `set` 覆盖，第二次会把第一次的位移丢掉（只跟了最后一段）；
+   *   2. `refresh()` 会按**当前**帧重算 pivot，但没清 root 上那份历史位移 ——
+   *      同一个位移被算两次，对象飞出去两倍距离。
+   */
+  test('连续两次重锚：位移要累加，不能只跟最后一段', () => {
+    const f = makeHost();
+    const layer = new OverlayLayer(f.host);
+    const obj = mesh();
+    layer.add({ object: obj, anchor: [0, 0, 0] });
+    layer.tick(0);
+
+    f.anchor.x = 10;
+    layer.tick(16);
+    f.anchor.x = 25;
+    layer.tick(32);
+
+    // 累计位移 = 25（两次各 10 与 15）
+    expect(layer.group.children[0]!.position.x).toBeCloseTo(-25, 6);
+  });
+
+  test('refresh 要读当前的 spec.anchor，不能沿用 add 时的副本', () => {
+    const f = makeHost();
+    const layer = new OverlayLayer(f.host);
+    const spec = { object: mesh(), anchor: [1000, 0, 0] as [number, number, number] };
+    const h = layer.add(spec);
+    layer.tick(0);
+    const before = spec.object.getWorldPosition(new THREE.Vector3());
+
+    // 使用者原地改 anchor 再 refresh：必须按新经纬度重摆
+    spec.anchor = [2000, 0, 0];
+    h.refresh();
+
+    const after = spec.object.getWorldPosition(new THREE.Vector3());
+    // ENU = lng × 1000：1000 → 2e6，旧实现沿用 add 时的副本，这里纹丝不动（仍是 1e6）
+    expect(before.x).toBeCloseTo(1e6, 3);
+    expect(after.x).toBeCloseTo(2e6, 3);
+  });
+
   test('无锚点（数据集未加载）时不崩，也不做补偿', () => {
     const f = makeHost();
     (f.host as { getAnchor: () => OverlayAnchorLike | null }).getAnchor = () => null;

@@ -67,11 +67,13 @@ test('减半用 2×2 盒式平均，不是取某一点', async () => {
   expect(Array.from(out.rgba ?? [])).toEqual([25, 50, 12, 255]);
 });
 
-test('奇数边长尽力减半（输出 ⌊w/2⌋ × ⌊h/2⌋），不会留下 0 尺寸', async () => {
+test('奇数边长 / 细长图（一侧 1 像素）也要减到 maxSize 内，不会留下 0 尺寸', async () => {
+  // 旧实现在一侧只剩 1 像素时就停手，细长图（如 4096×1）长边会远超 maxSize；
+  // 现在「只要有一边 ≥ 2 就继续减半」，1 像素那一侧保持 1，不会出 0
   const out = await decodeTextureData(rawTex(5, 3), { maxSize: 1 });
-  expect(out.width).toBe(2);
+  expect(out.width).toBe(1);
   expect(out.height).toBe(1);
-  expect(out.rgba?.byteLength).toBe(2 * 1 * 4);
+  expect(out.rgba?.byteLength).toBe(1 * 1 * 4);
 });
 
 test('压缩直传（blocks）不缩放：DXT 块不能重采样', async () => {

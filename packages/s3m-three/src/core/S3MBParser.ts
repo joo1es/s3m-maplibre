@@ -46,6 +46,12 @@ const CompressOption = {
 } as const;
 
 const AttrTypeSize: Record<number, number> = { 0: 4, 1: 4, 2: 8, 3: 2 };
+/**
+ * 属性扩展的 `type` → 元素类型。缺了这张表时一律按 f32 解：
+ * type=2（8 字节 double）会被当 4 字节读，type=3（u16）的步长按 4 算 ——
+ * 一进 `deinterleave` 就 `RangeError`（尾顶点越界），或者读串位。
+ */
+const AttrTypeDType: Record<number, 'f32' | 'f64' | 'u16'> = { 0: 'f32', 1: 'f32', 2: 'f64', 3: 'u16' };
 
 export type InflateFn = (data: Uint8Array) => Promise<Uint8Array> | Uint8Array;
 
@@ -119,12 +125,22 @@ export function parseGroupNode(r: BinaryReader, version: number): GroupNode {
 
 /* ------------------------------------------------------------ 顶点数据包 */
 
-function parseVertex(r: BinaryReader, vp: VertexPackage): void {
+/** 单块瓦片的顶点数上限：超过它只能是畸形长度字段（S3M1 那条路也用同一个量级） */
+const MAX_VERTICES = 8_000_000;
+
+/** @internal 仅供单测喂合成 buffer：畸形长度字段的上限校验 */
+export function parseVertex(r: BinaryReader, vp: VertexPackage): void {
   const count = r.u32();
   vp.verticesCount = count;
   if (count === 0) return;
   const dim = r.u16();
   r.u16(); // stride 字段不可信，官方也忽略它
+  // 畸形输入必须在这里拦住：`count = 0x3FFFFFFF` + `dim = 0` 时下面的 `bytes(0)` 合法，
+  // 但把 verticesCount 记成 43 亿，随后 `parseVertexColor` 会 `new Uint8Array(count*4)`
+  // —— 一次性 4.29 GB，页面直接 OOM 而不是报错。
+  if (count > MAX_VERTICES || dim < 1 || dim > 4) {
+    throw new Error(`[s3m] 顶点数据包异常：count=${count} dim=${dim}`);
+  }
   pushAttr(vp, 'position', r.bytes(count * dim * 4), dim, dim * 4);
 }
 
@@ -174,8 +190,10 @@ function parseTexCoord(r: BinaryReader, vp: VertexPackage): void {
  *   16    → 每实例一个 4x4 矩阵（另有 2/4 字节 per-instance 前缀，v3 与 v1/v2 不同）
  *   17/29 → 每实例一个矩阵 + 颜色
  * 其余情况按 dimension * count * 4 字节整体跳过。
+ *
+ * 导出**仅供单测**直接喂合成 buffer（不进 `index.ts`，不属于公共 API）。
  */
-function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number): void {
+export function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number): void {
   const count = r.u16();
   r.skip(2);
 
@@ -185,7 +203,10 @@ function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number):
 
     if (dim === 16) {
       r.offset -= 2; // 官方此处回退 2 字节，perInstance 前缀直接计入行长
-      const prefix = version === 3 ? 2 : 4;
+      // `version` 是 `Number(f32().toFixed(2))`，真实 v3 瓦片多为 **3.01 / 3.02**，
+      // 严格判等 `=== 3` 会错取 4 字节前缀 → 每实例多读 2 字节，`instanceBuffer`
+      // 整体错位 2 字节，后续流也跟着偏 `2 * instanceCount` 字节。
+      const prefix = version >= 3 ? 2 : 4;
       const rowLen = dim * 4 + prefix;
       const total = instanceCount * rowLen;
       const raw = r.bytes(total);
@@ -219,7 +240,8 @@ function parseInstanceInfo(r: BinaryReader, vp: VertexPackage, version: number):
 
 export { applyCustomAttributeSemantics } from './CustomAttributes.js';
 
-function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): VertexAttribute[] {
+/** @internal 仅供单测喂合成 buffer：属性扩展的 dtype 分派 */
+export function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): VertexAttribute[] {
   const n = r.u32();
   const attrs: VertexAttribute[] = [];
   for (let i = 0; i < n; i++) {
@@ -227,7 +249,8 @@ function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): VertexAtt
     const dim = r.u16();
     const type = r.u16();
     const size = AttrTypeSize[type] ?? 4;
-    attrs.push(pushAttr(vp, `custom${i}`, r.bytes(count * dim * size), dim, dim * size));
+    const dtype = AttrTypeDType[type] ?? 'f32';
+    attrs.push(pushAttr(vp, `custom${i}`, r.bytes(count * dim * size), dim, dim * size, 0, undefined, dtype));
   }
   return attrs;
 }
@@ -418,8 +441,10 @@ export async function parseSkeletonEntries(
         r.offset = entryEnd - OBB_V3_SIZE;
         obb = readV3BoundingBox(r);
         r.offset = entryEnd;
-      } else {
-        // 没有可用的 streamSize（S3MBLOCK 内层、或末条越界），只能按启发式读
+      } else if (r.offset + OBB_V3_SIZE <= r.view.byteLength) {
+        // 没有可用的 streamSize（S3MBLOCK 内层、或末条越界），只能按启发式读。
+        // 但必须先确认**整块 96 字节都在**：`BinaryReader` 越界会抛（这是有意的边界
+        // 防御），末条记录被截断时这里会直接把整块瓦片解析带崩，而不是「少一个 OBB」。
         obb = readV3BoundingBox(r);
       }
     }
@@ -469,22 +494,35 @@ function parseTextures(r: BinaryReader): Record<string, S3MTexture> {
     const code = r.string();
     r.align4(start);
 
+    // 循环必须严格限定在 `streamSize` 之内：`count` 是 u32 直读，数据错位时
+    // 可能是 4e9，继续读下去会把后面的段（骨架 / 几何）当成纹理头一路解析。
+    if (r.offset + 24 > end) {
+      dropped.push(`…记录被流尾截断（第 ${i}/${count} 条）`);
+      break;
+    }
+
     const level = r.u32();
     const width = r.u32();
     const height = r.u32();
     const compressType = r.u32();
     const dataSize = r.u32();
     const pixelFormat = r.u32();
-    // data 必须先读掉：流位置要走到下一条记录，校验放在后面
-    const data = r.bytesCopy(dataSize);
+    // 先**校验再拷贝**：旧实现无条件 `bytesCopy(dataSize)`，一个畸形长度就
+    // 直接 new 出 4GB 的 Uint8Array（页面 OOM，而不是干净地丢掉这条记录）。
+    if (dataSize < 0 || r.offset + dataSize > end) {
+      dropped.push(`${code || '?'} dataSize=${dataSize} 越过纹理流尾`);
+      break;
+    }
 
     // 宽高是 u32 直读、没有校验。数据错位时这里是 4e9 这种值，下游
     // new Uint8Array(w*h*4) 会抛 RangeError 把**整页**拖崩（且报错和真 OOM
     // 无法区分）。丢掉这一条，代价只是这块瓦片少一张贴图。
     if (!isSaneImageSize(width, height)) {
       dropped.push(`${code || '?'} ${describeImageSize(width, height)}`);
+      r.skip(dataSize); // 跳过数据，保持流位置正确（否则下一条从图中间开始）
       continue;
     }
+    const data = r.bytesCopy(dataSize);
 
     textures[code] = { code, level, width, height, compressType, pixelFormat, data };
   }
@@ -524,8 +562,10 @@ export function parsePickInfo(
   if (version >= 3) flags = r.u32();
   if ((flags & 1) !== 1) return null;
 
-  r.u32(); // streamSize
-  return parsePickInfoEntries(r, geoPackage, version);
+  const streamSize = r.u32();
+  // 段末偏移交给 entries：缺几何体时（v3 以前的记录布局无从判断）可以整段跳过，
+  // 而不是把后面的字节当成单体信息接着读
+  return parsePickInfoEntries(r, geoPackage, version, r.offset + streamSize);
 }
 
 /**
@@ -535,7 +575,9 @@ export function parsePickInfo(
 export function parsePickInfoEntries(
   r: BinaryReader,
   geoPackage: Record<string, GeoPackageEntry>,
-  version: number
+  version: number,
+  /** 段末偏移（含）；缺省 = 读到 Buffer 末尾。缺几何体时用它兜底跳过本段 */
+  endOffset?: number
 ): Record<string, unknown> {
   const count = r.u32();
   const result: Record<string, unknown> = {};
@@ -545,13 +587,42 @@ export function parsePickInfoEntries(
     const geo = geoPackage[geometryName];
     const selectCount = r.u32();
     const pickInfo: Record<number, PickEntry> = {};
-    if (!geo) continue;
+    if (!geo) {
+      // 这条几何体不在本瓦片里（跨块引用 / 导出缺件）。**必须把 selectCount 条记录
+      // 消费掉**，否则流指针停在半条记录上，后面所有几何体的 SMID → 批次号全串位
+      // （症状是点 A 楼选中 B 楼）。
+      //
+      // 每条记录的形状：`u32 id + u32 子项数`，然后每条子项：
+      //   · 非实例化：vertexOffset(u32) + vertexCount(u32)
+      //   · 实例化：  instanceId(u32)，version ≥ 3 时再跟一个 u32
+      // 两者在 v3 下都是 8 字节/条，可以直接按 2 个 u32 跳过；v3 以前的实例化布局
+      // 只有 4 字节/条，缺少几何体就无从判断，只能整段放弃（宁可少几条单体信息，
+      // 也不要把后面的数据当成单体解析）。
+      if (version >= 3) {
+        for (let j = 0; j < selectCount; j++) {
+          r.u32(); // id
+          const n = r.u32();
+          for (let k = 0; k < n; k++) {
+            r.u32();
+            r.u32();
+          }
+        }
+      } else {
+        r.offset = endOffset ?? r.offset + r.remaining;
+        return result;
+      }
+      continue;
+    }
 
     const vp = geo.vertexPackage;
     const instanced = vp.instanceIndex !== -1;
 
     if (!instanced) {
-      const batchIds = new Float32Array(vp.verticesCount || 0);
+      // 默认 **-1**（「没有绑到任何单体」），不能是 0：`Float32Array` 零初始化会把
+      // 所有没被任何单体覆盖的顶点都算成 0 号单体 —— 选中 / 改色 / 隐藏 0 号单体时
+      // 这些顶点会一起跟着变。着色器里 `batchVar >= 0.0` 才是「有单体」，
+      // 实例化路径（`instanceBatchIds`）与 `TileGeometry` 也一律填 -1。
+      const batchIds = new Float32Array(vp.verticesCount || 0).fill(-1);
       for (let j = 0; j < selectCount; j++) {
         const id = r.u32();
         const segCount = r.u32();

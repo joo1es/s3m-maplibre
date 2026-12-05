@@ -47,12 +47,19 @@ let decoderPromise: Promise<MeshoptDecoder> | null = null;
  */
 export function loadMeshoptDecoder(): Promise<MeshoptDecoder> {
   if (!decoderPromise) {
-    decoderPromise = import('../vendor/meshopt_decoder.module.js').then(async (mod) => {
-      const decoder = mod.default;
-      if (!decoder?.supported) throw new Error('[s3m] 当前环境不支持 WebAssembly，无法解码 MeshOpt 几何');
-      await decoder.ready;
-      return decoder;
-    });
+    decoderPromise = import('../vendor/meshopt_decoder.module.js')
+      .then(async (mod) => {
+        const decoder = mod.default;
+        if (!decoder?.supported) throw new Error('[s3m] 当前环境不支持 WebAssembly，无法解码 MeshOpt 几何');
+        await decoder.ready;
+        return decoder;
+      })
+      .catch((e) => {
+        // 失败必须清缓存：否则同一个 rejected Promise 会被后续每一块瓦片复用，
+        // 一次加载抖动之后整层永久报同一个错（只能刷新页面）。
+        decoderPromise = null;
+        throw e;
+      });
   }
   return decoderPromise;
 }
@@ -169,9 +176,14 @@ const SEMANTIC_NAME: Record<number, string> = {
 interface AttrSink {
   dtype: 'f32' | 'u8';
   components: number;
-  chunks: Array<Float32Array | Uint8Array>;
-  /** 已累计的标量个数（不是顶点数） */
-  length: number;
+  /**
+   * 每块的独立数据 + 这块在整份缓冲里的**顶点基数**。
+   *
+   * 不能只按「已累计长度」顺序写：多块是同一份几何的拆分，某块缺某个属性、
+   * 后面的块又有时，顺序写会把后块的数据覆到前块的顶点上（前块该是 0 的位置
+   * 被填了别的块的顶点）。按基数写才与索引偏移的口径一致。
+   */
+  chunks: Array<{ data: Float32Array | Uint8Array; base: number }>;
 }
 
 function pushSink(
@@ -180,14 +192,14 @@ function pushSink(
   dtype: 'f32' | 'u8',
   components: number,
   chunk: Float32Array | Uint8Array,
+  baseVertex: number,
 ): void {
   let sink = sinks.get(semantic);
   if (!sink) {
-    sink = { dtype, components, chunks: [], length: 0 };
+    sink = { dtype, components, chunks: [] };
     sinks.set(semantic, sink);
   }
-  sink.chunks.push(chunk);
-  sink.length += chunk.length;
+  sink.chunks.push({ data: chunk, base: baseVertex });
 }
 
 /**
@@ -201,10 +213,18 @@ function offsetIndices(packs: IndexPackage[], base: number): void {
   for (const pack of packs) {
     const buf = pack.indices;
     if (!buf || pack.indexCount <= 0 || buf.byteLength < pack.indexCount * 4) continue;
-    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    // **不能原地改**：未压缩索引那段是 `r.bytes(size * 4)`，也就是调用方那块
+    // ArrayBuffer 上的一个 subarray 视图。原地加基数会把宿主手里的源数据一起改掉 ——
+    // 同一份 buffer 被二次解析（或 worker 里 tile 与 geometry 两条路都读它）时，
+    // 索引已经是「加过基数」的值，再加一次就整体越界。
+    // 只在它确实是一块独立缓冲时才原地写，否则先拷一份。
+    const owned = buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength;
+    const view = owned ? buf : buf.slice();
+    const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
     for (let i = 0; i < pack.indexCount; i++) {
       dv.setUint32(i * 4, dv.getUint32(i * 4, true) + base, true);
     }
+    if (!owned) pack.indices = view;
   }
 }
 
@@ -342,18 +362,18 @@ export async function parseMeshOptGeometry(
           pos[i * 3 + 1] = minY + u16[i * 4 + 1] * vertScale;
           pos[i * 3 + 2] = minZ + u16[i * 4 + 2] * vertScale;
         }
-        pushSink(sinks, 'position', 'f32', 3, pos);
+        pushSink(sinks, 'position', 'f32', 3, pos, baseVertex);
       } else if (semantic === MeshOptSemantic.NORMAL) {
         const i16 = new Int16Array(out.buffer, out.byteOffset, vertexCount * 2);
         const nrm = new Float32Array(vertexCount * 3);
         for (let i = 0; i < vertexCount; i++) {
           octDecode(i16[i * 2] / 32767, i16[i * 2 + 1] / 32767, nrm, i * 3);
         }
-        pushSink(sinks, 'normal', 'f32', 3, nrm);
+        pushSink(sinks, 'normal', 'f32', 3, nrm, baseVertex);
       } else if (semantic === MeshOptSemantic.COLOR) {
-        pushSink(sinks, 'color', 'u8', 4, out);
+        pushSink(sinks, 'color', 'u8', 4, out, baseVertex);
       } else if (semantic === MeshOptSemantic.COLOR1) {
-        pushSink(sinks, 'color2', 'u8', 4, out);
+        pushSink(sinks, 'color2', 'u8', 4, out, baseVertex);
       } else if (semantic === MeshOptSemantic.TEXCOORD0 || semantic === MeshOptSemantic.TEXCOORD1) {
         const slot = semantic === MeshOptSemantic.TEXCOORD0 ? 0 : 1;
         const scale = texCoordScale[slot] ?? [0, 0];
@@ -370,11 +390,11 @@ export async function parseMeshOptGeometry(
             uv[i * 2 + 1] = offset[1] + u16[i * 2 + 1] * scale[1];
           }
         }
-        pushSink(sinks, slot === 0 ? 'uv' : 'uv2', 'f32', 2, uv);
+        pushSink(sinks, slot === 0 ? 'uv' : 'uv2', 'f32', 2, uv, baseVertex);
       } else if (CUSTOM_SEMANTICS.has(semantic)) {
         // 自定义属性流 / 高斯泼溅的逐点参数：原样保留解码结果（每点 stride 字节），
         // 语义由 vp.customVertexAttribute 的名字→槽位映射给出。
-        pushSink(sinks, SEMANTIC_NAME[semantic]!, 'u8', stride, out);
+        pushSink(sinks, SEMANTIC_NAME[semantic]!, 'u8', stride, out, baseVertex);
       }
     }
 
@@ -402,15 +422,16 @@ export async function parseMeshOptGeometry(
   // 留下原始流清单：诊断用，也是接自定义属性 / 高斯泼溅属性的入口
   vp.meshOptInfo = info;
 
-  // 跨块拼接：属性流长度按理各块一致，缺块时补 0，宁可少一块颜色也不整块不可见
+  // 跨块拼接：按各块的**顶点基数**写入，缺属性的块留 0。
+  // 顺序累加（off += chunk.length）在「前块缺某属性、后块有」时会把后块数据
+  // 覆写到前块顶点上；块间 stride 不同时还会直接越界抛 RangeError。
   for (const [semantic, sink] of sinks) {
-    const out = sink.dtype === 'f32'
-      ? new Float32Array(baseVertex * sink.components)
-      : new Uint8Array(baseVertex * sink.components);
-    let off = 0;
-    for (const chunk of sink.chunks) {
-      out.set(chunk, off);
-      off += chunk.length;
+    const size = baseVertex * sink.components;
+    const out = sink.dtype === 'f32' ? new Float32Array(size) : new Uint8Array(size);
+    for (const { data, base } of sink.chunks) {
+      const off = base * sink.components;
+      const end = Math.min(out.length, off + data.length);
+      if (end > off) out.set(data.subarray(0, end - off) as never, off);
     }
     vp.vertexAttributes.push(makeAttribute(semantic, sink.dtype, out, sink.components));
   }
@@ -431,6 +452,9 @@ export async function parseMeshOptGeometry(
  * 与标准骨架相比只多了一个 `compressedSize`，其余字段顺序一致；
  * primitiveType = 13 时索引未压缩，直接是 uint32 数组。
  */
+/** 单个索引包的索引数上限（畸形字段兜底，真实瓦片远小于它） */
+const MAX_INDEX_COUNT = 16_777_216;
+
 export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexPackage[]> {
   const decoder = await loadMeshoptDecoder();
   const count = r.i32();
@@ -438,7 +462,6 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
 
   for (let i = 0; i < count; i++) {
     const indexCount = r.i32();
-    if (indexCount < 1) continue;
 
     const declaredIndexType = r.u8();
     const useIndex = r.u8();
@@ -446,6 +469,11 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
     r.skip(1);
 
     const size = r.i32();
+    // 索引数上限：`new Uint8Array(indexCount * 4)` 之前必须拦住，否则畸形字段
+    // 直接要 8.5 GB。真实瓦片远小于这个量级。
+    if (indexCount > MAX_INDEX_COUNT) {
+      throw new Error(`[s3m] MeshOpt 索引数异常：indexCount=${indexCount}`);
+    }
     let indices: Uint8Array;
 
     if (primitiveType === UNCOMPRESSED_INDEX) {
@@ -455,12 +483,17 @@ export async function parseMeshOptIndexPackages(r: BinaryReader): Promise<IndexP
       const src = r.bytes(size);
       r.align4();
       // meshopt 永远解成 uint32
-      indices = new Uint8Array(indexCount * 4);
-      decoder.decodeIndexBuffer(indices, indexCount, 4, src);
+      indices = new Uint8Array(Math.max(0, indexCount) * 4);
+      if (indexCount > 0) decoder.decodeIndexBuffer(indices, indexCount, 4, src);
     }
 
     const passNames = r.strings(r.i32());
     r.align4();
+
+    // indexCount === 0 的包也要把上面这些字节读完（包头 + payload + passNames），
+    // 只是不产出包。以前在读完 indexCount 就 `continue`，后面的字节被当成下一个包的
+    // 包头，整条流从此错位。
+    if (indexCount < 1) continue;
 
     // MeshOpt 包里的 indexType 字段不可信（实测恒为 0，而数据是 4 字节/索引）。
     // 以实际字节宽度为准写回 indexType，否则下游会按 uint16 读，索引值全错。

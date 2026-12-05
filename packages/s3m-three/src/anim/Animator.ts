@@ -61,6 +61,24 @@ export interface TransitionOptions {
 
 const EPS = 1e-4;
 const MIN_DURATION_RATIO = 0.15;
+/**
+ * 弹簧硬上限（秒）。
+ *
+ * `damping = 0` 的弹簧是**永不收敛**的（无阻尼振荡），`advance()` 永远判不出 done，
+ * 宿主就会一直重绘。给个上限：到点直接落终值。正常弹簧（阻尼 10~30）远在此之前就收敛了。
+ */
+const MAX_SPRING_SECONDS = 10;
+
+/**
+ * 把时长 / 延迟规范成「有限且非负」。
+ *
+ * `Math.max(0, NaN)` 是 `NaN`，会一路渗进插值，把 `NaN` 写进通道（画面直接消失）。
+ * 非有限值一律当 0 处理。
+ */
+function finiteNonNeg(v: number | undefined | null, fallback = 0): number {
+  if (v === undefined || v === null) return fallback;
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -113,8 +131,8 @@ class TweenTrack extends Track {
     if (from) this._from.set(from.subarray(0, this.dim));
     else this.channel.read(this._from);
     this._start = now;
-    this._delay = Math.max(0, opts.delay ?? 0);
-    this._duration = Math.max(0, opts.duration ?? 0);
+    this._delay = finiteNonNeg(opts.delay);
+    this._duration = finiteNonNeg(opts.duration);
     this._ease = opts.easing ? easing(opts.easing) : easing('linear');
     this._retarget = opts.retarget ?? 'proportional';
     this._span = maxDist(this._from, this.to, this.dim);
@@ -123,6 +141,14 @@ class TweenTrack extends Track {
 
   advance(now: number): void {
     const elapsed = now - this._start - this._delay;
+    if (elapsed < 0) {
+      // 延迟未到：停在起点。
+      // ⚠️ 不能因为 `duration <= 0` 就直接判 t = 1 —— 那样 `delay` 被完全忽略，
+      // 一调用就跳到终值（原先的 bug）。
+      for (let i = 0; i < this.dim; i++) this._cur[i] = this._from[i];
+      this.channel.write(this._cur);
+      return;
+    }
     const t = this._duration <= 0 ? 1 : clamp01(elapsed / this._duration);
     const k = this._ease(t);
     for (let i = 0; i < this.dim; i++) {
@@ -137,7 +163,7 @@ class TweenTrack extends Track {
     this.channel.read(this._from);
     this.to.set(to.subarray(0, this.dim));
 
-    const base = Math.max(0, opts.duration ?? this._duration);
+    const base = finiteNonNeg(opts.duration, this._duration);
     let duration = base;
     if ((opts.retarget ?? this._retarget) !== 'fixed' && this._span > EPS) {
       const remain = maxDist(this._from, this.to, this.dim);
@@ -145,7 +171,7 @@ class TweenTrack extends Track {
     }
 
     this._start = now;
-    this._delay = Math.max(0, opts.delay ?? 0);
+    this._delay = finiteNonNeg(opts.delay);
     this._duration = duration;
     this._ease = opts.easing ? easing(opts.easing) : this._ease;
     this._span = maxDist(this._from, this.to, this.dim);
@@ -167,9 +193,7 @@ class SpringTrack extends Track {
 
   start(now: number, opts: TransitionOptions, from?: Float32Array): void {
     const sp = opts.spring ?? { stiffness: 120, damping: 14 };
-    this._k = Math.max(1e-3, sp.stiffness);
-    this._c = Math.max(0, sp.damping);
-    this._eps = sp.epsilon ?? 1e-3;
+    this._applySpring(sp);
 
     if (from) this._x0.set(from.subarray(0, this.dim));
     else this.channel.read(this._x0);
@@ -178,10 +202,24 @@ class SpringTrack extends Track {
     this.done = false;
   }
 
+  /** 弹簧参数净化：NaN / 非正刚度 / 负阻尼都会让解析解失去意义 */
+  private _applySpring(sp: SpringSpec): void {
+    this._k = Number.isFinite(sp.stiffness) && sp.stiffness > 0 ? sp.stiffness : 120;
+    this._c = Number.isFinite(sp.damping) && sp.damping >= 0 ? sp.damping : 14;
+    const eps = sp.epsilon;
+    this._eps = eps !== undefined && Number.isFinite(eps) && eps > 0 ? eps : 1e-3;
+  }
+
   advance(now: number): void {
     const t = Math.max(0, (now - this._start) / 1000);
+    // damping = 0 永不收敛：到硬上限直接落终值，否则宿主会被拖着一直重绘
+    const forceSettle = t >= MAX_SPRING_SECONDS;
     let settled = true;
     for (let i = 0; i < this.dim; i++) {
+      if (forceSettle) {
+        this._cur[i] = this.to[i];
+        continue;
+      }
       const { x, v } = springAt(this._x0[i] - this.to[i], this._v0[i], this._k, this._c, t);
       this._cur[i] = this.to[i] + x;
       if (Math.abs(x) > this._eps || Math.abs(v) > this._eps) settled = false;
@@ -195,20 +233,19 @@ class SpringTrack extends Track {
   }
 
   retarget(to: Float32Array, now: number, opts: TransitionOptions): void {
-    // 把当前位置与速度搬成新的初始条件：速度不清零，所以不会顿一下
+    // 顺序很关键：必须先用「**旧**目标 + **旧**刚度阻尼」把当前速度算出来，
+    // 再换参数、换目标。反过来的话继承速度完全算错（审计 #7）。
     this.channel.read(this._cur);
-    const sp = opts.spring;
-    if (sp) {
-      this._k = Math.max(1e-3, sp.stiffness);
-      this._c = Math.max(0, sp.damping);
-      this._eps = sp.epsilon ?? this._eps;
-    }
     const t = Math.max(0, (now - this._start) / 1000);
     for (let i = 0; i < this.dim; i++) {
-      const s = springAt(this._x0[i] - this.to[i], this._v0[i], this._k, this._c, t);
-      this._x0[i] = this._cur[i] - to[i];
-      this._v0[i] = s.v;
+      this._v0[i] = springAt(this._x0[i] - this.to[i], this._v0[i], this._k, this._c, t).v;
     }
+
+    if (opts.spring) this._applySpring(opts.spring);
+
+    // `_x0` 存的是**绝对位置**（advance 里才减 `to`）。这里若写成相对位移，
+    // 下一帧会算成 `_cur - to - to`，动画值凭空瞬移一个 `-to`（审计 #7）。
+    for (let i = 0; i < this.dim; i++) this._x0[i] = this._cur[i];
     this.to.set(to.subarray(0, this.dim));
     this._start = now;
     this.done = false;
@@ -258,6 +295,16 @@ export class Animator {
   /** 上一帧因超预算被跳过的通道数（调试 / 降级判断用） */
   private _skipped = 0;
   /**
+   * 轮转调度用的稳定顺序表 + 游标。
+   *
+   * 预算超限时不能每帧都从 Map 头部重新遍历：那样排在队尾的轨道永远轮不到
+   * （推进按绝对时间算，但一次都没被 advance 就永远不 done，动画卡在半路）。
+   * 记下「上次停在哪」下一帧接着走，才不会饿死。
+   */
+  private readonly _order: Track[] = [];
+  private _orderDirty = true;
+  private _cursor = 0;
+  /**
    * 有动画启动时的回调。
    *
    * 宿主渲染是**按需驱动**的：MapLibre 空闲时不渲染，只有 triggerRepaint 才画，
@@ -299,6 +346,7 @@ export class Animator {
   unregister(key: string): void {
     this._channels.delete(key);
     this._tracks.delete(key);
+    this._orderDirty = true;
   }
 
   /** 按前缀批量注销通道（场景清空时回收瓦片淡入这类「用完即弃」的通道） */
@@ -307,6 +355,7 @@ export class Animator {
       if (key.startsWith(prefix)) {
         this._channels.delete(key);
         this._tracks.delete(key);
+        this._orderDirty = true;
       }
     }
   }
@@ -339,11 +388,13 @@ export class Animator {
     }
 
     const isSpring = !!opts.spring;
-    const duration = Math.max(0, opts.duration ?? 0);
+    const duration = finiteNonNeg(opts.duration);
+    const delay = finiteNonNeg(opts.delay);
 
-    // 无时长、无弹簧 → 立即写，不建 track（保持旧行为）
-    if (!isSpring && duration <= 0 && !opts.delay) {
+    // 无时长、无弹簧、无延迟 → 立即写，不建 track（保持旧行为）
+    if (!isSpring && duration <= 0 && delay <= 0) {
       this._tracks.delete(key);
+      this._orderDirty = true;
       channel.write(to);
       // 值变了就得重画，否则按需驱动的宿主看不到
       this.onActive?.();
@@ -351,10 +402,11 @@ export class Animator {
       return;
     }
 
-    const now = Math.max(this._now(), this._lastTick);
+    const now = this._resolveNow();
     let track = this._tracks.get(key);
     if (track && (track instanceof SpringTrack) !== isSpring) {
       this._tracks.delete(key);
+      this._orderDirty = true;
       track = undefined;
     }
 
@@ -366,17 +418,19 @@ export class Animator {
       created.onComplete = opts.onComplete;
       created.start(now, opts);
       this._tracks.set(key, created);
+      this._orderDirty = true;
       return;
     }
 
-    track.to.set(to.subarray(0, channel.dim));
+    // ⚠️ 不要在这里提前写 `track.to`：retarget 要拿**旧目标**算继承速度 / 剩余距离，
+    // 提前覆写会让弹簧重定向瞬间跳变（审计 #7）。两种 track 都在 retarget 内部自己写 `to`。
     track.onComplete = opts.onComplete;
     track.retarget(to, now, opts);
   }
 
-  /** 停在当前值：不写终值、不回弹 */
+  /** 停下当前值：不写终值、不回弹 */
   cancel(key: string): void {
-    this._tracks.delete(key);
+    if (this._tracks.delete(key)) this._orderDirty = true;
   }
 
   /** 直接跳到终值并结束 */
@@ -384,6 +438,7 @@ export class Animator {
     const track = this._tracks.get(key);
     if (!track) return;
     this._tracks.delete(key);
+    this._orderDirty = true;
     track.channel.write(track.to);
     this.onActive?.();
     track.onComplete?.();
@@ -392,6 +447,20 @@ export class Animator {
   /** 取消全部通道（切换数据集 / 卸载时用） */
   clear(): void {
     this._tracks.clear();
+    this._orderDirty = true;
+    this._cursor = 0;
+  }
+
+  /**
+   * 取「本帧时间」：非有限值一律不采纳。
+   *
+   * `Math.max(a, NaN)` 是 `NaN` —— 一旦 `_lastTick` 被污染，之后所有新动画的起点
+   * 都是 NaN，且永远恢复不了（`_lastTick` 只增不减）。
+   */
+  private _resolveNow(): number {
+    const n = this._now();
+    if (Number.isFinite(n)) return Math.max(n, this._lastTick);
+    return Number.isFinite(this._lastTick) ? this._lastTick : 0;
   }
 
   /**
@@ -401,6 +470,13 @@ export class Animator {
    * @returns 是否还有活跃动画（宿主据此决定要不要继续重绘）
    */
   tick(now: number = this._now()): boolean {
+    if (!Number.isFinite(now)) {
+      // 传入 NaN（宿主时间戳异常 / 未初始化）不能写进 _lastTick，否则永久污染
+      const fallback = this._now();
+      if (!Number.isFinite(fallback)) return this._tracks.size > 0;
+      now = fallback;
+    }
+
     if (this._tracks.size === 0) {
       this._lastTick = Math.max(this._lastTick, now);
       return false;
@@ -410,17 +486,37 @@ export class Animator {
     const startedAt = performance.now();
     let advanced = 0;
 
-    for (const track of this._tracks.values()) {
+    if (this._orderDirty) {
+      this._order.length = 0;
+      for (const tr of this._tracks.values()) this._order.push(tr);
+      this._orderDirty = false;
+      if (this._cursor >= this._order.length) this._cursor = 0;
+    }
+
+    const order = this._order;
+    const total = order.length;
+    for (let n = 0; n < total; n++) {
+      const idx = (this._cursor + n) % total;
+      const track = order[idx]!;
+      // 顺序表可能滞后于 _tracks（回调里新增 / 移除）：以 _tracks 为准
+      if (this._tracks.get(track.key) !== track) continue;
       track.advance(now);
       advanced++;
       if (track.done) this._finished.push(track);
       // 预算用完：剩下的留到下一帧（推进按绝对时间算，跳一帧不丢状态）
-      if (performance.now() - startedAt >= this._budgetMs) break;
+      if (performance.now() - startedAt >= this._budgetMs) {
+        // 记住停在哪：下一帧接着往后走，队尾才不会被饿死
+        this._cursor = (idx + 1) % total;
+        break;
+      }
     }
 
     if (this._finished.length > 0) {
       for (const track of this._finished) {
-        if (this._tracks.get(track.key) === track) this._tracks.delete(track.key);
+        if (this._tracks.get(track.key) === track) {
+          this._tracks.delete(track.key);
+          this._orderDirty = true;
+        }
       }
       // 回调里可能再起新动画，所以先摘出来再执行
       const list = this._finished.splice(0, this._finished.length);

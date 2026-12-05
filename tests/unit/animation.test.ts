@@ -483,17 +483,26 @@ describe('6. 单体平移动画', () => {
     expect(end?.[0]).toBeCloseTo(10, 5);
   });
 
-  test('平移中的网格清掉包围球可信标记，归零后恢复', () => {
+  test('平移中的网格清掉包围球可信标记；单 SMID 归零不恢复（同网格还有别的移动单体）', () => {
     const v = makeViewer();
     const mesh = registerMesh(v, 602);
+    // 同一块网格里再合批一个单体：602 归零不代表整块网格都回到原位
+    (mesh.userData.geoRef.pickInfo as Record<number, unknown>)[603] = { batchId: 1 };
+    (v as unknown as { _indexMeshSmids: (m: THREE.Mesh) => void })._indexMeshSmids(mesh);
 
     v.moveFeature(602, [200, 0, 0], { duration: 100 });
     stepTo(v, 100);
     expect(mesh.userData.sphereTrusted).toBe(false);
 
-    v.moveFeature(602, [0, 0, 0], { duration: 100 });
+    // 603 还在 500m 外
+    v.moveFeature(603, [500, 0, 0], { duration: 100 });
     stepTo(v, 200);
-    expect(mesh.userData.sphereTrusted).toBe(true);
+    // 602 回到原位
+    v.moveFeature(602, [0, 0, 0], { duration: 100 });
+    stepTo(v, 300);
+    // ⚠️ 不能恢复成 true：包围球是整块网格的原始位置，603 还在别处，
+    // 恢复后拾取粗筛会把 603 误剔（点不中）。几何重建时 GeometryBuilder 才重新置 true。
+    expect(mesh.userData.sphereTrusted).toBe(false);
   });
 
   test('getFeatureBounds 反映平移后的位置', () => {

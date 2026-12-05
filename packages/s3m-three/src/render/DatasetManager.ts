@@ -335,7 +335,15 @@ export class DatasetManager {
     maxMemory: number = Infinity
   ): Promise<S3MDatasetEntry> {
     const existing = this.datasets.get(ds.id);
-    if (existing) return existing;
+    if (existing) {
+      // registerDataset() 会先占坑（tileset = null 的空壳）；这里不能直接返回，
+      // 否则同 ID 的 addDataset 永远不会真正加载。空壳就让位给真正的加载流程
+      if (!existing.tileset) {
+        this.datasets.delete(ds.id);
+      } else {
+        return existing;
+      }
+    }
 
     const entry = this._createEntry(ds, uniforms as StyleUniforms);
     const root = entry.root;
@@ -393,6 +401,16 @@ export class DatasetManager {
     } catch (e) {
       entry.error = e;
       callbacks.onError(e);
+      return entry;
+    }
+
+    // `init()` 是异步的（拉 .scp → 解析 → 可能已经加载了根瓦片）。等它回来时数据集
+    // 可能已经被 removeDataset / clearDatasets / 图层卸载拿走了：此时 entry 已从表里
+    // 摘掉、root 已从场景移除、tileset 也已 dispose。继续往下走会往死 entry 写锚点、
+    // 对着已销毁的 tileset 算 align、甚至给使用者回调 onReady（表现是「删掉的数据集
+    // 又冒出来一个 ready」）。发现被拿走了就自己收尾，不再碰任何共享状态。
+    if (this.datasets.get(ds.id) !== entry) {
+      tileset.dispose();
       return entry;
     }
 

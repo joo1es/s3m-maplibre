@@ -56,6 +56,22 @@ export function hasPendingBandedUploads(): boolean {
   return pending.size > 0;
 }
 
+/**
+ * 放弃指定纹理的分带上传（colorPipeline / colorSpace 切换时调用）。
+ *
+ * 分带自己 texImage2D 分配存储时按当时的 colorSpace 选了 internalFormat
+ * （SRGB8_ALPHA8 / RGBA8）。切换管线后 three 会按新格式重传，若旧的 pending
+ * 记录还在，下一帧的 texSubImage2D 就会写进已经按新格式重建的纹理，颜色直接错。
+ * 这里把记录摘掉并 needsUpdate，让 three 走完整上传。
+ */
+export function abandonBandedUploads(textures: Iterable<THREE.Texture>): void {
+  for (const tex of textures) {
+    if (!pending.delete(tex as THREE.DataTexture)) continue;
+    (tex as unknown as { __s3mBandedOwner?: THREE.WebGLRenderer }).__s3mBandedOwner = undefined;
+    tex.needsUpdate = true;
+  }
+}
+
 /** 这张纹理是否还在分带队列里（诊断 / 测试用） */
 export function isBandedUploadPending(tex: THREE.Texture): boolean {
   return pending.has(tex as THREE.DataTexture);
@@ -231,6 +247,10 @@ export function pumpBandedUploads(
       pending.delete(rec.tex);
       continue;
     }
+    // 剩余预算连一行都放不下时，本帧到此为止。原先仍会继续给后面每张纹理做
+    // texImage2D 分配（占住显存），却在下一帧才传像素 —— 预算成了摆设。
+    const rowBytes = img.width * 4;
+    if (rowBytes <= 0 || budgetBytes - used < rowBytes) break;
     const props = renderer.properties.get(rec.tex) as TextureProps;
     // 已被别的渲染上下文初始化过 → 放弃分带，交回 three（整张上传），行为与改动前一致
     const owner = (rec.tex as unknown as { __s3mBandedOwner?: THREE.WebGLRenderer }).__s3mBandedOwner;

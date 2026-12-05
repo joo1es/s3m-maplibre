@@ -40,7 +40,7 @@ import { EdgeDecorator } from './viewer/EdgeDecorator.js';
 import { PickService } from './viewer/PickService.js';
 import { SelectionDecorator } from './viewer/SelectionDecorator.js';
 import { AnalysisService } from './viewer/AnalysisService.js';
-import { OPACITY_EPS, styledMaterialOf } from './viewer/materialHelpers.js';
+import { OPACITY_EPS, isPointCloudObject, styledMaterialOf } from './viewer/materialHelpers.js';
 import { TilePlacement } from './viewer/TilePlacement.js';
 import { PathFollow } from './viewer/PathFollow.js';
 import { TileRegistry } from './viewer/TileRegistry.js';
@@ -257,6 +257,9 @@ export class S3MViewer {
   private _colorPipeline: ColorPipeline | undefined;
   /** fade-through 编排的代次：中途再切一次，旧编排作废（与 setMode 同一套） */
   private _pipelineGen = 0;
+  /** 在途过渡的结清回调：新调用 / unmount 时调用，保证旧 Promise 一定 resolve */
+  private _settleModeTransition: (() => void) | null = null;
+  private _settlePipelineTransition: (() => void) | null = null;
   /** 空间分析（量算 / 通视 / 裁剪 / 天际线 / 可视域），见 viewer/AnalysisService.ts */
   private readonly _analysis: AnalysisService;
   /** 单体样式、专题着色与状态纹理管理器 */
@@ -307,6 +310,16 @@ export class S3MViewer {
 
   /** 点云对象集合：透明度动画时只刷它们，避免每帧遍历全部 pickables */
   private readonly _pointClouds = new Set<THREE.Points>();
+  /**
+   * 3DGS 泼溅对象（`InstancedMesh`）。
+   *
+   * 单独一份集合，**不能**塞进 `_pointClouds`：那个集合的语义是 `THREE.Points`
+   * （样式 / 拾取 / 卸载都按 `isPoints` 判），而泼溅是 `InstancedMesh`，
+   * `isPointCloudObject()` 返回 false —— 以前它一个集合都进不去，于是
+   * `SplatLayer.sort()` 永远遍历空集，泼溅从来就没排过序（移动中 alpha 混合顺序错，
+   * 画面是彩色噪点）。
+   */
+  private readonly _splatMeshes = new Set<THREE.Object3D>();
   /** 泼溅排序调度（见 viewer/SplatLayer.ts） */
   private readonly _splats = new SplatLayer();
   /** 当前材质是否处于 transparent 状态，用来避免逐帧重复切换 program */
@@ -596,6 +609,7 @@ export class S3MViewer {
       placement: this._placement,
       featureStyles: this._featureStyleManager,
       pointClouds: this._pointClouds,
+      splatMeshes: this._splatMeshes,
       smidMeshes: this._smidMeshes,
       style: this.style,
       opacityTransparent: () => this._opacityTransparent,
@@ -605,6 +619,8 @@ export class S3MViewer {
       applyPointCloudStyle: (pc, selected) => this._styles.applyPointCloudStyle(pc, selected),
       indexMeshSmids: (mesh) => this._indexMeshSmids(mesh),
       unindexMeshSmids: (mesh) => this._unindexMeshSmids(mesh),
+      // 读 `this.picker` 而不是闭包捕获实例：换上下文时 Picker 会整个换掉
+      releasePickMaterial: (mesh) => this.picker?.releasePickMaterial(mesh),
       requestRepaint: repaint,
       interacting: () => this._interacting,
       calmWhileInteracting: () => this._calmWhileInteracting,
@@ -638,9 +654,18 @@ export class S3MViewer {
     const s3tc = !!gl.getExtension('WEBGL_compressed_texture_s3tc');
     const s3tcSrgb = !!gl.getExtension('WEBGL_compressed_texture_s3tc_srgb');
     setCompressedTexturesSupported(s3tc && s3tcSrgb);
+    // GPU 路径纹理是 FloatType + LinearFilter：缺 OES_texture_float_linear 时采样不完整，
+    // 路径动画会整条消失 —— 探测到就退回最近邻（轨迹变折线，但画得出来）
+    this.gpuPathManager.setLinearFilterSupported(!!gl.getExtension('OES_texture_float_linear'));
   }
 
   mount(canvas: HTMLCanvasElement, gl: WebGLRenderingContext | WebGL2RenderingContext): void {
+    // 重复 mount（挂了两次 canvas / 换容器）：旧 renderer 的 GL 资源没人管就是泄漏，
+    // 先按 unmount 的路径清掉，再走全新挂载
+    if (this.renderer) {
+      this.unmount();
+      (this._datasetQueue as unknown as unknown[]).length = 0;
+    }
     this.canvas = canvas;
 
     this.renderer = this._createRenderer(canvas, gl);
@@ -699,6 +724,9 @@ export class S3MViewer {
     this.picker = new Picker(this.renderer);
     // GPU 描边的 RT / 材质绑定在旧上下文上，整体丢弃，下一帧按需重建
     this._edges.disposeGpuEdge();
+    // 环境贴图的 PMREM 结果只活在 GPU 上（没有 CPU 副本），换了 renderer 就永久丢失 ——
+    // 不重建的话 `scene.environment` 是一张空纹理，金属度一高整片发黑。
+    this._lights.restoreContext();
     // 共享 uniform / 材质引用不变，three 重新编译着色器时会自然接管；
     // 这里只确保下一帧尽快驱动一次渲染。
     this._requestRepaint();
@@ -723,9 +751,21 @@ export class S3MViewer {
     // 覆盖物只摘不 dispose：几何与材质是使用者造的，只有他知道要不要复用
     this.overlay.dispose();
     this.scene?.clear();
+    // 拾取表 / 相机也一起清：scene 已清空，残留的 pickables 指向死网格，
+    // 重新 mount 后用旧 id 查会拿到已释放的几何体
+    this._picks.clear();
+    this.camera = null;
+    this.scene = null;
     this._sel.reset();
     this._smidMeshes.clear();
     this._heights.clear();
+    // 在途的 setMode / setColorPipeline 过渡随卸载一起作废并结清：
+    // animator.clear() 之后 onComplete 永不会来，调用方 await 的 Promise 会永久挂起。
+    this._modeGen++;
+    this._pipelineGen++;
+    this._settlePipelineTransition?.();
+    this._settleModeTransition = null;
+    this._settlePipelineTransition = null;
     // 场景已经清空，还挂着的动画通道（瓦片淡入 / 单体位移）不能再对着死对象写
     this.animator.clear();
     this.animator.unregisterPrefix('tile.');
@@ -900,8 +940,11 @@ export class S3MViewer {
       h = heightOffset ?? 0;
     }
     this._datasetManager.setDatasetHeight(id, h, this.geo);
-    this._syncGroundHeight();
+    // 不用重摆瓦片：`computeTilePlacement` 的本地 z 只与几何高度有关，`heightOffset`
+    // 会在 `altitude` 与 `datasetOffset[2]` 之间抵消（见 `tilePlacement.ts`），
+    // 抬升全部由 `entry.root.position.z` 承担。
     this._heights.refreshAll();
+    this._syncGroundHeight();
     this._requestRepaint();
   }
 
@@ -933,6 +976,7 @@ export class S3MViewer {
       a = align ?? 'origin';
     }
     this._datasetManager.setDatasetAlign(id, a, this.geo);
+    // align 基准改的是 `heightOffset`，同上：本地 z 与它无关，只有 root 的位移变
     this._heights.refreshAll();
     this._requestRepaint();
   }
@@ -1045,8 +1089,10 @@ export class S3MViewer {
         ? targetStyles
         : new Map(Object.entries(targetStyles).map(([k, v]) => [Number(k), v]));
 
-    const meshes = this.getAllMeshes();
-    this._featureStyleManager.prepareCrossFade(targetMap, meshes);
+    // prepare 与 commit 之间可能隔着几百毫秒的动画：期间瓦片会加载/淘汰，
+    // 拿 prepare 时的网格快照去 commit 会写到已卸载的旧材质上，新瓦片永远拿不到目标态。
+    const prepareMeshes = this.getAllMeshes();
+    this._featureStyleManager.prepareCrossFade(targetMap, prepareMeshes);
 
     const key = 'batch.mix';
     if (!this.animator.has(key)) {
@@ -1069,7 +1115,7 @@ export class S3MViewer {
     if (!wantAnim) {
       if (this.animator.has(key)) this.animator.cancel(key);
       if (this.uniforms.uBatchMix) this.uniforms.uBatchMix.value = 0;
-      this._featureStyleManager.commitCrossFade(targetMap, meshes);
+      this._featureStyleManager.commitCrossFade(targetMap, this.getAllMeshes());
       this.triggerRepaint();
       transition?.onComplete?.();
       return;
@@ -1080,7 +1126,8 @@ export class S3MViewer {
       ...transition,
       onComplete: () => {
         if (this.uniforms.uBatchMix) this.uniforms.uBatchMix.value = 0;
-        this._featureStyleManager.commitCrossFade(targetMap, meshes);
+        // 提交时重新取网格集合：prepare 期间的快照可能已卸载
+        this._featureStyleManager.commitCrossFade(targetMap, this.getAllMeshes());
         this.triggerRepaint();
         transition?.onComplete?.();
       },
@@ -1219,19 +1266,27 @@ export class S3MViewer {
     duration: number,
     dim: number,
     isCurrent: () => boolean,
-    apply: () => void
+    apply: () => void,
+    registerSettle?: (fn: () => void) => void
   ): Promise<void> {
     return new Promise<void>((resolve) => {
+      let settled = false;
+      const settle = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      registerSettle?.(settle);
       this.animator.to('style.fade', dim, {
         duration,
         easing: 'easeInOutQuad',
         onComplete: () => {
-          if (!isCurrent()) { resolve(); return; }
+          if (!isCurrent()) { settle(); return; }
           apply();
           this.animator.to('style.fade', 1, {
             duration,
             easing: 'easeInOutQuad',
-            onComplete: resolve,
+            onComplete: settle,
           });
         },
       });
@@ -1243,15 +1298,26 @@ export class S3MViewer {
    * `uMode` 是 int 无法插值，走「压暗 → 换 → 亮回来」在同一帧回调完成切换。
    */
   setMode(mode: StyleMode, opts: { duration?: number; dim?: number } = {}): Promise<void> {
-    if (this.style.mode === mode) return Promise.resolve();
+    if (this.style.mode === mode) {
+      // 目标与当前一致也要作废/结清在途过渡：否则旧的 onComplete 仍会再次 apply。
+      this._modeGen++;
+        this._settleModeTransition = null;
+      if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+      return Promise.resolve();
+    }
     const d = Math.max(0, opts.duration ?? 300);
     if (d <= 0) {
       this.setStyle({ mode });
       return Promise.resolve();
     }
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
+    // 先作废并结清上一次过渡：切回原模式时也要取消在途编排，否则旧的 onComplete
+    // 会在新模式下再 setStyle 一次，把刚切回来的模式又改走。
+    this._settleModeTransition?.();
     const gen = ++this._modeGen;
-    return this._fadeThrough(d, dim, () => gen === this._modeGen, () => this.setStyle({ mode }));
+    return this._fadeThrough(d, dim, () => gen === this._modeGen, () => this.setStyle({ mode }), (fn) => {
+      this._settleModeTransition = fn;
+    });
   }
 
   /**
@@ -1297,11 +1363,13 @@ export class S3MViewer {
             if (prop === 'translation' || prop === 'rotation') {
               const vec: [number, number, number] = [v[0], v[1], v[2]];
               this._featureStyleManager.setFeatureStyle(smid, { ...cur, [prop]: vec }, meshes);
-              // 位移 / 旋转后几何跑出了原始包围球，拾取粗筛必须退回全量（#36）
-              const other = prop === 'translation' ? extractEulerAngles(cur.rotation) : (cur.translation ?? [0, 0, 0]);
-              const moved = (a: readonly number[]) => Math.abs(a[0]) > 1e-6 || Math.abs(a[1]) > 1e-6 || Math.abs(a[2]) > 1e-6;
-              const sphereTrusted = !(moved(vec) || moved(other));
-              for (const mesh of meshes) (mesh.userData as Record<string, unknown>).sphereTrusted = sphereTrusted;
+              // 位移 / 旋转后几何跑出了原始包围球，拾取粗筛必须退回全量（#36）。
+              // ⚠️ 只降级、**不升级**：一个网格里合批了多个单体，某个 smid 归零不代表
+              // 同网格的其他单体也归零；这时把 sphereTrusted 恢复成 true 会让还在别处的
+              // 单体被包围球粗筛误剔（拾取漏检）。几何重建时 GeometryBuilder 会重新置 true。
+              for (const mesh of meshes) {
+                (mesh.userData as Record<string, unknown>).sphereTrusted = false;
+              }
             } else {
               const c = this._colorScratch.setRGB(v[0], v[1], v[2]);
               this._featureStyleManager.setFeatureStyle(
@@ -1515,10 +1583,22 @@ export class S3MViewer {
       e.root.traverse((o) => {
         const mesh = o as THREE.Mesh;
         const ud = mesh.userData as MeshUserData;
+        // 淡入通道：不收掉就会对着已释放的材质继续写（和 `unregisterTile` 同一理由）
+        if (ud.tileFadeKey) {
+          this.animator.unregister(ud.tileFadeKey);
+          ud.tileFadeKey = undefined;
+        }
         if (ud.pickId != null) {
           this._picks.pickables.delete(ud.pickId);
           this._releasePickId(ud.pickId);
           ud.pickId = undefined;
+        }
+        // 集合类登记也要摘：只删场景节点的话，点云 / 泼溅 / 原生棱线会永久留在
+        // 集合里继续被排序、被样式刷新（指向已释放的几何）
+        if (isPointCloudObject(o)) this._pointClouds.delete(o as THREE.Points);
+        if (ud.isGaussianSplat) this._splatMeshes.delete(o);
+        if ((o as unknown as THREE.LineSegments).isLineSegments && ud.isEdgeLines) {
+          this._edges.unregisterNativeLine(o as THREE.LineSegments);
         }
         this._unindexMeshSmids(mesh);
         this._heights.remove(mesh);
@@ -1529,7 +1609,18 @@ export class S3MViewer {
         this._featureStyleManager.disposeMesh(mesh);
       });
     });
-    for (const [pickId, p] of this._picks.pickables) if (p.datasetId === id) this._picks.pickables.delete(pickId);
+    // 兜底：不在场景树上的残留 pickId 也要还池（以前只 delete 不归还，池子越用越小）
+    for (const [pickId, p] of this._picks.pickables) {
+      if (p.datasetId !== id) continue;
+      this._picks.pickables.delete(pickId);
+      this._releasePickId(pickId);
+    }
+    // 移除数据集会重算场景锚点（剩下的数据集位置整体变），已放置的瓦片与高度索引
+    // 都得跟着重来；不重摆的话剩余数据集停在旧锚点上，整块错位。
+    if (this.datasets.size > 0) {
+      this._placement.reapply();
+      this._heights.refreshAll();
+    }
     this.onStats(this.stats);
     this._requestRepaint();
   }
@@ -1818,7 +1909,13 @@ export class S3MViewer {
    */
   setColorPipeline(q: ColorPipeline, opts: { duration?: number; dim?: number } = {}): Promise<void> {
     const next = normalizeColorPipeline(q) ?? 'linear';
-    if (next === this.colorPipeline) return Promise.resolve();
+    if (next === this.colorPipeline) {
+      this._pipelineGen++;
+      this._settlePipelineTransition?.();
+      this._settlePipelineTransition = null;
+      if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+      return Promise.resolve();
+    }
 
     const d = Math.max(0, opts.duration ?? 0);
     if (d <= 0) {
@@ -1827,9 +1924,12 @@ export class S3MViewer {
     }
 
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
+    this._settlePipelineTransition?.();
     const gen = ++this._pipelineGen;
     return this._fadeThrough(d, dim, () => gen === this._pipelineGen, () => {
       this._styles.applyRenderProfile({ colorPipeline: next });
+    }, (fn) => {
+      this._settlePipelineTransition = fn;
     });
   }
 
@@ -2293,6 +2393,13 @@ export class S3MViewer {
   private readonly _gateBound = new WeakSet<object>();
   /** 上一帧的 renderFrame 耗时（毫秒），提交预算用它做自适应 */
   private _lastFrameMs = 16;
+  /**
+   * 上一帧 `renderFrame()` 自身的执行耗时（毫秒）。
+   *
+   * 和 `_lastFrameMs` 的区别：那个是**相邻两帧起点的墙钟间隔**（60Hz 恒 ≈16.67ms，
+   * 空闲后可达数秒），只能当刷新率看；判断「上一帧是不是已经画不动了」必须用它。
+   */
+  private _frameCostMs = 0;
   /** 上一次统计到的 program 数（用来算新增编译次数） */
   private _lastProgramCount = 0;
   private _frameStartedAt = 0;
@@ -2335,7 +2442,10 @@ export class S3MViewer {
       if ((entry.tileset?.heldCommits ?? 0) > 0) { pending = true; break; }
     }
     if (!pending) return;
-    if (now - this._lastMovingAt < 250 || this._lastFrameMs > 16) {
+    // 判据是**上一帧的渲染耗时**，不是帧间隔：60Hz 下间隔恒 > 16ms，用它判
+    // 等于永久关闸，而每次进来还 `_requestRepaint()` 自续一帧 —— 于是持续重绘
+    // 却一块瓦片都放不出来。
+    if (now - this._lastMovingAt < 250 || this._frameCostMs > 16) {
       // 还在冷却 / 上一帧就卡了：稍后再来，别让队列无限期压着
       this._requestRepaint();
       return;
@@ -2391,7 +2501,9 @@ export class S3MViewer {
 
   /** @internal 泼溅按视深重排，见 viewer/SplatLayer.ts */
   _sortSplats(): void {
-    this._splats.sort(this.camera, this._pointClouds);
+    // 两个集合都要扫：`_pointClouds` 里可能有 `Points` 形态的泼溅，
+    // 3DGS 的 `InstancedMesh` 只在 `_splatMeshes` 里
+    this._splats.sort(this.camera, [this._splatMeshes, this._pointClouds]);
   }
 
   /**
@@ -2430,6 +2542,23 @@ export class S3MViewer {
    * @returns 是否需要宿主继续驱动下一帧（动态着色 / 瓦片加载中 / LOD 发生变化）
    */
   renderFrame(opts: {
+    mvp: ArrayLike<number>;
+    cameraEnu: [number, number, number];
+    fovRad: number;
+    canvasHeight: number;
+  }): boolean {
+    // 每帧的真实执行耗时（不含两帧之间的空闲）。提交闸门要的是这个：
+    // 用「相邻两帧起点的间隔」判会恒等于刷新率（60Hz ≈ 16.67ms > 16ms），
+    // 于是闸门永远关着、每帧又自我续命，暂缓的瓦片再也放不出来。
+    const t0 = performance.now();
+    try {
+      return this._renderFrame(opts);
+    } finally {
+      this._frameCostMs = performance.now() - t0;
+    }
+  }
+
+  private _renderFrame(opts: {
     mvp: ArrayLike<number>;
     cameraEnu: [number, number, number];
     fovRad: number;

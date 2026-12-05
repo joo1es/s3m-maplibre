@@ -7,7 +7,13 @@
  */
 
 export function dirOf(url: string): string {
-  return url.slice(0, url.lastIndexOf('/') + 1);
+  // query / hash 里也可能带 '/'（例如 ?next=/a/b 或 #/route），直接 lastIndexOf('/')
+  // 会把它们当目录分隔符，拼出 ../../?next=/ 这种错位路径。
+  const cut = url.search(/[?#]/);
+  const path = cut < 0 ? url : url.slice(0, cut);
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  if (slash < 0) return '';
+  return path.slice(0, slash + 1).replace(/\\/g, '/');
 }
 
 /**

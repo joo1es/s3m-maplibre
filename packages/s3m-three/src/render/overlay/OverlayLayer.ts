@@ -135,7 +135,15 @@ export class OverlayLayer {
       },
       refresh: () => {
         if (!item.alive) return;
-        this._applyPose(item.spec, item.pivot, item.content, item.rebuilt, anchor);
+        // 用**当前**的 spec.anchor 重摆，而不是 add() 那一刻捕获的副本 ——
+        // 使用者放了 anchor 之后又改了 `spec.anchor` 再 refresh，用旧副本会把
+        // 对象摆回旧经纬度。
+        //
+        // 注意**不要**顺手把 `item.root.position` 清零：那是重锚时累积的
+        // 「旧 ENU 框架补偿」（见 `_checkAnchor`）。覆盖物的语义是「跟着场景
+        // 的 ENU 框架走」（既有用例钉的是重锚后世界坐标平移 -Δ），清零会让
+        // 一次 refresh 把它悄悄拉回原位 —— 表现是刷新一下位置就跳一下。
+        this._applyPose(item.spec, item.pivot, item.content, item.rebuilt, normalizeAnchor(item.spec.anchor));
         if (item.spec.depth === 'always') applyAlwaysDepth(item.content);
         this._host.requestRepaint();
       },
@@ -157,6 +165,10 @@ export class OverlayLayer {
    * 不会出现一帧的错位闪烁。`anchorMoved` 只在这一帧为 true。
    */
   tick(now: number): void {
+    // 时间戳非有限（宿主没给 / 给了 NaN）时不能让 dt 变 NaN：
+    // `_t += NaN` 之后所有覆盖物的动画时间永久是 NaN，只能靠 dispose 复位
+    if (!Number.isFinite(now)) return;
+
     // 没有覆盖物时完全不做：不比较锚点、不推进计时。默认路径零开销，
     // 这是「新增能力默认不生效」在热路径上的具体含义
     if (this._items.length === 0) {
@@ -170,7 +182,11 @@ export class OverlayLayer {
 
     const moved = this._checkAnchor();
     const frame: OverlayFrame = { dt, t: this._t, anchorMoved: moved };
-    for (const item of this._items) item.spec.update?.(frame);
+    // 遍历副本：update 回调里调用 handle.remove() 会 splice 当前项，
+    // 直接遍历原数组会跳过一个覆盖物（它的 update 这一帧就丢了）
+    for (const item of [...this._items]) {
+      if (item.alive) item.spec.update?.(frame);
+    }
   }
 
   /** 解绑并清空。对应宿主 unmount */
@@ -261,7 +277,9 @@ export class OverlayLayer {
     for (const item of this._items) {
       // 工厂模式的几何里烘的是旧锚点下的 ENU，只能整个重造
       if (item.rebuilt) this._rebuild(item);
-      else item.root.position.set(d[0], d[1], d[2]);
+      // 累积而不是覆盖：d 是「上一帧锚点 → 这一帧锚点」的增量，
+      // 连续两次重锚时直接 set 会把前一次的位移丢掉（对象只跟了最后一段）。
+      else item.root.position.add(new THREE.Vector3(d[0], d[1], d[2]));
     }
     return true;
   }

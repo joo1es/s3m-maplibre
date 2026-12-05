@@ -192,4 +192,18 @@ describe('图集分带上传', () => {
   test('默认预算是 8 MB（一帧不会把几十 MB 全灌进去）', () => {
     expect(DEFAULT_BAND_BUDGET).toBe(8 * 1024 * 1024);
   });
+
+  test('剩余预算不足一行时不再给后面的纹理分配 GL 存储', () => {
+    const a = atlas(512, 512); // 每行 2048 字节
+    const b = atlas(512, 512);
+    queueBandedUpload(a);
+    queueBandedUpload(b);
+    const { renderer, created } = fakeRenderer();
+    // 预算 3000：a 传 1 行后剩 952（不足一行但 used < budget）。
+    // 旧实现仍会给 b 做 texImage2D 分配（created=2），新实现 break（created=1）。
+    pumpBandedUploads(renderer, 3000);
+    expect(created.length).toBe(1);
+    a.dispose();
+    b.dispose();
+  });
 });

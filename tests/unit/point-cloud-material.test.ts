@@ -136,11 +136,15 @@ describe('PointCloudMaterial', () => {
       const points = new THREE.Points();
       const uniforms = createMockUniforms();
 
-      // 超小透明度 clamp 到 0.05
+      // 超小透明度不再被抬到 0.05：opacity = 0 必须真的看不见（与网格材质口径一致）
       applyPointCloudStyle(points, { mode: STYLE.NONE, opacity: 0.01 }, uniforms);
       let mat = points.material as THREE.PointsMaterial;
-      expect(mat.opacity).toBe(0.05);
+      expect(mat.opacity).toBe(0.01);
       expect(mat.transparent).toBe(true);
+
+      applyPointCloudStyle(points, { mode: STYLE.NONE, opacity: 0 }, uniforms);
+      mat = points.material as THREE.PointsMaterial;
+      expect(mat.opacity).toBe(0);
 
       // 切换到完全不透明 1.0 时触发 needsUpdate
       const v0 = mat.version;

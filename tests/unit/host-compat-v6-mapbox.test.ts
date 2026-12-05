@@ -434,4 +434,70 @@ describe('Issue #53: 宿主兼容性矩阵 (MapLibre v6 & Mapbox)', () => {
       expect((transform as any).__s3mOrtho).toBeUndefined();
     });
   });
+
+  /**
+   * render() 里的 camEnu 以前直读 `map.transform`。MapLibre v6 把真源挪到了
+   * `map._camera.transform`，`map.transform` 可能根本不存在 —— 直读拿到 undefined，
+   * `resolveCameraEnu` 返回 null，camEnu 静默退化成 [0,0,0]：每块瓦片的「距离」
+   * 变成「离数据集原点多远」，LOD 全套判据失灵（拉远不回收、缩到哪都在请求子瓦片）。
+   *
+   * 判据：v6 结构下（没有 map.transform）camEnu 必须是按 transform 反算出的真实位置。
+   */
+  describe('camEnu 取值入口（MapLibre v6 没有 map.transform）', () => {
+    const W = 1280;
+    const H = 800;
+    const WORLD_SIZE = 512 * Math.pow(2, 16);
+
+    function makeLayerWithMap(map: any) {
+      const stub: any = {
+        geo: null,
+        sceneAnchor: {
+          x: 0,
+          y: 0,
+          z: 0,
+          meterInMercator: 1e-5,
+          meterInMercatorEast: 1e-5,
+          meterInMercatorNorth: 1e-5,
+        },
+        frames: [] as any[],
+        renderFrame(f: any) {
+          stub.frames.push(f);
+          return false;
+        },
+        setInteracting() {},
+        setCameraMoving() {},
+      };
+      const layer = new S3MLayer({ id: 'cam', viewer: stub } as any);
+      // 绕过 map setter：那条路会去建 MapLibreGeoAdapter（本用例不需要，也没有真 transform）
+      (layer as any)._map = map;
+      (layer as any)._syncHostDepthContract = () => {};
+      return { layer, stub };
+    }
+
+    it('v6：只有 map._camera.transform 时 camEnu 也必须是真实值', () => {
+      const map = {
+        // 注意：没有 map.transform
+        _camera: {
+          transform: {
+            center: { lng: 116.5, lat: 39.9 },
+            cameraToCenterDistance: 800,
+            worldSize: WORLD_SIZE,
+            pitch: 40,
+            bearing: 30,
+          },
+        },
+        getCanvas: () => ({ width: W, height: H }),
+        triggerRepaint() {},
+      };
+      const { layer, stub } = makeLayerWithMap(map);
+
+      layer.render({} as any, new Float64Array(16));
+
+      expect(stub.frames.length).toBe(1);
+      const camEnu = stub.frames[0].cameraEnu as [number, number, number];
+      expect(camEnu).not.toEqual([0, 0, 0]);
+      // 俯仰 40°、距离 800 米：相机应当明显高于中心点
+      expect(camEnu[2]).toBeGreaterThan(0);
+    });
+  });
 });

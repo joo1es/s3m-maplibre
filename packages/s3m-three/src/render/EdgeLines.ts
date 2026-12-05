@@ -209,7 +209,7 @@ export function createThickLineMaterial(
       ...(extras?.uniforms ?? {}),
     },
     vertexShader: patchVertex(VERT, extras),
-    fragmentShader: extras?.fragmentShader ?? FRAG,
+    fragmentShader: patchFragment(extras?.fragmentShader ?? FRAG, extras),
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -245,6 +245,15 @@ function patchVertex(src: string, extras?: ThickLineShaderExtras): string {
   if (extras.varyingDeclarations) out = insertAt(out, 'void main() {', extras.varyingDeclarations, true);
   if (extras.vertexTail) out = insertAt(out, 'gl_Position = vec4( ndc * clipA.w, clipA.z, clipA.w );', extras.vertexTail, false);
   return out;
+}
+
+/**
+ * varying 必须在顶点与片元两侧都声明：原先只注入 vertex，片元里用到这个
+ * varying 时编译直接失败（或读到未声明变量），自定义棱线着色器完全不可用。
+ */
+function patchFragment(src: string, extras?: ThickLineShaderExtras): string {
+  if (!extras?.varyingDeclarations) return src;
+  return insertAt(src, 'void main() {', extras.varyingDeclarations, true);
 }
 
 /**
@@ -518,7 +527,9 @@ export function buildFeatureEdgeSegments(
     ny = e1z * e2x - e1x * e2z;
     nz = e1x * e2y - e1y * e2x;
     const len = Math.hypot(nx, ny, nz);
-    if (len < 1e-12) continue; // 退化三角形，法线无意义
+    // NaN < 1e-12 是 false：坐标里混进 NaN 时法线会是 NaN，归一化后
+    // 推出 NaN 外推向量，棱线整段飞掉。非有限值一律当退化跳过。
+    if (!Number.isFinite(len) || len < 1e-12) continue;
     nx /= len;
     ny /= len;
     nz /= len;

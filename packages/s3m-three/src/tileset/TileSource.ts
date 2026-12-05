@@ -123,7 +123,7 @@ export class TileSource {
       // 其余状态码（5xx、429、401 过期刷新后的重试）仍按瞬时故障走退避。
       throw res.status === 404 || res.status === 410 ? new MissingTileError(message) : new Error(message);
     }
-    const ctype = res.headers.get('content-type') || '';
+    const ctype = (res.headers.get('content-type') || '').toLowerCase();
     if (ctype.includes('text/html')) {
       throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
     }
@@ -221,8 +221,17 @@ export class TileSource {
     }
   }
 
-  /** 释放 Worker（`dispose()` 里调） */
+  /**
+   * 释放本数据集的引用（`dispose()` 里调）。
+   *
+   * **不能**在这里 `dispose()` 共享的 client：`_worker()` 拿的是 `getSharedS3MWorker()`
+   * 的进程级单例，`dispose()` → `_die('dispose')` 会终止 Worker、拒绝**所有**
+   * 数据集的在途请求，并把 `dead` 置 true —— 而 `getSharedS3MWorker()` 见到 dead
+   * 之后永久返回 null，整个页面（含之后新加的数据集）从此全部退回主线程解析。
+   *
+   * 只解除本数据集的引用：单例的生命周期由页面持有，`Worker` 随页面销毁即可。
+   */
   dispose(): void {
-    this._workerClient?.dispose();
+    this._workerClient = null;
   }
 }

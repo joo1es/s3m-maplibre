@@ -72,9 +72,12 @@ export class PathFollow {
     if (path.length <= 0) return;
 
     const offset = opts.offset ?? [0, 0, 0];
-    const duration =
+    const rawDuration =
       opts.duration ??
       (opts.speed && opts.speed > 0 ? (path.length / opts.speed) * 1000 : 2000);
+    // 非有限 / 非正时长一律按「立即完成」处理：既不能把 NaN 交给调度器，
+    // 也不能让 `duration = 0` 走同步回调（见下面 run 的注释）。
+    const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
 
     const key = `feature.${smid}.path`;
     this.host.pathSpecs.set(key, { path, offset });
@@ -104,7 +107,12 @@ export class PathFollow {
             meshes
           );
           // 轨迹可能跑到原始包围球外，关掉视锥剔除免得整块瓦片被剔掉
-          for (const mesh of meshes) mesh.frustumCulled = false;
+          for (const mesh of meshes) {
+            mesh.frustumCulled = false;
+            // 拾取粗筛同理：包围球还是原始位置的，路径上的单体必须退回全量，
+            // 否则点不中（#36）。只降级不升级 —— 网格里合批了多个单体。
+            (mesh.userData as Record<string, unknown>).sphereTrusted = false;
+          }
         },
       });
     }
@@ -114,7 +122,9 @@ export class PathFollow {
         duration,
         easing: opts.easing ?? 'linear',
         onComplete: () => {
-          if (opts.loop) run();
+          // ⚠️ `duration <= 0` 时调度器会**同步**回调 onComplete，这里再调 run()
+          // 就是无限同步递归（爆栈）。时长为 0 的循环没有意义，直接当单次完成。
+          if (opts.loop && duration > 0) run();
           else opts.onComplete?.();
         },
       });

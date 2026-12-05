@@ -121,20 +121,31 @@ async function applyMaxSize(
     const scale = maxSize / longest;
     const w = Math.max(1, Math.round(data.width * scale));
     const h = Math.max(1, Math.round(data.height * scale));
-    const resized = await createImageBitmap(data.bitmap, {
-      resizeWidth: w,
-      resizeHeight: h,
-      resizeQuality: 'high',
-    });
-    (data.bitmap as ImageBitmap & { close?: () => void }).close?.();
-    return { ...data, width: w, height: h, bitmap: resized };
+    try {
+      const resized = await createImageBitmap(data.bitmap, {
+        resizeWidth: w,
+        resizeHeight: h,
+        resizeQuality: 'high',
+      });
+      (data.bitmap as ImageBitmap & { close?: () => void }).close?.();
+      return { ...data, width: w, height: h, bitmap: resized };
+    } catch {
+      // 缩放失败也必须关掉旧 bitmap：ImageBitmap 不受 GC 管（解码后的像素在
+      // 浏览器进程里），漏一个就是几十 MB 一直占着。缩放失败就原样返回，
+      // 调用方照旧能用（只是没缩到目标尺寸）。
+      (data.bitmap as ImageBitmap & { close?: () => void }).close?.();
+      return { ...data, bitmap: null };
+    }
   }
 
   let rgba = data.rgba;
   if (!rgba) return data;
   let w = data.width;
   let h = data.height;
-  while (Math.max(w, h) > maxSize && w >= 2 && h >= 2) {
+  // 细长图（4096×1 这类）一侧只有 1 像素：要求两边都 ≥ 2 会让循环立刻退出，
+  // 长边远超 maxSize 也原样返回 —— 显存照样爆。只要有一边 ≥ 2 就继续减半
+  // （halveRgba 对 1 像素的那一侧保持 1，不会出 0）。
+  while (Math.max(w, h) > maxSize && (w >= 2 || h >= 2)) {
     const next = halveRgba(rgba, w, h);
     rgba = next.rgba;
     w = next.width;
@@ -191,7 +202,10 @@ function rawRGBA(tex: S3MTexture): { rgba: Uint8Array; hasAlpha: boolean } {
   }
   const out = new Uint8Array(width * height * 4);
   // RGBA / BGRA / ARGB / ABGR 都是 4 字节，前两个是「尾字节是 alpha」，后两个是「首字节是 alpha」
-  const swapRB = pixelFormat === PixelFormat.BGR || pixelFormat === PixelFormat.BGRA;
+  // ABGR 同时满足「alpha 在首字节」与「R/B 反序」：只按 alphaFirst 处理会把
+  // B 当成 R 写出去（整张图红蓝互换）。
+  const swapRB =
+    pixelFormat === PixelFormat.BGR || pixelFormat === PixelFormat.BGRA || pixelFormat === PixelFormat.ABGR;
   const alphaFirst = pixelFormat === PixelFormat.ARGB || pixelFormat === PixelFormat.ABGR;
   const src = hasAlpha ? 4 : 3;
   for (let i = 0, s = 0, d = 0; i < width * height; i++, s += src, d += 4) {
@@ -227,6 +241,9 @@ export function sliceDxtMipChain(
   height: number,
   blockBytes: number
 ): { data: Uint8Array; width: number; height: number }[] | null {
+  // 负数 / 0 / NaN 的宽高会让字节数算出 0 或负值，链路要么死循环要么产出
+  // 非法级别 —— 直接判「不是合法 mip 链」
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
   const levels: { data: Uint8Array; width: number; height: number }[] = [];
   let w = width;
   let h = height;
@@ -300,6 +317,13 @@ async function decodeTextureDataRaw(
   // RangeError，错误信息和真 OOM 一样，排查方向会被带偏。
   if (!isSaneImageSize(tex.width, tex.height)) {
     return { ...empty, kind: 'unsupported(oversize)' };
+  }
+  // data 也要判空：下面的 `compressible(tex.data, …)` 直接读 `.byteLength`，
+  // `new Blob([tex.data])` / `decodeDXT({...tex})` 也都假定它存在。
+  // 解析层允许「这条记录只有头没有数据」（丢弃尺寸异常那条时会走到），
+  // 少了这道守卫就是一句 TypeError 把整块瓦片带崩。
+  if (!tex.data || tex.data.byteLength === 0) {
+    return { ...empty, kind: 'empty-data', width: tex.width, height: tex.height };
   }
 
   const kind = resolveTextureKind(tex.compressType ?? 0, tex.pixelFormat);
@@ -385,9 +409,24 @@ async function decodeTextureDataRaw(
   }
 
   if (kind === 'webp') {
-    const blob = new Blob([tex.data as BlobPart], { type: 'image/webp' });
-    const bitmap = await createImageBitmap(blob);
-    return { kind, width: bitmap.width, height: bitmap.height, rgba: null, bitmap, hasAlpha: true };
+    try {
+      const blob = new Blob([tex.data as BlobPart], { type: 'image/webp' });
+      // flipY 必须在这里翻：DXT / raw 两条分支都按 `tex.flipY` 翻行，
+      // 只有 WebP 一直原样交上去 —— 同一份数据换个压缩方式就上下镜像。
+      const bitmap = await createImageBitmap(blob, {
+        imageOrientation: tex.flipY ? 'flipY' : 'none',
+      });
+      return { kind, width: bitmap.width, height: bitmap.height, rgba: null, bitmap, hasAlpha: true };
+    } catch (e) {
+      // 一张坏掉的 webp 不该带崩整块瓦片（跟 crn 分支同样处理）
+      return {
+        ...empty,
+        kind: 'webp(failed)',
+        width: tex.width,
+        height: tex.height,
+        error: String((e as Error | null)?.message ?? e),
+      };
+    }
   }
 
   if (kind === 'raw') {

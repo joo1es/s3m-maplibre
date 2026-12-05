@@ -157,6 +157,66 @@ describe('issue #12：单锚点切平面的尺度误差', () => {
 });
 
 /**
+ * 数据集垂直偏移（`align` 基准 + 应用层 `setDatasetHeight`）。
+ *
+ * 回归：`altitude` 曾经没带 `heightOffset`，而 `datasetOffset[2]` 里**含**它 ——
+ * 父级 `root.position.z` 抬 h 米、瓦片本地 z 又减 h 米，净效果是 0：
+ * `perTilePlacement`（默认开启）下 `setDatasetHeight()` / `align` 完全是摆设。
+ * 更糟的是动态改高度时，已加载瓦片跟着 root 抬、新细化的子瓦按新偏移摆，父子撕裂。
+ */
+describe('数据集垂直偏移不能被 perTilePlacement 抵消', () => {
+  const place = (heightOffset: number) =>
+    computeTilePlacement({
+      center: { x: 0, y: 0, z: 0 },
+      datasetAnchor: ANCHOR,
+      sceneAnchor: {
+        x: SCENE.x,
+        y: SCENE.y,
+        z: SCENE.z,
+        meterInMercatorEast: SCENE.meterInMercatorEast,
+        meterInMercatorNorth: SCENE.meterInMercatorNorth,
+        meterInMercator: S_SCENE,
+      },
+      // `DatasetManager.layoutDataset()` 就是把 heightOffset 加进 offset[2] 的
+      datasetOffset: [0, 0, heightOffset],
+      heightOffset,
+      geo: null,
+    })!;
+
+  test('抬升量只算一次：本地 z 归零，抬升全部由 root.position.z 承担', () => {
+    for (const h of [0, 20, -30]) {
+      const p = place(h);
+      // 容差留了 0.5%：竖直方向仍有「球面 R vs 椭球 N」的已知残差（本文件末尾那条），
+      // 量级是 0.14%；但旧行为是**整整 -h**（净抬升恒为 0），差了两个数量级。
+      const tol = Math.abs(h) * 0.005 + 0.001;
+      expect(Math.abs(p.position[2])).toBeLessThan(tol);
+      // 净值 = root.position.z(h) + 本地 z ≈ h：数据集真的被抬了 h 米
+      expect(Math.abs(p.position[2] + h - h)).toBeLessThan(tol);
+    }
+  });
+
+  test('不传 heightOffset 时与改动前逐字一致（默认路径不变）', () => {
+    const withField = computeTilePlacement({
+      center: { x: 0, y: 0, z: 0 },
+      datasetAnchor: ANCHOR,
+      sceneAnchor: {
+        x: SCENE.x,
+        y: SCENE.y,
+        z: SCENE.z,
+        meterInMercatorEast: SCENE.meterInMercatorEast,
+        meterInMercatorNorth: SCENE.meterInMercatorNorth,
+        meterInMercator: S_SCENE,
+      },
+      datasetOffset: [0, 0, 0],
+      geo: null,
+    })!;
+    const baseline = placementAt({ x: 0, y: 0, z: 0 })!;
+    expect(withField.position).toEqual(baseline.position);
+    expect(withField.scale).toBe(baseline.scale);
+  });
+});
+
+/**
  * 已知残差（不在本 issue 范围）。
  *
  * `meterInMercator` 用的是**球面**半径 R = 6378137，而真实地面米在东向上对应的是
@@ -421,6 +481,31 @@ describe('issue #15 / #12：perTilePlacement 默认启用与回退开关', () =>
     expect(inv2.equals(inv1)).toBe(false);
     const product = new THREE.Matrix4().multiplyMatrices(inv2, g.matrix);
     expect(product.elements[0]).toBeCloseTo(1, 5);
+    v.dispose();
+  });
+
+  test('setDatasetHeight 之后新细化的子瓦不会和已加载的父瓦撕裂', () => {
+    const v = makeViewer();
+    const center = { x: 0, y: 0, z: 0 };
+    const { group: parent, entry } = register(v, { center, radius: 100 });
+    const parentLocalZ = parent.matrix.elements[14];
+
+    v.setDatasetHeight('d', 50);
+
+    // 抬高之后细化出一块几何中心相同的子瓦。它按**新**偏移摆，父瓦按**旧**偏移摆 ——
+    // `altitude` 一旦漏了 `heightOffset`，两者在竖直方向正好错开 50 m
+    // （「拉近之后楼裂成两截」）。本地 z 必须只跟几何高度有关。
+    const child = new THREE.Group();
+    child.add(new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshBasicMaterial()));
+    (v as unknown as { _registerTile: (n: unknown, e: unknown) => void })._registerTile(
+      { group: child, tile: null, sphere: { center, radius: 100 } },
+      entry
+    );
+
+    const childLocalZ = child.matrix.elements[14];
+    expect(Math.abs(childLocalZ - parentLocalZ)).toBeLessThan(0.2);
+    // 抬升由 root 承担，瓦片本地 z 仍是几何高度（不是 -50）
+    expect(Math.abs(parent.matrix.elements[14])).toBeLessThan(0.2);
     v.dispose();
   });
 

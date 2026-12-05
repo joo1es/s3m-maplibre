@@ -77,7 +77,26 @@ export async function authFetch(
   const resolved = await resolveAuthRequest(url, auth, kind);
   const hookHeaders = resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : null;
   if (!hookHeaders) return init === undefined ? fetchImpl(resolved.url) : fetchImpl(resolved.url, init);
-  // 钩子头在前，init 头在后：调用方显式给的头不被覆盖
-  const headers = { ...hookHeaders, ...init?.headers } as Record<string, string>;
+  // 合并必须按 HeadersInit 的三种形态分别展开，不能对象展开：
+  //   · 调用方传 `Headers` 实例时 `{ ...hook, ...init.headers }` 展开得到 `{}` —— 静默丢掉
+  //     全部调用方请求头（Range / If-None-Match / 自定义 token 一起消失）；
+  //   · 传 `[string, string][]` 时展开成数字键，`fetch` 直接报 illegal header；
+  //   · 名字大小写敏感，`'x-token'` 与 `'X-Token'` 会被当成两个头。
+  // 钩子头先写、调用方头后写 = 调用方显式给的头优先（与旧契约一致）；输出仍是普通对象，
+  // 不改变既有调用方看到的形状。
+  const merged = new Map<string, [string, string]>();
+  for (const [key, value] of [...headerEntries(hookHeaders), ...headerEntries(init?.headers)]) {
+    merged.set(key.toLowerCase(), [key, value]);
+  }
+  const headers: Record<string, string> = {};
+  for (const [key, value] of merged.values()) headers[key] = value;
   return fetchImpl(resolved.url, { ...init, headers });
+}
+
+/** `HeadersInit` → 键值对数组（Headers 实例 / 元组数组 / 普通对象三种形态都认） */
+function headerEntries(h: HeadersInit | undefined): Array<[string, string]> {
+  if (!h) return [];
+  if (typeof Headers !== 'undefined' && h instanceof Headers) return [...h.entries()] as Array<[string, string]>;
+  if (Array.isArray(h)) return h.map(([k, v]) => [String(k), String(v)]);
+  return Object.entries(h as Record<string, string>);
 }

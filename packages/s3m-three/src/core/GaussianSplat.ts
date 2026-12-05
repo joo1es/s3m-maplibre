@@ -54,9 +54,15 @@ export interface SplatData {
  * 值域 byte ∈ [0,255] → [4.54e-5, 380] 米，建筑泼溅的典型值（0.01~1 米）落在中段。
  */
 export function decodeScale(bytes: Uint8Array, stride: number, offset: number, count: number): Float32Array {
-  const out = new Float32Array(count * 3);
-  for (let i = 0; i < count; i++) {
+  const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  const out = new Float32Array(n * 3);
+  const last = bytes.length - 3;
+  for (let i = 0; i < n; i++) {
     const o = i * stride + offset;
+    // 越界读出来是 undefined，`undefined / 16` 是 NaN，`Math.exp(NaN)` 还是 NaN ——
+    // 一片 NaN 半径的泼溅会让整片点云在着色器里被剔除掉（看起来像「整块消失」）。
+    // 与 readF32Stream 同口径：越界按 0 兜底，宁可少画几片。
+    if (o < 0 || o > last) continue;
     out[i * 3] = Math.exp(bytes[o]! / SCALE_LOG_DIV - SCALE_LOG_BIAS);
     out[i * 3 + 1] = Math.exp(bytes[o + 1]! / SCALE_LOG_DIV - SCALE_LOG_BIAS);
     out[i * 3 + 2] = Math.exp(bytes[o + 2]! / SCALE_LOG_DIV - SCALE_LOG_BIAS);
@@ -70,19 +76,41 @@ export function decodeScale(bytes: Uint8Array, stride: number, offset: number, c
  * 输出顺序是 three 的 `(x, y, z, w)`，而官方内部是 `(w, x, y, z)` —— 这里已经换过。
  */
 export function decodeRotation(bytes: Uint8Array, stride: number, offset: number, count: number): Float32Array {
-  const out = new Float32Array(count * 4);
+  const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  const out = new Float32Array(n * 4);
+  const last = bytes.length - 3;
   let maxErr = 0;
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < n; i++) {
     const o = i * stride + offset;
+    if (o < 0 || o > last) {
+      // 越界：给单位四元数（0,0,0,1），不是 NaN
+      out[i * 4 + 3] = 1;
+      continue;
+    }
     const x = bytes[o]! / ROT_U8_SCALE - 1;
     const y = bytes[o + 1]! / ROT_U8_SCALE - 1;
     const z = bytes[o + 2]! / ROT_U8_SCALE - 1;
-    const w = Math.sqrt(Math.max(0, 1 - (x * x + y * y + z * z)));
-    out[i * 4] = x;
-    out[i * 4 + 1] = y;
-    out[i * 4 + 2] = z;
-    out[i * 4 + 3] = w;
-    maxErr = Math.max(maxErr, Math.abs(x * x + y * y + z * z + w * w - 1));
+    const sumSq = x * x + y * y + z * z;
+    // 残差要在归一化**之前**算：它就是「编码分支猜错没有」的判据
+    const w = Math.sqrt(Math.max(0, 1 - sumSq));
+    maxErr = Math.max(maxErr, Math.abs(sumSq + w * w - 1));
+
+    if (sumSq > 1) {
+      // 三个分量合起来已经超过单位长度（量化噪声、或数据本来就不是这套编码）：
+      // 旧实现只把 w 夹到 0，交出去的是一个 |q|² > 1 的四元数 —— three 拿它建
+      // 旋转矩阵时矩阵不是正交的，泼溅的朝向与椭球形状一起被拉歪。
+      // 整体归一化（w 已是 0，等价于把 xyz 缩到单位球面上）。
+      const inv = 1 / Math.sqrt(sumSq);
+      out[i * 4] = x * inv;
+      out[i * 4 + 1] = y * inv;
+      out[i * 4 + 2] = z * inv;
+      out[i * 4 + 3] = 0;
+    } else {
+      out[i * 4] = x;
+      out[i * 4 + 1] = y;
+      out[i * 4 + 2] = z;
+      out[i * 4 + 3] = w;
+    }
   }
   // 模长偏差只可能在「四元数确实不是这套编码」时出现，留给调用方判断
   rotationResidual = maxErr;
@@ -113,11 +141,17 @@ export function decodeRotationSmallestThree(
   offset: number,
   count: number
 ): Float32Array {
-  const out = new Float32Array(count * 4);
+  const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  const out = new Float32Array(n * 4);
   const MASK = (1 << 9) - 1;
   const SQRT_HALF = Math.SQRT1_2;
-  for (let i = 0; i < count; i++) {
+  const last = bytes.length - 4;
+  for (let i = 0; i < n; i++) {
     const o = i * stride + offset;
+    if (o < 0 || o > last) {
+      out[i * 4 + 3] = 1; // 越界 → 单位四元数
+      continue;
+    }
     const packed =
       (bytes[o]! | (bytes[o + 1]! << 8) | (bytes[o + 2]! << 16) | (bytes[o + 3]! << 24)) >>> 0;
     const largest = (packed >>> 30) & 3;

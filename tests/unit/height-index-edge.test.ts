@@ -126,7 +126,7 @@ describe('HeightIndex', () => {
     expect(index.size).toBe(0);
   });
 
-  it('clear 重置高度索引和内部范围（注意：现状为 clear() 不调用 _push()，uniforms 保持旧值）', () => {
+  it('clear 重置高度索引并把重置范围推给 uniforms（旧实现不推送，uniform 残留旧范围）', () => {
     const uniforms = createMockUniforms();
     const index = new HeightIndex(uniforms);
 
@@ -138,10 +138,10 @@ describe('HeightIndex', () => {
     index.clear();
     expect(index.size).toBe(0);
     expect(index.range).toEqual({ min: Infinity, max: -Infinity });
-    // 现状记录：clear() 仅重置 _meshHeight 与 _min/_max，未显式调用 _push()，
-    // 因此 uniforms 的 uHeightMin/Max 保持上一次写入的旧值
-    expect(uniforms.uHeightMin.value).toBe(10);
-    expect(uniforms.uHeightMax.value).toBe(20);
+    // clear() 后要把重置值推给 uniform：残留旧范围会让按高度渐变的着色继续拿旧值算。
+    // 空范围走 _push() 的 max <= min 兜底（0 / 100）
+    expect(uniforms.uHeightMin.value).toBe(0);
+    expect(uniforms.uHeightMax.value).toBe(100);
   });
 
   it('单块扁平网格（minZ === maxZ）触发 _push() 的 max <= min 兜底逻辑，回退到 0 / 100', () => {

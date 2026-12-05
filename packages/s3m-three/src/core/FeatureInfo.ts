@@ -109,8 +109,16 @@ export function measureSegments(geometry: BufferGeometry | undefined, segments: 
       mask.fill(1, seg.vertexOffset, end);
     }
     const arr = index.array as ArrayLike<number>;
-    for (let i = 0; i < arr.length; i += 3) {
+    for (let i = 0; i + 2 < arr.length; i += 3) {
       if (mask[arr[i]] && mask[arr[i + 1]] && mask[arr[i + 2]]) triangles++;
+    }
+  } else {
+    // 非索引几何：每 3 个顶点就是一个三角面。旧实现在这里恒返回 0，
+    // 而 `buildAttributes` 的 `box.triangles ?? triangles` 对 0 不会回退 ——
+    // 调用方传进来的兜底值被这个 0 盖掉，UI 上永远显示「0 个三角面」。
+    for (const seg of segments) {
+      const end = Math.min(seg.vertexOffset + seg.vertexCount, pos.count);
+      triangles += Math.floor(Math.max(0, end - seg.vertexOffset) / 3);
     }
   }
 
@@ -135,7 +143,9 @@ export function buildAttributes(args: {
     size: [round(box.maxX - box.minX, 1), round(box.maxY - box.minY, 1)],
     bboxArea: round((box.maxX - box.minX) * (box.maxY - box.minY), 1),
     floors: Math.max(1, Math.round(height / floorHeight)),
-    triangles: box.triangles ?? triangles,
+    // `??` 只挡 null / undefined：实测出 0（非索引几何、或这段区间确实没有面）时
+    // 会把调用方的兜底值盖掉。0 不可信时退回调用方给的值。
+    triangles: box.triangles > 0 ? box.triangles : triangles,
     vertices: box.count,
     bbox: [
       [round(box.minX, 1), round(box.minY, 1), round(box.minZ, 1)],

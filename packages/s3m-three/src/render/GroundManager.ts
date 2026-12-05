@@ -104,6 +104,12 @@ export class GroundManager {
   }
 
   private _initMesh(): void {
+    // dispose() 之后允许再次使用：对外的 setter / update 都会先走 _ensureMesh() 重建，
+    // 否则「先 dispose 再 setMode」会静默变成空操作（group 里什么都没有，却不报错）
+    this._geom?.dispose();
+    this._material?.dispose();
+    this._depthMaterial?.dispose();
+    this.group.clear();
     const geom = new THREE.PlaneGeometry(this.size, this.size, 1, 1);
     this._geom = geom;
 
@@ -144,7 +150,10 @@ export class GroundManager {
         varying vec2 vEnuPos;
 
         float gridLine(vec2 c) {
-          vec2 g = abs(fract(c - 0.5) - 0.5) / fwidth(c);
+          // fwidth 可能为 0（坐标在该片元上恒定 / 网格退化成一条线）：直接除会得到
+          // Inf / NaN，整片网格线闪烁成白块。给个下限把它当成「线宽远大于像素」。
+          vec2 w = max(fwidth(c), vec2(1e-6));
+          vec2 g = abs(fract(c - 0.5) - 0.5) / w;
           return 1.0 - min(min(g.x, g.y), 1.0);
         }
 
@@ -225,6 +234,14 @@ export class GroundManager {
     this._syncUniforms();
   }
 
+  /** dispose() 之后按需重建两块网格（对外入口统一调用） */
+  private _ensureMesh(): void {
+    if (!this._mesh || !this._depthMesh || !this._geom) {
+      this._initMesh();
+      this._applyMode();
+    }
+  }
+
   /**
    * 把 mode / occlude 的状态一次性刷到材质和可见性上。
    * 构造与 setMode / setOcclude 都走这里，避免出现「构造时漏设」的分叉。
@@ -256,6 +273,7 @@ export class GroundManager {
    */
   update(camera?: THREE.Camera | null): void {
     if (!camera) return;
+    this._ensureMesh();
     this.group.position.set(camera.position.x, camera.position.y, this.groundHeight);
   }
 
@@ -271,6 +289,7 @@ export class GroundManager {
   }
 
   setMode(mode: GroundMode): void {
+    this._ensureMesh();
     this.mode = mode;
     // 没显式要过 occlude 的，跟着模式走：开挖模式才遮挡
     if (!this._occludeExplicit) this.occlude = mode === 'excavate';
@@ -284,17 +303,20 @@ export class GroundManager {
    * 与宿主是否开启 MapLibre terrain 无关：两者都在同一个深度缓冲里比深度，谁更近谁赢。
    */
   setOcclude(enabled: boolean): void {
+    this._ensureMesh();
     this.occlude = enabled;
     this._occludeExplicit = true;
     this._applyMode();
   }
 
   setOpacity(opacity: number): void {
+    this._ensureMesh();
     this.opacity = Math.max(0, Math.min(1, opacity));
     if (this._material) this._material.uniforms.uOpacity.value = this.opacity;
   }
 
   setColors(color: string, gridColor?: string): void {
+    this._ensureMesh();
     this.color.set(color);
     if (gridColor) this.gridColor.set(gridColor);
     if (this._material) {
@@ -304,12 +326,18 @@ export class GroundManager {
   }
 
   setExcavationBounds(bounds: [number, number, number, number] | null): void {
+    this._ensureMesh();
     this.excavationBounds = bounds;
     this._syncUniforms();
   }
 
   /**
    * 自动根据各数据集的三维包围盒范围计算基坑开挖范围
+   *
+   * 包围盒是 **OBB**：`xExtent` / `yExtent` 是两根半轴**向量**（含旋转），不是标量。
+   * 只取 `xExtent.x` 当半宽的话，数据集绕竖轴转 90° 时 x 向量在 X 上的分量是 0，
+   * 会掉进 `?: 50` 的兜底里，基坑退化成 100m 的小方块、把整片模型切在外面。
+   * 正确做法是把两根半轴在 XY 上的投影绝对值加起来。
    */
   autoFitExcavation(datasets: Iterable<{ offset: [number, number, number]; tileset: any }>): void {
     let minX = Infinity;
@@ -322,16 +350,24 @@ export class GroundManager {
       const cfg = d.tileset?.config;
       const roots = cfg?.rootTiles ?? cfg?.tiles;
       if (!Array.isArray(roots)) continue;
+      const offX = Number.isFinite(d.offset?.[0]) ? d.offset[0] : 0;
+      const offY = Number.isFinite(d.offset?.[1]) ? d.offset[1] : 0;
       for (const r of roots) {
         const box = r.boundingBox;
         if (!box) continue;
         const c = box.center ?? { x: 0, y: 0 };
-        const xExt = box.xExtent?.x ? Math.abs(box.xExtent.x) : 50;
-        const yExt = box.yExtent?.y ? Math.abs(box.yExtent.y) : 50;
-        const bMinX = c.x + d.offset[0] - xExt;
-        const bMaxX = c.x + d.offset[0] + xExt;
-        const bMinY = c.y + d.offset[1] - yExt;
-        const bMaxY = c.y + d.offset[1] + yExt;
+        const cx = Number.isFinite(c.x) ? c.x : 0;
+        const cy = Number.isFinite(c.y) ? c.y : 0;
+        const xe = box.xExtent;
+        const ye = box.yExtent;
+        const hasAxes = !!xe && !!ye && Number.isFinite(xe.x) && Number.isFinite(ye.x);
+        const xExt = hasAxes ? Math.abs(xe.x) + Math.abs(ye.x) : 50;
+        const yExt = hasAxes ? Math.abs(xe.y) + Math.abs(ye.y) : 50;
+        if (!Number.isFinite(xExt) || !Number.isFinite(yExt)) continue;
+        const bMinX = cx + offX - xExt;
+        const bMaxX = cx + offX + xExt;
+        const bMinY = cy + offY - yExt;
+        const bMaxY = cy + offY + yExt;
         if (bMinX < minX) minX = bMinX;
         if (bMaxX > maxX) maxX = bMaxX;
         if (bMinY < minY) minY = bMinY;
@@ -340,7 +376,7 @@ export class GroundManager {
       }
     }
 
-    if (found && Number.isFinite(minX)) {
+    if (found && Number.isFinite(minX) && Number.isFinite(maxX) && Number.isFinite(minY) && Number.isFinite(maxY)) {
       // 外扩 5 米形成基坑施工边界
       const pad = 5.0;
       this.setExcavationBounds([minX - pad, minY - pad, maxX + pad, maxY + pad]);

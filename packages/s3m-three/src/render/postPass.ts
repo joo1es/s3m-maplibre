@@ -12,6 +12,23 @@ export const QUAD_VERT = /* glsl */ `
   }
 `;
 
+/**
+ * 绘图缓冲尺寸归一化：非有限 / 非正 → null（调用方必须跳过这一帧）。
+ *
+ * 为什么不能只在 `createPostTarget` 里 floor：各 pass 用「原始入参」跟缓存尺寸比，
+ * 小数尺寸（如 `devicePixelRatio` 参与后的 100.7）会每帧判定为「变了」而反复
+ * 重建 RT；`NaN` 更糟 —— `NaN === NaN` 恒假，于是每帧 dispose + 重建，显存抖动。
+ * 统一在这里取整并做有限性校验，pass 内部一律用归一化后的值。
+ */
+export function normalizePassSize(
+  width: number,
+  height: number
+): { width: number; height: number } | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
+  if (width <= 0 || height <= 0) return null;
+  return { width: Math.max(1, Math.floor(width)), height: Math.max(1, Math.floor(height)) };
+}
+
 export function createPostTarget(
   width: number,
   height: number,
@@ -21,8 +38,9 @@ export function createPostTarget(
     depth?: boolean;
   } = {}
 ): THREE.WebGLRenderTarget {
-  const w = Math.max(1, Math.floor(width));
-  const h = Math.max(1, Math.floor(height));
+  const size = normalizePassSize(width, height) ?? { width: 1, height: 1 };
+  const w = size.width;
+  const h = size.height;
   const filter = opts.filter ?? THREE.LinearFilter;
   const depth = opts.depth !== false;
   const rt = new THREE.WebGLRenderTarget(w, h, {
@@ -60,9 +78,11 @@ export class FullscreenQuad {
     reset = target === null
   ): void {
     this.mesh.material = material;
+    // 顺序不能反：`resetState()` 会把 three 的状态缓存（含当前绑定的 framebuffer）
+    // 拉回默认，也就是「屏幕」。先 reset 再绑 target，才不会把这一趟画到主屏上去。
+    if (reset) renderer.resetState();
     renderer.setRenderTarget(target);
     renderer.setViewport(0, 0, width, height);
-    if (reset) renderer.resetState();
     renderer.render(this.scene, this.camera);
   }
 

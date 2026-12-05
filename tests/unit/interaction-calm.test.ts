@@ -60,11 +60,13 @@ function treeWithRefinableRoot(): any {
  */
 function spyEnqueue(ts: any): string[] {
   const calls: string[] = [];
-  ts._enqueue = (url: string | null) => {
-    if (!url) return;
+  // 宿主契约要求返回「是否真的进了队列」（配额与 hasChanges 都按它算）
+  ts._enqueue = (url: string | null): boolean => {
+    if (!url) return false;
     calls.push(url);
     // 记得占住「在途」：否则下一帧同一块会被当成没排过，重复入队
     ts.pending.add(url);
+    return true;
   };
   return calls;
 }

@@ -1,3 +1,4 @@
+import { FEATURE_HIDDEN_SENTINEL } from '../../packages/s3m-three/src/render/StyleMaterial';
 /**
  * 实例化单体的回归测试（用仓库里的 comModel 样例，官方导出的实例化白模）
  *
@@ -151,11 +152,11 @@ describe('实例化单体（comModel 样例）', () => {
     // 过滤隐藏：alpha 写 -1，着色器里 discard
     layer.setFilter({ exclude: [smid] });
     layer.flushOverrides();
-    expect(data[base + 3]).toBe(-1);
+    expect(data[base + 3]).toBe(FEATURE_HIDDEN_SENTINEL);
 
     layer.clearFilter();
     layer.flushOverrides();
-    expect(data[base + 3]).not.toBe(-1);
+    expect(data[base + 3]).not.toBe(FEATURE_HIDDEN_SENTINEL);
   });
 
   test('拾取反查：实例序号 → SMID，越界安全', () => {

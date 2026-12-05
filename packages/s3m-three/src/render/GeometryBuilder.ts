@@ -16,6 +16,7 @@ import { createTexture } from './TextureFactory.js';
 import type { TextureCreateOptions } from './TextureFactory.js';
 import { createSharedUniforms, createStyledMaterial } from './StyleMaterial.js';
 import { isTransparentMaterial, minVertexAlpha } from './materialAlpha.js';
+import { markSharedMaterial } from './viewer/materialHelpers.js';
 import type { StyledMaterial } from './StyleMaterial.js';
 import { assembleTileGeometry, LINE_PRIMITIVE, POINT_PRIMITIVE } from '../core/TileGeometry.js';
 import { bakeMercatorOffsets } from '../core/BakeMercator.js';
@@ -46,7 +47,7 @@ let splatMaterial: THREE.ShaderMaterial | null = null;
 
 /** 泼溅材质全瓦片共享：同一套 program / uniform，不为每块瓦片单独编译 */
 function getSplatMaterial(): THREE.ShaderMaterial {
-  splatMaterial ??= createSplatMaterial();
+  splatMaterial ??= markSharedMaterial(createSplatMaterial());
   return splatMaterial;
 }
 
@@ -55,7 +56,10 @@ function getSplatMaterial(): THREE.ShaderMaterial {
  * 把 ndc 换算成像素。还没建过泼溅材质时什么都不做（不为了设置而创建）。
  */
 export function setSplatViewport(width: number, height: number): void {
-  if (splatMaterial) (splatMaterial.uniforms.uViewport!.value as THREE.Vector2).set(width, height);
+  // 画布还没布局 / 被隐藏时宽高是 0，着色器里拿它做分母会产出 Inf/NaN。钳到 1 像素。
+  const w = Number.isFinite(width) && width > 0 ? width : 1;
+  const h = Number.isFinite(height) && height > 0 ? height : 1;
+  if (splatMaterial) (splatMaterial.uniforms.uViewport!.value as THREE.Vector2).set(w, h);
 }
 
 /**
@@ -98,12 +102,20 @@ function buildSplatGeometry(
 
   const geo = createQuadGeometry();
   geo.instanceCount = count;
+
+  // 实例化属性必须是 4 字节对齐的 Float32Array 视图：array 是共享大缓冲的 subarray
+  // 且 byteOffset % 4 !== 0 时，部分驱动的 gl.vertexAttribPointer 会直接报错。
+  // 拷一份对齐的出来兜底（正常数据不受影响，零拷贝路径照走）
+  const alignedF32 = (v: unknown): Float32Array => {
+    const a = v as Float32Array;
+    return a instanceof Float32Array && a.byteOffset % 4 === 0 ? a : Float32Array.from(a as ArrayLike<number>);
+  };
   geo.setAttribute(
     'iCenter',
-    new THREE.InstancedBufferAttribute(posAttr.array as Float32Array, 3)
+    new THREE.InstancedBufferAttribute(alignedF32(posAttr.array), 3)
   );
-  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(scales, 3));
-  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(quats, 4));
+  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(alignedF32(scales), 3));
+  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(alignedF32(quats), 4));
 
   // 颜色优先取 vp 的原始 color 流（u8×4，含 alpha）。
   // prim.attributes.aColor 现在也是 RGBA，但点云这条路径本来就要原始字节
@@ -113,8 +125,11 @@ function buildSplatGeometry(
   const colorAttr = vp.vertexAttributes.find((a) => a.semantic === 'color');
   if (colorAttr && colorAttr.dtype === 'u8') {
     const comp = colorAttr.components ?? 4;
-    // 异常包里 color 流可能比顶点数短：读不到的点保持默认白，不越界
-    const n = Math.min(count, Math.floor(colorAttr.data.length / colorAttr.stride));
+    // 异常包里 color 流可能比顶点数短：读不到的点保持默认白，不越界。
+    // 可用字节数要**先扣掉 offsetInBytes**（流是从数据中部开始的），否则最后一个
+    // 顶点的 o = (n-1)*stride + offsetInBytes 会越过 data 末尾读 undefined
+    const usable = Math.max(0, colorAttr.data.length - colorAttr.offsetInBytes);
+    const n = Math.min(count, Math.floor(usable / colorAttr.stride));
     for (let i = 0; i < n; i++) {
       const o = i * colorAttr.stride + colorAttr.offsetInBytes;
       rgba[i * 4] = colorAttr.data[o]! / 255;
@@ -216,11 +231,13 @@ function medianLongAxis(scales: Float32Array, count: number): number {
 let pointCloudMaterial: THREE.PointsMaterial | null = null;
 function getPointCloudMaterial(): THREE.PointsMaterial {
   if (!pointCloudMaterial) {
-    pointCloudMaterial = new THREE.PointsMaterial({
-      size: 2,
-      sizeAttenuation: false,
-      vertexColors: true,
-    });
+    pointCloudMaterial = markSharedMaterial(
+      new THREE.PointsMaterial({
+        size: 2,
+        sizeAttenuation: false,
+        vertexColors: true,
+      })
+    );
   }
   return pointCloudMaterial;
 }
@@ -467,6 +484,9 @@ export async function buildTileObjects(
         usedTextureKeySet.add(key);
         continue;
       }
+      // 高分替换：旧的那张必须释放，否则每次先低清后高清的瓦片都漏一整张图集
+      // （Bridge@CBD 实测 58.8 MB/张）。独占缓存才回收；外部传进来的共享缓存由调用方管。
+      if (!options.textureCache) prev.dispose();
       textureByCode.delete(key);
     }
     // 建纹理是这条链上最贵的一步之一（解码 + 格式转换 + 尺寸检查）
@@ -517,6 +537,9 @@ export async function buildTileObjects(
     vertexAlphaMin = 1,
     hasMercator = false
   ): StyledMaterial => {
+    // 本材质独占的 clone 纹理（texmodmatrix / addressmode 用）。three 不会自动
+    // 释放 material.map 指向的纹理，必须挂 dispose 监听器自己回收。
+    const ownedClones: THREE.Texture[] = [];
     const m = code !== undefined ? materialByCode.get(code)?.def : undefined;
     const units = materialUnits(m);
     const unit0 = units[0];
@@ -533,6 +556,7 @@ export async function buildTileObjects(
     const texMod = unit0?.texmodmatrix ?? unit0?.matrix;
     if (map && Array.isArray(texMod) && texMod.length === 16 && !isIdentityMatrix4(texMod)) {
       map = map.clone();
+      ownedClones.push(map);
       map.matrixAutoUpdate = false;
       // S3M texmodmatrix 为 4x4 列主序矩阵 [m0..m15]，对应 2D 仿射变换:
       // u' = m[0]*u + m[4]*v + m[12]
@@ -552,6 +576,7 @@ export async function buildTileObjects(
       if (u !== undefined || v !== undefined) {
         if (map.matrixAutoUpdate) {
           map = map.clone();
+          ownedClones.push(map);
         }
         if (u !== undefined) map.wrapS = u === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
         if (v !== undefined) map.wrapT = v === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
@@ -630,6 +655,11 @@ export async function buildTileObjects(
       mat.polygonOffset = true;
       mat.polygonOffsetFactor = options.polygonOffset.factor;
       mat.polygonOffsetUnits = options.polygonOffset.units;
+    }
+    if (ownedClones.length > 0) {
+      mat.addEventListener('dispose', () => {
+        for (const t of ownedClones) t.dispose();
+      });
     }
     return mat;
   };

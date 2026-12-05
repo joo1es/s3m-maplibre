@@ -118,8 +118,10 @@ export abstract class HostRenderer {
     // 因为钩子是构造期一次性绑死的，后续注入方改不了。
     this.viewer = viewer ?? new S3MViewer({
       ...viewerOptions,
-      onRequestRepaint: () => this.requestRepaint(),
-      getBearing: () => this.getBearing(),
+      // 不做 `() => this.requestRepaint()` 的直连：内核可能被多个图层共用，而钩子是
+      // 构造期绑死的。创建者卸载后请求要落到还活着的图层上，见 `_delegateRepaint()`。
+      onRequestRepaint: () => this._delegateRepaint(),
+      getBearing: () => this._delegateBearing(),
       onStats: (s) => this.onStats(s),
       onReady: (e) => this.onReady(e),
       onPick: (r) => this.onPick(r),
@@ -128,20 +130,32 @@ export abstract class HostRenderer {
   }
 
   /**
-   * 内核的**挂载登记表**（按内核实例）：谁先挂的、现在有几个图层在用它。
+   * 内核的**挂载登记表**（按内核实例）：现在有几个图层在用它，以及分别是哪几个。
    *
    * 不能只看 `viewer.renderer` 判断「挂过没有」：那分不清「同一个图层因上下文丢失
    * 重新 onAdd」（应走 restoreContext 原地换新 renderer）与「另一个图层第一次挂
    * 同一个共享内核」（应什么都不做）—— 两者 renderer 都非空，混为一谈会把共用
    * 内核的 renderer 反复重建，那比当初建 N 个还糟。
    *
-   * 记引用数而不是只记 owner，是因为**卸载顺序不可控**：宿主先摘哪个图层是它自己的
-   * 事，只认 owner 的话，创建者先走就会把别人还在用的内核一起拆掉。
+   * 记的是**图层集合**而不是单个 `owner`，因为：
+   *   - 卸载顺序不可控。只认 owner 的话，创建者先走就把「谁是 owner」这条信息变成
+   *     死指针：剩下的图层既没法走「自己挂过 → 恢复上下文」那条路（`owner !== this`），
+   *     又会在自己上下文丢失时永远拿不到 restoreContext —— 整个内核黑屏。
+   *   - 重绘请求 / 方位角这类宿主钩子是构造期绑死的（见构造函数），绑定对象是创建者；
+   *     创建者卸载之后要靠这份集合把请求转交给还活着的图层。
    */
-  private static readonly _mounts = new WeakMap<S3MViewer, { owner: HostRenderer; refs: number }>();
+  private static readonly _mounts = new WeakMap<S3MViewer, { refs: number; layers: Set<HostRenderer> }>();
 
   /** 本实例是否已登记在这个内核的引用里（onAdd 可能被重复触发，必须幂等） */
   private _viewerMounted = false;
+  /**
+   * 本实例是否**曾经**挂过这个内核（含后来 onRemove 掉的情况）。
+   *
+   * 用来区分「同一图层先 onRemove 再 onAdd」（内核的 renderer 已经随旧上下文失效，
+   * 必须 restoreContext）与「另一个图层第一次挂共享内核」（什么都不做）。
+   * 只看当前是否登记在集合里分不出这两种 —— 前者登记已经被自己摘掉了。
+   */
+  private _viewerMountedOnce = false;
 
   /**
    * 宿主能力的钩子：请求下一帧重绘。
@@ -161,19 +175,21 @@ export abstract class HostRenderer {
     const entry = HostRenderer._mounts.get(this.viewer);
 
     if (entry) {
-      if (entry.owner === this) {
+      if (this._viewerMounted) {
         // 上下文恢复路径：onAdd 被再次触发（map.addLayer），原地换新 renderer，
         // 保留已加载的场景与瓦片，不重建、不重拉。
         this.viewer.restoreContext(gl);
         return;
       }
-      // 另一个图层已经挂上了这个共享内核：直接复用，既不 mount 也不 restore
-      // （restoreContext 会重建 renderer，等于把「省下来的那份」又还回去了）。
-      // onAdd 可能被重复触发，引用数只加一次。
-      if (!this._viewerMounted) {
-        entry.refs++;
-        this._viewerMounted = true;
-      }
+      // 本图层当前没登记在这个内核上：要么它之前挂过（先 onRemove 再 onAdd），
+      // 要么是另一个图层第一次来共用。前者必须恢复上下文（内核的 renderer 可能已经
+      // 随旧上下文失效），后者什么都不做 —— 判据必须在登记之前取。
+      const wasMountedBefore = this._viewerMountedOnce;
+      entry.refs++;
+      entry.layers.add(this);
+      this._viewerMounted = true;
+      this._viewerMountedOnce = true;
+      if (wasMountedBefore) this.viewer.restoreContext(gl);
       return;
     }
 
@@ -181,14 +197,16 @@ export abstract class HostRenderer {
       // 兜底：内核已被挂载过但没走这条登记（如外部直接替换了 viewer 实例）。
       // 维持旧语义 —— 有 renderer 就走上下文恢复，而不是重复 mount。
       this.viewer.restoreContext(gl);
-      HostRenderer._mounts.set(this.viewer, { owner: this, refs: 1 });
+      HostRenderer._mounts.set(this.viewer, { refs: 1, layers: new Set([this]) });
       this._viewerMounted = true;
+      this._viewerMountedOnce = true;
       return;
     }
 
     this.viewer.mount(canvas, gl);
-    HostRenderer._mounts.set(this.viewer, { owner: this, refs: 1 });
+    HostRenderer._mounts.set(this.viewer, { refs: 1, layers: new Set([this]) });
     this._viewerMounted = true;
+    this._viewerMountedOnce = true;
   }
 
   /** 卸载渲染内核（保留已加载的瓦片，下次 mount 可复用） */
@@ -202,6 +220,7 @@ export abstract class HostRenderer {
 
     if (this._viewerMounted) {
       entry.refs--;
+      entry.layers.delete(this);
       this._viewerMounted = false;
     }
     // 还有别的图层在共用这个内核：只摘自己的数据集（调用方负责），内核不能拆
@@ -209,6 +228,35 @@ export abstract class HostRenderer {
 
     HostRenderer._mounts.delete(this.viewer);
     this.viewer.unmount();
+  }
+
+  /**
+   * 把「请求下一帧」转交给还在使用这个内核的其它图层。
+   *
+   * 共享内核时，`onRequestRepaint` 钩子是创建者构造期绑死的闭包。创建者一卸载，
+   * 那个闭包指向的 `map` 就没了 —— 内核再要重绘也只会打到一张已摘掉的地图上，
+   * 表现是「剩下的图层一直不出新瓦片」。这里改成先看登记表：自己不在了就问同伴。
+   */
+  private _delegateRepaint(): void {
+    const entry = HostRenderer._mounts.get(this.viewer);
+    if (entry && !entry.layers.has(this)) {
+      const alive = [...entry.layers][0];
+      if (alive) {
+        alive.requestRepaint();
+        return;
+      }
+    }
+    this.requestRepaint();
+  }
+
+  /** 方位角同理：问还活着的图层（灯光跟随视角靠它） */
+  private _delegateBearing(): number {
+    const entry = HostRenderer._mounts.get(this.viewer);
+    if (entry && !entry.layers.has(this)) {
+      const alive = [...entry.layers][0];
+      if (alive) return alive.getBearing();
+    }
+    return this.getBearing();
   }
 
   /* ----------------------------------------------------------------- 每帧驱动 */
@@ -243,10 +291,14 @@ export abstract class HostRenderer {
       if (this.viewer.animator.has('projection.t')) this.viewer.animator.cancel('projection.t');
       this._projectionT = targetT;
       this.requestRepaint();
+      // 立即生效也是「完成」：使用者的 onComplete 不能因为没走动画就被吞掉
+      transition?.onComplete?.();
       return;
     }
 
     this._ensureProjectionChannel();
+    // 使用者自己的 onComplete 不能被内部回调顶掉：先存下来，动画真正结束时一起调
+    const userOnComplete = transition?.onComplete;
     this.viewer.animator.to('projection.t', targetT, {
       ...transition,
       duration,
@@ -254,6 +306,7 @@ export abstract class HostRenderer {
       onComplete: () => {
         this._projectionT = targetT;
         this.requestRepaint();
+        userOnComplete?.();
       },
     });
     this.requestRepaint();

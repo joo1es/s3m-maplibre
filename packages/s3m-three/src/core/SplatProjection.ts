@@ -76,6 +76,19 @@ export interface SplatScreenAxes {
  * 调用方用 `clip.xy += (position.x*A + position.y*B) * clip.w` 出顶点。
  */
 export function splatScreenAxes(o: SplatScreenAxesOptions): SplatScreenAxes | null {
+  // 视口退化（0 宽 / 0 高 / 非有限）时直接剔除。
+  // 后面 `lpx = 2 * LOW_PASS / viewportWidth` 会变成 Infinity / NaN，
+  // 于是 d00 / 特征值 / 半轴全是 NaN，而剔除判据 `ca < cullPixels` 对 NaN 恒为 false ——
+  // NaN 的轴一路传到 GPU，整片泼溅渲染成随机三角面（视口还没布局完的那一帧最常见）。
+  if (
+    !Number.isFinite(o.viewportWidth) ||
+    !Number.isFinite(o.viewportHeight) ||
+    o.viewportWidth <= 0 ||
+    o.viewportHeight <= 0
+  ) {
+    return null;
+  }
+
   const p = o.projection.elements; // 列主序
   const cx = o.center[0]!, cy = o.center[1]!, cz = o.center[2]!;
 
@@ -153,13 +166,21 @@ export function splatScreenAxes(o: SplatScreenAxesOptions): SplatScreenAxes | nu
   const l2 = Math.max(mid - disc, 0);
 
   let v1x = c01, v1y = l1 - d00;
-  const vlen = Math.hypot(v1x, v1y);
-  if (vlen > 1e-20) {
-    v1x /= vlen;
-    v1y /= vlen;
+  if (c01 === 0) {
+    // 对角矩阵：特征向量就是坐标轴。必须显式取，不能靠 `l1 - d00` 归一化 ——
+    // 对 d00 > d11 的**水平**椭圆，l1 与 d00 只差 1 ULP（~1e-18），归一化
+    // `(0, ±1e-18)` 会得到 `(0, ±1)`，长短轴当场互换（椭圆被转 90°）。
+    v1x = d00 >= d11 ? 1 : 0;
+    v1y = d00 >= d11 ? 0 : 1;
   } else {
-    v1x = 1;
-    v1y = 0;
+    const vlen = Math.hypot(v1x, v1y);
+    if (vlen > 1e-20) {
+      v1x /= vlen;
+      v1y /= vlen;
+    } else {
+      v1x = 1;
+      v1y = 0;
+    }
   }
 
   let r1 = SPLAT_SIGMA * Math.sqrt(Math.max(l1, 0));

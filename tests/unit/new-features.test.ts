@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test';
 import * as THREE from 'three';
 import { S3MLayer } from '../../packages/s3m-maplibre/src/index';
 import { S3MTileset } from '../../packages/s3m-three/src/tileset/S3MTileset';
-import { createStyledMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
+import { createStyledMaterial, FEATURE_HIDDEN_SENTINEL } from '../../packages/s3m-three/src/render/StyleMaterial';
 
 const mkLayer = (opts: ConstructorParameters<typeof S3MLayer>[0] = {}) => new S3MLayer(opts);
 
@@ -112,6 +112,31 @@ describe('2.5 单体独立透明度（状态纹理第 2 行 alpha）', () => {
     expect(mat.transparent).toBe(false);
   });
 
+
+  /**
+   * Row 0 的 alpha 同时是「单体拔高」。旧哨兵是 `-1`（着色器判 `a < -0.5`），
+   * 于是任何下沉超过 0.5 米的单体（地下室、下沉广场、桥下净空）都被当成「已隐藏」
+   * 直接 discard —— 整栋楼消失，而 `setFeatureStyle({ elevation })` 完全合法。
+   *
+   * 哨兵改成浮点远端值以后，负高程必须原样写进去。
+   */
+  test('负高程（-3 米）必须按高程写，不能被当成隐藏', () => {
+    const layer = mkLayer({ configUrl: 'http://example.com/config.json' });
+    const mesh = mkStyledMesh(layer, 103);
+
+    layer.setFeatureStyle(103, { elevation: -3 });
+    (layer.viewer as any)._applyOverridesToMesh(mesh);
+
+    const mat = mesh.material as unknown as {
+      userData: { uBatchTex: { value: { image: { data: Float32Array; width: number } } } };
+    };
+    const data = mat.userData.uBatchTex.value.image.data;
+    expect(data[3]).toBeCloseTo(-3, 5);
+    expect(data[3]).not.toBe(FEATURE_HIDDEN_SENTINEL);
+    // 着色器判定阈值必须远在真实高程之外
+    expect(FEATURE_HIDDEN_SENTINEL).toBeLessThan(-1e30);
+  });
+
   test('opacity <= 0 等价 hidden，走 Row 0 隐藏位', () => {
     const layer = mkLayer({ configUrl: 'http://example.com/config.json' });
     const mesh = mkStyledMesh(layer, 102);
@@ -123,7 +148,7 @@ describe('2.5 单体独立透明度（状态纹理第 2 行 alpha）', () => {
       userData: { uBatchTex: { value: { image: { data: Float32Array; width: number } } } };
     };
     const tex = mat.userData.uBatchTex.value;
-    expect(tex.image.data[3]).toBe(-1); // Row 0 hidden
+    expect(tex.image.data[3]).toBe(FEATURE_HIDDEN_SENTINEL); // Row 0 hidden
     expect(tex.image.data[tex.image.width * 4 + 3]).toBe(0);
   });
 });

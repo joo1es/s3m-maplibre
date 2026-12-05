@@ -69,6 +69,7 @@ import {
   xmlBlocks,
   xmlTag as tag,
 } from './BinaryReader.js';
+import { describeImageSize, isSaneImageSize } from './imageLimits.js';
 import type {
   Geode,
   GeoPackageEntry,
@@ -408,9 +409,20 @@ function applyQuantBox(position: Float32Array, box: Float32Array): boolean {
     if (!(Math.abs(min[a]!) <= 1.001 && Math.abs(max[a]!) <= 1.001)) return false;
   }
   for (let a = 0; a < 3; a++) {
+    // 包围盒的上下界也可能写反（生产端按 min/max 顺序不保证），先归正
+    const lo = Math.min(box[a]!, box[a + 3]!);
+    const hi = Math.max(box[a]!, box[a + 3]!);
     const span = max[a]! - min[a]!;
-    const scale = (box[a + 3]! - box[a]!) / (span > 1e-6 ? span : 1);
-    const base = box[a]! - (span > 1e-6 ? min[a]! * scale : (box[a + 3]! - box[a]!) / 2);
+    if (span <= 1e-6) {
+      // 退化轴（平面网格：所有顶点在同一个 z 上）。旧实现在这里还按
+      // `base + v * scale` 算：v 是常数、scale 是整段跨度，于是整片被推到
+      // 包围盒的**某一侧面上**（盒反转时更会推到盒外）。全部落到盒中心才对。
+      const center = (lo + hi) / 2;
+      for (let i = a; i < position.length; i += 3) position[i] = center;
+      continue;
+    }
+    const scale = (hi - lo) / span;
+    const base = lo - min[a]! * scale;
     for (let i = a; i < position.length; i += 3) position[i] = base + position[i]! * scale;
   }
   return true;
@@ -482,6 +494,10 @@ function readGeometry(
       : u32At(posStart + V * 16) === V
         ? 16
         : 12;
+    // 每个顶点至少 12 字节（vec3），不够就是畸形字段 —— 先判再分配
+    if (V * 12 > br.remaining) {
+      throw new Error(`[s3m] S3M 1.x 顶点数与剩余字节不符：网格 ${geoName} V=${V}`);
+    }
     const position = new Float32Array(V * 3);
     for (let i = 0; i < V; i++) {
       const x = br.f32();
@@ -550,6 +566,11 @@ function readGeometry(
     if (primitiveType === 2 && indexCount % 2 !== 0) {
       throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} 线段索引数 ${indexCount} 非 2 的倍数`);
     }
+    // 先按剩余字节判：畸形 indexCount 会让 `new Uint32Array(indexCount)`
+    // 直接要 16 GB。每个索引至少占一个字节宽度，剩余字节不够就一定读不完。
+    if (indexCount * (wide ? 4 : 2) > br.remaining) {
+      throw new Error(`[s3m] S3M 1.x 索引数与剩余字节不符：网格 ${geoName} count=${indexCount}`);
+    }
     const indices = wide ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
     for (let i = 0; i < indexCount; i++) indices[i] = wide ? br.u32() : br.u16();
     if (br.offset > geoSize) throw new Error(`[s3m] S3M 1.x 索引越界：网格 ${geoName}`);
@@ -605,6 +626,10 @@ function readTextures(br: BinaryReader, texSize: number): Record<string, S3MText
     const format = br.u32();
     const size = br.u32();
     br.u32(); // flag
+    // 宽高也是 u32 直读：0 或 42 亿都会让下游算出一片空 / 巨额分配
+    if (!isSaneImageSize(width, height)) {
+      throw new Error(`[s3m] S3M 1.x 纹理尺寸异常：${id} ${describeImageSize(width, height)}`);
+    }
     if (br.offset + size > texSize + 4) throw new Error(`[s3m] S3M 1.x 纹理越界：${id}`);
     out[id] = {
       code: id,

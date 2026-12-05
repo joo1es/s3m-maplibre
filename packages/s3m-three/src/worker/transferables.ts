@@ -56,3 +56,24 @@ export function collectTransferables(root: unknown): ArrayBuffer[] {
   walk(root, 0);
   return [...buffers];
 }
+
+/**
+ * 合并多份传输清单并去重。
+ *
+ * 必须去重：`tile` 与 `geometry` 可能引用**同一个** `atlasRects` 缓冲（几何组装时
+ * 直接复用了瓦片里的数组），两份清单拼起来就出现重复条目 —— 结构化克隆会当场抛
+ * `DataCloneError`，整块瓦片解析失败（表现为「某些瓦片永远加载不出来」）。
+ */
+export function mergeTransfer(...lists: Array<ArrayBuffer[] | undefined>): ArrayBuffer[] {
+  const out: ArrayBuffer[] = [];
+  const seen = new Set<ArrayBuffer>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const buf of list) {
+      if (seen.has(buf)) continue;
+      seen.add(buf);
+      out.push(buf);
+    }
+  }
+  return out;
+}

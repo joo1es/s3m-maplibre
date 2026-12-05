@@ -463,6 +463,20 @@ export const GLSL_SAMPLE_BATCH = /* glsl */ `
   }
 `;
 
+/**
+ * 单体隐藏哨兵：写在状态纹理 Row 0 的 alpha 里（这一格同时是「单体拔高」）。
+ *
+ * 取浮点远端值而不是以前的 `-1`：`-1` 是**合法高程**，任何下沉超过 0.5 米的单体
+ * （地下室、下沉广场、桥下净空）都会被当成「已隐藏」直接 discard —— 整栋楼消失，
+ * 而且 API（`setFeatureStyle({ elevation })`）完全合法，使用者只会觉得见了鬼。
+ * 取值必须**在 f32/f64 里都精确可表示**：状态纹理是 Float32Array，`-3e38` 这种
+ * 十进制常数写进去会被舍入（`-3.0000000054977558e+38`），`=== 常量` 永远不成立。
+ * `2^127` 是 2 的幂，两边都精确。真实高程永远到不了这个量级。
+ */
+export const FEATURE_HIDDEN_SENTINEL = -(2 ** 127);
+/** 着色器侧的判定阈值（任何低于它的 a 都视为隐藏） */
+const FEATURE_HIDDEN_TEST = '-1.0e30';
+
 const GLSL_BATCH_ROW_SAMPLERS = /* glsl */ `
   vec4 s3mSampleBatchRow0( sampler2D texA, sampler2D texB, vec2 uv, float mixVal ) {
     vec4 vA = texture2D( texA, uv );
@@ -471,7 +485,7 @@ const GLSL_BATCH_ROW_SAMPLERS = /* glsl */ `
     vec4 res = mix( vA, vB, mixVal );
     if ( vA.r < 0.0 && vB.r >= 0.0 ) res.rgb = vB.rgb;
     else if ( vA.r >= 0.0 && vB.r < 0.0 ) res.rgb = vA.rgb;
-    if ( vA.a < -0.5 || vB.a < -0.5 ) res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
+    if ( vA.a < ${FEATURE_HIDDEN_TEST} || vB.a < ${FEATURE_HIDDEN_TEST} ) res.a = ( mixVal >= 0.5 ) ? vB.a : vA.a;
     return res;
   }
 
@@ -535,8 +549,8 @@ export function glslBatchPathTransform(opts: {
       }
   `;
   const branch = opts.onHidden
-    ? `if ( bState.a < -0.5 ) { ${opts.onHidden} } else { ${body} }`
-    : `if ( bState.a >= -0.5 ) { ${body} }`;
+    ? `if ( bState.a < ${FEATURE_HIDDEN_TEST} ) { ${opts.onHidden} } else { ${body} }`
+    : `if ( bState.a >= ${FEATURE_HIDDEN_TEST} ) { ${body} }`;
   return /* glsl */ `
     if ( uBatchTexActive > 0 && ${opts.batchVar} >= 0.0 ) {
       float s3mU = ( ${opts.batchVar} + 0.5 ) / uBatchTexWidth;
@@ -660,7 +674,7 @@ const VERT_ELEVATION = /* glsl */ `
   if ( uBatchTexActive > 0 && s3mBatchElev >= 0.0 ) {
     float s3mU = ( s3mBatchElev + 0.5 ) / uBatchTexWidth;
     vec4 bState = s3mSampleBatchRow0( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-    if ( bState.a < -0.5 ) {
+    if ( bState.a < ${FEATURE_HIDDEN_TEST} ) {
       transformed = vec3( 0.0 );
     }
   }
@@ -737,8 +751,11 @@ const FRAG_PARS = /* glsl */ `
    * 一个巨大导数，GPU 直接把整块砖采成最糊的 mip，表现为每块砖边缘一条暗线。
    */
   void s3mMipLevel( vec2 uv, vec2 texSize, float maxMip, out float mip ) {
-    vec2 dx = dFdx( uv * texSize.x );
-    vec2 dy = dFdy( uv * texSize.y );
+    // 导数是 vec2：x/y 分量必须各自乘对应的 texSize.x / texSize.y。
+    // 原来用标量 texSize.x / texSize.y 分别乘整个 uv，非方形图集
+    // 会把两个方向都按同一个尺度算，导数偏斜 → LOD 选错，远处整片糊或闪烁。
+    vec2 dx = dFdx( uv * texSize );
+    vec2 dy = dFdy( uv * texSize );
     float dotX = dot( dx, dx );
     float dotY = dot( dy, dy );
     float dMax = max( dotX, dotY );
@@ -990,7 +1007,7 @@ const FRAG_COLOR = /* glsl */ `
     // 用取整后的 id 采样：否则逐像素的插值误差会让纹素在边界上来回跳，同样出彩色噪点
     float s3mU = ( s3mBid + 0.5 ) / uBatchTexWidth;
     vec4 bState = s3mSampleBatchRow0( uBatchTex, uBatchTex2, vec2( s3mU, 0.08333333 ), uBatchMix );
-    if ( bState.a < -0.5 ) {
+    if ( bState.a < ${FEATURE_HIDDEN_TEST} ) {
       discard; // 属于被过滤隐藏的单体
     }
     if ( bState.r >= 0.0 ) {
@@ -1148,10 +1165,12 @@ export interface StyledMaterialOptions {
 const FRAG_NORMAL = /* glsl */ `
   if ( uFlatShading > 0.5 ) {
     vec3 s3mFlatN = normalize( cross( dFdx( vS3MViewPos ), dFdy( vS3MViewPos ) ) );
-    #ifdef USE_DOUBLE_SIDED
+    // three 的 define 是 DOUBLE_SIDED / FLIP_SIDED，没有 USE_ 前缀 —— 写错等于
+    // 分支永远不生效，双面材质的平面着色法线不翻面，背面光照整体反相。
+    #ifdef DOUBLE_SIDED
       s3mFlatN = s3mFlatN * ( float( gl_FrontFacing ) * 2.0 - 1.0 );
     #endif
-    #ifdef USE_FLIP_SIDED
+    #ifdef FLIP_SIDED
       s3mFlatN = - s3mFlatN;
     #endif
     normal = s3mFlatN;
@@ -1268,7 +1287,11 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
       .replace('#include <common>', `#include <common>\n${VERT_PARS}`)
       .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>\n${VERT_SETUP}`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>\n${VERT_ELEVATION}`)
-      .replace('#include <worldpos_vertex>', VERT_WORLD);
+      // `VERT_WORLD` 只写自己的 varying，**不能**顺手把 three 的 `worldpos_vertex` 删掉：
+      // 那个 include 才会声明 `worldPosition`，而 `#include <shadowmap_vertex>` /
+      // `#include <envmap_vertex>` 都在读它。替换掉就等于把变量声明一起删了 ——
+      // 一旦启用阴影或 `setEnvironment()`（USE_ENVMAP），GLSL 直接编译失败、整层黑屏。
+      .replace('#include <worldpos_vertex>', `${VERT_WORLD}\n#include <worldpos_vertex>`);
 
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>\n${FRAG_PARS}${direct ? FRAG_DIRECT_PARS : ''}`)
@@ -1400,7 +1423,9 @@ const OUTLINE_VERT = /* glsl */ `
       onHidden: 'vSel = 0.0;',
       headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
     })}
-    vec3 p = position + ( s3mRot * normal ) * uWidth * vSel;
+    // 外扩量必须在**未旋转的局部空间**里加：下一行会把整个 p 绕 pivot 转一次，
+    // 法线再乘一次 s3mRot 就等于转了 2θ —— 旋转过的单体轮廓会扭/内陷。
+    vec3 p = position + normal * uWidth * vSel;
     p = s3mRot * ( p - s3mPivot ) + s3mPivot + s3mCustomOffset;
     p.z += vSel * uElevation;
     gl_Position = projectionMatrix * modelViewMatrix * vec4( p, 1.0 );
@@ -1500,5 +1525,7 @@ export function createOutlineMaterial(
     polygonOffsetUnits: 1,
   }) as OutlineMaterial;
   (mat.userData as Record<string, unknown>).isOutline = true;
+  // viewer 级单例：所有选中网格共用这一份，卸载任意一块瓦片都不能把它 dispose 掉
+  (mat.userData as Record<string, unknown>).s3mShared = true;
   return mat;
 }

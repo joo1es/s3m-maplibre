@@ -28,6 +28,24 @@ export const MIP_COLUMN_MAX_ERROR = 20;
 const px = (rgba: Uint8Array, w: number, x: number, y: number): number => (y * w + x) * 4;
 
 /**
+ * rect 是否完全落在图集内（且是整数、非退化）。
+ *
+ * 没有这道校验时，一个越界的 rect（来自解析层的畸形 subTexInfo）会让
+ * `repairMipColumn` 把像素写到**相邻精灵**的像素上（串行覆写），或者写到
+ * 数组之外（TypedArray 越界写是静默丢弃，于是「修了但什么都没变」）。
+ */
+function rectInAtlas(rgba: Uint8Array, atlasW: number, rect: SpriteRect): boolean {
+  if (!Number.isInteger(atlasW) || atlasW <= 0) return false;
+  if (!Number.isInteger(rect.x) || !Number.isInteger(rect.y)) return false;
+  if (!Number.isInteger(rect.w) || !Number.isInteger(rect.h)) return false;
+  if (rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0) return false;
+  if (rect.x + rect.w > atlasW) return false;
+  const atlasH = Math.floor(rgba.length / (atlasW * 4));
+  if (rect.y + rect.h > atlasH) return false;
+  return true;
+}
+
+/**
  * 该精灵的右列 m1 块是否真的等于「左 2/3 的 1/2 面积平均」。
  *
  * 只比不透明像素：透明填充处的 RGB 没有意义（与 `AtlasUpgrade` 的口径一致）。
@@ -38,6 +56,9 @@ export function hasMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect)
   const cw = Math.min(baseW >> 1, outW);
   const ch = rect.h >> 1;
   if (cw < 2 || ch < 2) return true; // 太小，无从判断，按「有」处理（保持原行为）
+  // rect 越出图集时不能判「没有列」：那会让调用方去「修」一个不存在的区域，
+  // 顺手把相邻精灵的像素覆写掉。
+  if (!rectInAtlas(rgba, atlasW, rect)) return true;
 
   let err = 0;
   let n = 0;
@@ -70,14 +91,23 @@ export function hasMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect)
  * 布局与 `StyleMaterial.s3mAtlasLod` 严格对应：第 m 级块的顶边在 rect 高度的
  * `(2^(m-1)-1)/2^(m-1)` 处（m1 @ 0、m2 @ h/2、m3 @ 3h/4、m4 @ 7h/8 …），
  * 每级宽 = 左 2/3 宽的 1/2^m，左对齐到列首。
+ *
+ * 列宽只有 `w/3`，而 `baseW / 2^m` 常常比它大半个像素（例如 w=16 → baseW=11，
+ * m=1 时 5.5）。旧实现拿 `Math.round` 取整后一旦超过列宽就 `break` —— 对
+ * `w ≡ 4 (mod 6)`（含全部 2 的偶数次幂：16/64/256/1024/4096）**一级都不补**，
+ * 调用方却照常记「已修复」。现在按列宽夹住，补齐整列。
+ *
+ * @returns 实际写入的像素数（0 = 什么都没补，调用方据此决定要不要算「修过」）
  */
-export function repairMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect): void {
+export function repairMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRect): number {
+  if (!rectInAtlas(rgba, atlasW, rect)) return 0;
   const baseW = Math.round((rect.w * 2) / 3);
   const colW = rect.w - baseW;
-  if (colW <= 0) return;
+  if (colW <= 0) return 0;
+  let written = 0;
   const levels = Math.floor(Math.log2(Math.max(2, Math.min(baseW, rect.h))));
   for (let m = 1; m <= levels; m++) {
-    const cw = Math.max(1, Math.round(baseW / 2 ** m));
+    const cw = Math.min(colW, Math.max(1, Math.round(baseW / 2 ** m)));
     const ch = Math.max(1, Math.round(rect.h / 2 ** m));
     if (cw > colW || ch > rect.h) break;
     const oy = rect.y + Math.round((rect.h * (2 ** (m - 1) - 1)) / 2 ** (m - 1));
@@ -103,9 +133,11 @@ export function repairMipColumn(rgba: Uint8Array, atlasW: number, rect: SpriteRe
         rgba[o + 1] = Math.round(g / k);
         rgba[o + 2] = Math.round(b / k);
         rgba[o + 3] = Math.round(a / k);
+        written++;
       }
     }
   }
+  return written;
 }
 
 /**
@@ -120,8 +152,9 @@ export function repairAtlasMipColumns(rgba: Uint8Array, atlasW: number, rects: r
     const baseW = Math.round((rect.w * 2) / 3);
     if (rect.w - baseW !== Math.round(rect.w / 3)) continue;
     if (hasMipColumn(rgba, atlasW, rect)) continue;
-    repairMipColumn(rgba, atlasW, rect);
-    fixed++;
+    // 只有真的写进去了才算「修过」：旧实现无论补没补都 `fixed++`，
+    // 于是「零修补」也会报告成功，排查时完全看不出问题。
+    if (repairMipColumn(rgba, atlasW, rect) > 0) fixed++;
   }
   return fixed;
 }

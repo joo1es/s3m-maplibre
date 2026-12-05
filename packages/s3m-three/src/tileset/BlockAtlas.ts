@@ -56,9 +56,26 @@ export interface BlockAtlasHost {
   readonly atlasUpgradeSkipped: Map<string, string>;
 }
 
+/** `.texblock` 的失败是不是「服务端明确说没有」 */
+function isPermanentTexblockError(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  return status === 404 || status === 410;
+}
+
 export class BlockAtlas {
   /** 进行中的 leaf 请求（stem → Promise），跨瓦片并发时同名只发一次 */
   private readonly _leafPending = new Map<string, Promise<void>>();
+  /**
+   * 瞬时失败后的冷却表（stem → 可重试的时间戳）。
+   *
+   * 旧实现把失败直接写成 `leafRequestCache.set(stem, null)` —— 那是**永久**结论：
+   * 一个 5xx / 断网 / 超时的 .texblock，会让这张图集在整个会话里都停留在低清版本，
+   * 而且连「重试」这条路都被标记堵死。改成冷却窗口：窗口内跳过（避免每帧重发请求），
+   * 窗口外自然重试。
+   */
+  private readonly _leafCooldown = new Map<string, number>();
+  /** 瞬时失败的重试间隔（毫秒） */
+  private static readonly LEAF_RETRY_MS = 30_000;
   /**
    * 已经告警过的图集 id。
    *
@@ -69,11 +86,34 @@ export class BlockAtlas {
 
   constructor(private readonly host: BlockAtlasHost) {}
 
+  /**
+   * 带容量上限的写入。
+   *
+   * 三个细节都是必需的：
+   *   - **命中已有 key 要重插**，让它回到队尾，否则 Map 的插入序退化成 FIFO
+   *     （热点图集被反复使用却仍然是最早被淘汰的那条）；
+   *   - **用 `while` 而不是 `if`**：运行中把 `maxImageCache` 调小后，一次插入只踢一条
+   *     永远追不上上限；
+   *   - **上限先净化**：NaN 会让 `size > NaN` 恒假（缓存无上限，显存一路涨），
+   *     0 / 负数会让每条记录刚写就被踢（缓存等于没有，每帧重复发 `.texblock` 请求）。
+   */
   private _putLru<V>(cache: Map<string, V>, key: string, val: V): void {
-    if (cache.size >= this.host.imageCacheLimit() && !cache.has(key)) {
+    if (cache.has(key)) cache.delete(key);
+    Map.prototype.set.call(cache, key, val);
+    const rawLimit = this.host.imageCacheLimit();
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.max(1, Math.floor(rawLimit)) : 128;
+    while (cache.size > limit) {
       const oldestKey = cache.keys().next().value;
-      if (oldestKey !== undefined) cache.delete(oldestKey);
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
     }
+  }
+
+  /** 命中即刷新热度（LRU 的「U」） */
+  private _touch<V>(cache: Map<string, V>, key: string): void {
+    if (!cache.has(key)) return;
+    const val = cache.get(key)!;
+    cache.delete(key);
     Map.prototype.set.call(cache, key, val);
   }
 
@@ -84,6 +124,7 @@ export class BlockAtlas {
 
   /** 读取外部图集 */
   getExternalAtlas(id: string): S3MBlockAtlasImage | null | undefined {
+    this._touch(this.host.externalAtlasCache, id);
     return this.host.externalAtlasCache.get(id);
   }
 
@@ -94,6 +135,7 @@ export class BlockAtlas {
 
   /** 读取 leaf 记录段 */
   getLeafRecords(name: string): S3MBlockAtlasImage[] | null | undefined {
+    this._touch(this.host.leafRequestCache, name);
     return this.host.leafRequestCache.get(name);
   }
 
@@ -313,12 +355,19 @@ export class BlockAtlas {
           //   （Tile_6_000000 实测 16 条），第一条未必是这张图集。实测 3D-CBD-2 的
           //   子瓦就是这样：元信息要 1536x1024，取第一条拿到 384x256（0.25 倍），
           //   rectScale 一写就把整块瓦片的 rect 缩到角落里。
-          const hit = pickAtlasCandidate(recs, n) ?? pickAtlasCandidate(recs, id);
+          const hit =
+            pickAtlasCandidate(recs, n, false) ??
+            pickAtlasCandidate(recs, id, false) ??
+            pickAtlasCandidate(recs, n);
           if (hit) {
             candidate = hit;
             break;
           }
         }
+        // 记录还没到手（.texblock 这轮失败、正在冷却重试）就**不能写 null**：
+        // null 是「确认没有可用整图」的永久结论，一次 5xx 会让这张图集在整个会话里
+        // 再也不升级（一直糊着），而且没人会再试。
+        if (!candidate && plan.plain.some((n) => this._leafCooldown.has(n))) continue;
         this.putExternalAtlas(id, candidate);
       }
       if (candidate) {
@@ -378,6 +427,11 @@ export class BlockAtlas {
   /** 同名子请求去重：命中缓存立即返回；否则共享进行中的 Promise（跨瓦片并发只发一次） */
   ensureLeafFetch(stem: string, start: () => Promise<void>): Promise<void> {
     if (this.host.leafRequestCache.has(stem)) return Promise.resolve();
+    const until = this._leafCooldown.get(stem);
+    if (until !== undefined) {
+      if (performance.now() < until) return Promise.resolve();
+      this._leafCooldown.delete(stem);
+    }
     const inflight = this._leafPending.get(stem);
     if (inflight) return inflight;
     const p = start().finally(() => this._leafPending.delete(stem));
@@ -389,7 +443,13 @@ export class BlockAtlas {
     const url = resolveUrl(dirOf(baseUrl), rel);
     if (!url) throw new Error('无法拼出 URL');
     const res = await authFetch(url, this.host.authenticate, 'texblock');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      // 带上状态码：404 / 410 是「服务端明确说没有这个文件」，可以判永久；
+      // 其余（5xx / 429 / 断网）是瞬时故障，只进冷却窗口，别写永久结论。
+      const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
     return { url, segments: await parseTexblockSegments(await res.arrayBuffer()) };
   }
 
@@ -406,7 +466,14 @@ export class BlockAtlas {
       names.forEach((n, i) => this.putLeafRecords(n, segments[i]!));
     } catch (e) {
       console.warn('[s3m] leaf pack 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
-      for (const n of names) if (!this.host.leafRequestCache.has(n)) this.putLeafRecords(n, null);
+      // 冷却而不是写 null：见 `_leafCooldown` 的注释
+      const permanent = isPermanentTexblockError(e);
+      const until = performance.now() + BlockAtlas.LEAF_RETRY_MS;
+      for (const n of names) {
+        if (this.host.leafRequestCache.has(n)) continue;
+        if (permanent) this.putLeafRecords(n, null);
+        else this._leafCooldown.set(n, until);
+      }
     }
   }
 
@@ -418,7 +485,11 @@ export class BlockAtlas {
       this.putLeafRecords(stem, segments.flat());
     } catch (e) {
       console.warn('[s3m] leaf texblock 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
-      if (!this.host.leafRequestCache.has(stem)) this.putLeafRecords(stem, null);
+      // 404/410 才写永久结论；其余只进冷却（见 `_leafCooldown` 的注释）
+      if (!this.host.leafRequestCache.has(stem)) {
+        if (isPermanentTexblockError(e)) this.putLeafRecords(stem, null);
+        else this._leafCooldown.set(stem, performance.now() + BlockAtlas.LEAF_RETRY_MS);
+      }
     }
   }
 }

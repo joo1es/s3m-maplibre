@@ -37,7 +37,7 @@ export const POINT_PRIMITIVE = 1;
 /* ------------------------------------------------------------------ 顶点流工具 */
 
 function bytesPerElement(dtype: AttrDType): number {
-  return dtype === 'u8' ? 1 : dtype === 'u16' ? 2 : 4;
+  return dtype === 'u8' ? 1 : dtype === 'u16' ? 2 : dtype === 'f64' ? 8 : 4;
 }
 
 /** 解交错后的属性流：数组 + 分量数 + 是否归一化（对应 THREE.BufferAttribute 三参） */
@@ -52,6 +52,9 @@ const TYPED_ARRAY = {
   u16: Uint16Array,
   u32: Uint32Array,
   f32: Float32Array,
+  // 双精度源数据落到这里就是降精度：WebGL 没有 f64 顶点属性，留着 8 字节步长
+  // 只为把源数据正确解出来，最终上传出去的一定是 f32。
+  f64: Float32Array,
 } as const;
 
 function plainF32(src: number | Float32Array, components: number): PlainAttribute {
@@ -69,7 +72,9 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
   const normalized = dtype === 'u8';
   const Ctor = TYPED_ARRAY[dtype] ?? Float32Array;
 
-  if (actualStride === itemBytes && actualOffset === 0) {
+  // 直通分支要求「源字节的内存布局恰好等于输出数组」：f64 不满足（输出是 f32），
+  // 走直通等于把 8 字节的浮点当成两个 4 字节读，整段数据错位。
+  if (actualStride === itemBytes && actualOffset === 0 && dtype !== 'f64') {
     return { array: new Ctor(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)), components, normalized };
   }
 
@@ -87,7 +92,9 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
             ? dv.getUint16(o, true)
             : dtype === 'u32'
               ? dv.getUint32(o, true)
-              : dv.getFloat32(o, true);
+              : dtype === 'f64'
+                ? dv.getFloat64(o, true)
+                : dv.getFloat32(o, true);
     }
   }
   return { array: out, components, normalized };
@@ -143,13 +150,19 @@ function indexData(pack: IndexPackage): Uint16Array | Uint32Array | null {
 function computeVertexNormals(
   position: ArrayLike<number>,
   index: Uint16Array | Uint32Array | null,
-  vertexCount: number
+  vertexCount: number,
+  stride = 3
 ): Float32Array {
   const normals = new Float32Array(vertexCount * 3);
   const addFace = (a: number, b: number, c: number): void => {
-    const ax = position[a * 3], ay = position[a * 3 + 1], az = position[a * 3 + 2];
-    const bx = position[b * 3], by = position[b * 3 + 1], bz = position[b * 3 + 2];
-    const cx = position[c * 3], cy = position[c * 3 + 1], cz = position[c * 3 + 2];
+    // 越界索引必须跳过：读出来是 undefined，随后 `undefined - x` 是 NaN，
+    // 而 NaN 会被写进**有效顶点**的法线（累加到 a/b/c 三个下标里），
+    // 于是一片原本正常的网格突然整块变黑（法线归一化时 len = NaN，跳过归一化）。
+    if (a >= vertexCount || b >= vertexCount || c >= vertexCount) return;
+    if (a < 0 || b < 0 || c < 0) return;
+    const ax = position[a * stride], ay = position[a * stride + 1], az = position[a * stride + 2];
+    const bx = position[b * stride], by = position[b * stride + 1], bz = position[b * stride + 2];
+    const cx = position[c * stride], cy = position[c * stride + 1], cz = position[c * stride + 2];
     const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
     const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
     const nx = e1y * e2z - e1z * e2y;
@@ -192,12 +205,23 @@ export interface BoundsData {
 }
 
 /** 等价 BufferGeometry.computeBoundingBox / computeBoundingSphere 的数学部分 */
-export function computeBounds(position: ArrayLike<number>, vertexCount: number): BoundsData {
+export function computeBounds(position: ArrayLike<number>, vertexCount: number, stride = 3): BoundsData {
+  // 0 顶点（空骨架 / 被裁空的图元）不能返回 [Infinity, Infinity, Infinity]：
+  // 那个包围球会被写进节点 sphere，距离算出来是 NaN/Infinity，LOD 判据全废，
+  // 而且包围盒参与 fitBounds 时整张地图会飞到不知道哪里。
+  if (vertexCount <= 0) {
+    return {
+      boxMin: [0, 0, 0],
+      boxMax: [0, 0, 0],
+      sphereCenter: [0, 0, 0],
+      sphereRadius: 0,
+    };
+  }
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < vertexCount; i++) {
     for (let c = 0; c < 3; c++) {
-      const v = position[i * 3 + c];
+      const v = position[i * stride + c];
       if (v < min[c]) min[c] = v;
       if (v > max[c]) max[c] = v;
     }
@@ -209,9 +233,9 @@ export function computeBounds(position: ArrayLike<number>, vertexCount: number):
   ];
   let radius = 0;
   for (let i = 0; i < vertexCount; i++) {
-    const dx = position[i * 3] - center[0];
-    const dy = position[i * 3 + 1] - center[1];
-    const dz = position[i * 3 + 2] - center[2];
+    const dx = position[i * stride] - center[0];
+    const dy = position[i * stride + 1] - center[1];
+    const dz = position[i * stride + 2] - center[2];
     const d = dx * dx + dy * dy + dz * dz;
     if (d > radius) radius = d;
   }
@@ -395,7 +419,12 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
     if (c.attrs.aTexCoordZ) hasTexZ = true;
   }
 
-  const mergedPos = plainF32(totalVertices * 3, 3);
+  // 位置的分量数不一定 3：S3MB 的 `dim` 允许 4（x,y,z,w）。旧实现硬编码 3，
+  // 合批后 w 被当成下一个顶点的 x —— 整批顶点错位，模型拧成麻花。
+  // 只在所有候选一致时按那个分量数走，混合时退回 3（w 丢弃，至少不错位）。
+  const firstComps = candidates[0].attrs.position.components ?? 3;
+  const posComps = candidates.every((c) => (c.attrs.position.components ?? 3) === firstComps) ? firstComps : 3;
+  const mergedPos = plainF32(totalVertices * posComps, posComps);
   const mergedNorm = hasNormal ? plainF32(totalVertices * 3, 3) : null;
   const mergedUv = hasUv ? plainF32(totalVertices * 2, 2) : null;
   const mergedUv1 = hasUv1 ? plainF32(totalVertices * 2, 2) : null;
@@ -418,11 +447,14 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
 
     if (m) {
       const posArr = attrs.position.array;
+      const srcComps = attrs.position.components ?? 3;
       const posOut = mergedPos.array as Float32Array;
       for (let i = 0; i < vCount; i++) {
-        xformPoint(m, posArr[i * 3], posArr[i * 3 + 1], posArr[i * 3 + 2], tmp);
-        const o = (vertexOffset + i) * 3;
+        xformPoint(m, posArr[i * srcComps], posArr[i * srcComps + 1], posArr[i * srcComps + 2], tmp);
+        const o = (vertexOffset + i) * posComps;
         posOut[o] = tmp[0]; posOut[o + 1] = tmp[1]; posOut[o + 2] = tmp[2];
+        // 第 4 分量（w）不是空间轴，原样带过去
+        for (let k = 3; k < posComps; k++) posOut[o + k] = posArr[i * srcComps + k] ?? 0;
       }
     } else {
       copyAttrBlock(mergedPos, attrs.position, vertexOffset, vCount);
@@ -433,6 +465,27 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
       const normOut = mergedNorm.array as Float32Array;
       for (let i = 0; i < vCount; i++) {
         xformNormal(nrm, normArr[i * 3], normArr[i * 3 + 1], normArr[i * 3 + 2], tmp);
+        const o = (vertexOffset + i) * 3;
+        normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
+      }
+    } else if (mergedNorm && !attrs.normal) {
+      // 这块没带法线：单候选路径会 `computeVertexNormals()` 补，合批路径以前直接
+      // 留 0 —— 一块网格缺法线，合批后整批的漫反射都是 `dot(N, L) = 0`，全黑。
+      // 这里按**这块自己的**位置与索引补算，再跟着同一套 normalMatrix 变换。
+      const local = computeVertexNormals(
+        attrs.position.array,
+        c.index ? (c.index as Uint16Array | Uint32Array) : null,
+        vCount,
+        attrs.position.components ?? 3
+      );
+      const normOut = mergedNorm.array as Float32Array;
+      for (let i = 0; i < vCount; i++) {
+        if (nrm) xformNormal(nrm, local[i * 3], local[i * 3 + 1], local[i * 3 + 2], tmp);
+        else {
+          tmp[0] = local[i * 3];
+          tmp[1] = local[i * 3 + 1];
+          tmp[2] = local[i * 3 + 2];
+        }
         const o = (vertexOffset + i) * 3;
         normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
       }
@@ -479,7 +532,7 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
       aTexCoordZ: mergedTexZ ?? undefined,
     },
     index: mergedIndices,
-    bounds: computeBounds(mergedPos.array, totalVertices),
+    bounds: computeBounds(mergedPos.array, totalVertices, posComps),
     batchedFrom: candidates.length,
   };
 }
@@ -642,6 +695,9 @@ export function dropCoincidentTriangles(
 ): { index: Uint16Array | Uint32Array; dropped: number } {
   const triCount = Math.floor(index.length / 3);
   if (triCount === 0) return { index, dropped: 0 };
+  // quantum <= 0 时 `inv` 是 Infinity：所有顶点量化成 "Infinity"，整块三角面被当成
+  // 「同一个面」全删。宁可原样返回，也不要静默把几何删空。
+  if (!(quantum > 0) || !Number.isFinite(quantum)) return { index, dropped: 0 };
 
   const inv = 1 / quantum;
   const keyOf = (v: number): string =>
@@ -673,7 +729,9 @@ export function dropCoincidentTriangles(
       k2 = ka;
       k3 = kb;
     }
-    const key = k1 + k2 + k3 + (batchIds ? `#${batchIds[a]}` : '');
+    // 顶点键之间必须带分隔符：`"1,0,1" + "23,0,1" + "5,0,0"` 与
+    // `"1,0,12" + "3,0,1" + "5,0,0"` 直接拼出来一模一样，后者会被当成重复面删掉。
+    const key = `${k1}|${k2}|${k3}${batchIds ? `#${batchIds[a]}` : ''}`;
     if (seen.has(key)) {
       dropped++;
       continue;
@@ -819,6 +877,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
   }
 
   // 逐顶点烘焙精确 Web 墨卡托（Issue #15）
+  const tmpPoint = [0, 0, 0];
   if (options.bakeMercator && options.tileAnchor) {
     for (const p of primitives) {
       const positions = p.attributes.position?.array;
@@ -828,7 +887,25 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
         y: p.bounds.sphereCenter[1],
         z: p.bounds.sphereCenter[2],
       };
-      const offsets = bakeMercatorOffsets(positions, p.vertexCount, options.tileAnchor, center);
+      // 分量数按实际（可能是 4）；带非单位矩阵的图元要先把矩阵烘进去再算 ——
+      // 否则算出的是**局部**坐标的墨卡托偏移，而顶点在 GPU 上还要再乘一次矩阵，
+      // 位置被变换两次（整块偏移到几公里外）。
+      const comps = p.attributes.position?.components ?? 3;
+      const m = p.matrix && !isIdentity4(p.matrix) ? p.matrix : null;
+      let bakeSrc: ArrayLike<number> = positions;
+      let bakeStride = comps;
+      if (m) {
+        const tmpPos = new Float32Array(p.vertexCount * 3);
+        for (let i = 0; i < p.vertexCount; i++) {
+          xformPoint(m, positions[i * comps], positions[i * comps + 1], positions[i * comps + 2], tmpPoint);
+          tmpPos[i * 3] = tmpPoint[0];
+          tmpPos[i * 3 + 1] = tmpPoint[1];
+          tmpPos[i * 3 + 2] = tmpPoint[2];
+        }
+        bakeSrc = tmpPos;
+        bakeStride = 3;
+      }
+      const offsets = bakeMercatorOffsets(bakeSrc, p.vertexCount, options.tileAnchor, center, bakeStride);
       p.attributes.aMercatorOffset = plainF32(offsets, 3);
     }
   }

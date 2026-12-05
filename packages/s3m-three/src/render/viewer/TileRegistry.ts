@@ -34,7 +34,7 @@ import { isOwnedPointCloudMaterial } from '../PointCloudMaterial.js';
 import { datasetOpacityOverride } from '../DatasetStyle.js';
 import type { SceneAnchorLike } from '../tilePlacement.js';
 import type { MeshUserData, PickResult } from './types.js';
-import { clampOpacity, isPointCloudObject, styledMaterialOf } from './materialHelpers.js';
+import { clampOpacity, isPointCloudObject, isSharedMaterial, styledMaterialOf } from './materialHelpers.js';
 
 /** `TileRegistry` 需要的宿主入口。全是活引用，只有少量运行期读值需要回调 */
 export interface TileRegistryHost {
@@ -46,8 +46,15 @@ export interface TileRegistryHost {
   readonly splats: SplatLayer;
   readonly placement: TilePlacement;
   readonly featureStyles: FeatureStyleManager;
-  /** 泼溅 / 点云网格集合（注册时往里加，注销时摘） */
+  /** 点云网格集合（`THREE.Points`，注册时往里加，注销时摘） */
   readonly pointClouds: Set<THREE.Points>;
+  /**
+   * 泼溅对象集合（`InstancedMesh`，`userData.isGaussianSplat`）。
+   *
+   * 和 `pointClouds` 分开：泼溅不是 `THREE.Points`，判定、样式、排序都不同。
+   * 以前它哪份集合都没进 → 排序层永远遍历空集 → 泼溅从来没排过。
+   */
+  readonly splatMeshes: Set<THREE.Object3D>;
   /** smid → 引用它的网格（注销时给「同 smid 的其它网格」兜底查找） */
   readonly smidMeshes: Map<number, Set<THREE.Mesh>>;
   /** 图层当前样式（注册时新瓦片要继承不透明度 / 扁平着色 / 淡入时长） */
@@ -64,6 +71,13 @@ export interface TileRegistryHost {
   unindexMeshSmids(mesh: THREE.Mesh): void;
   /** 可选钩子（回归测试会单独 stub 它）；不传时直接走 `picks.releasePickId` */
   releasePickId?(id: number): void;
+  /**
+   * 释放一块网格的 GPU 拾取材质。可选：不传时（老宿主 / 单测）就留着不释放。
+   *
+   * 拾取材质由 `Picker` 按需创建并缓存在 `mesh.userData.pickMaterial`，瓦片淘汰
+   * 只清 `pickId` 的话，那份 program + uniform 会跟着瓦片一起变成孤儿。
+   */
+  releasePickMaterial?(mesh: THREE.Object3D): void;
   requestRepaint(): void;
   /** 宿主手势是否进行中（适配层驱动） */
   interacting(): boolean;
@@ -135,8 +149,14 @@ export class TileRegistry {
       const mesh = child as THREE.Mesh;
       if (!mesh.isMesh && !isPoints) continue;
       if (isPoints) this.host.pointClouds.add(child as THREE.Points);
-      // 新瓦片里的泼溅实例还没按当前视角排过，下一帧要重排
+      // 新瓦片里的泼溅实例还没按当前视角排过，下一帧要重排。
+      // 注意泼溅是 `InstancedMesh`，`isPoints` 为假，必须单独登记 —— 否则
+      // `SplatLayer.sort()` 遍历的集合永远是空的，泼溅一次都不排序。
       if (isPoints) this.host.splats.markDirty();
+      if ((mesh.userData as MeshUserData).isGaussianSplat) {
+        this.host.splatMeshes.add(child);
+        this.host.splats.markDirty();
+      }
       const ud = mesh.userData as MeshUserData;
       ud.pickId = this.host.picks.allocPickId();
       ud.datasetId = entry.id;
@@ -283,6 +303,7 @@ export class TileRegistry {
         this.host.edges.unregisterNativeLine(child as THREE.LineSegments);
       }
       if (isPointCloudObject(child)) this.host.pointClouds.delete(child);
+      else if (obj.userData?.isGaussianSplat) this.host.splatMeshes.delete(child);
       // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
       if (obj.userData?.tileFadeKey) {
         this.host.animator.unregister(obj.userData.tileFadeKey);
@@ -294,6 +315,8 @@ export class TileRegistry {
         else this.host.picks.releasePickId(obj.userData.pickId);
         obj.userData.pickId = undefined;
       }
+      // 拾取材质归网格所有，跟着网格一起走（放在 pickId 之后：它按 userData 找人）
+      this.host.releasePickMaterial?.(obj);
       if (obj.isMesh) {
         const wasSelected = this.host.sel.selectedMeshes.includes(obj);
         if (wasSelected) {
@@ -321,12 +344,23 @@ export class TileRegistry {
         this.host.featureStyles.disposeMesh(obj);
         const styled = styledMaterialOf(obj);
         styled?.dispose?.();
+      } else if (isPointCloudObject(child)) {
+        // 点云不是 Mesh，但同样进过 `selectedMeshes`。漏掉这一支的话，淘汰一块
+        // 被选中的点云后集合里留着一份死引用：`uSelMix` 永远是 1，整个场景永久压暗，
+        // 而且再也点不亮别的单体。
+        if (this.host.sel.selectedMeshes.includes(obj)) {
+          this.host.sel.selectedMeshes = this.host.sel.selectedMeshes.filter((m) => m !== obj);
+        }
+        if (this.host.sel.selection?.mesh === obj) this.host.select(null);
       }
       // 深度释放材质（点云、普通材质、材质数组）
-      if (isOwnedPointCloudMaterial(obj.material)) {
-        (obj.material as THREE.Material).dispose();
-      } else if (obj.material) {
-        if (Array.isArray(obj.material)) {
+      //
+      // 跨瓦片共用的单例（泼溅 / 点云 / 选中外扩）一律不碰：它们不属于这一块瓦片，
+      // 销毁它们等于把同场景其他瓦片（甚至其他图层）的 program 和 uniform 一起作废。
+      if (obj.material && !isSharedMaterial(obj.material)) {
+        if (isOwnedPointCloudMaterial(obj.material)) {
+          (obj.material as THREE.Material).dispose();
+        } else if (Array.isArray(obj.material)) {
           obj.material.forEach((m: any) => m?.dispose?.());
         } else {
           obj.material.dispose?.();

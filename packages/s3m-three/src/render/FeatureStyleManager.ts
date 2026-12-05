@@ -5,7 +5,7 @@
  * 1. 单体（SMID）自定义颜色、独立拔高、平移与显隐控制
  * 2. 专题图分析（按业务字段分段着色、连续插值着色、字段过滤、高度拉伸）
  * 3. 2 行状态纹理（uBatchTex）的烘焙与 GPU 上传：
- *    - Row 0: [R, G, B, elevation / hidden]
+ *    - Row 0: [R, G, B, elevation / hidden(远端点哨兵)]
  *    - Row 1: [translationX, translationY, translationZ, opacity]
  *      约定：alpha 0 = 无单体透明覆盖（shader 不乘），(0,1) 开区间为实际透明度，
  *      opacity <= 0 等价 hidden（走 Row 0 的 -1 隐藏位）
@@ -20,7 +20,7 @@ import {
 } from '../core/FeatureInfo.js';
 import type { AttributeQuery, AttributeRow } from '../core/AttributeQuery.js';
 import type { StyledMaterial } from './StyleMaterial.js';
-import { restoreBaseBlendState } from './StyleMaterial.js';
+import { FEATURE_HIDDEN_SENTINEL, restoreBaseBlendState } from './StyleMaterial.js';
 
 export interface GPUPathOptions {
   /** 绑定的路径索引 ID（0, 1, 2...） */
@@ -207,7 +207,13 @@ function styledMaterialOf(mesh: THREE.Mesh): StyledMaterial | null {
   return styled?.userData?.isStyled ? styled : null;
 }
 
+const DEFAULT_RAMP = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444'];
+const DEFAULT_PALETTE = [
+  '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16',
+];
+
 function sampleRamp(stops: THREE.Color[], t: number): THREE.Color {
+  if (stops.length === 0) return new THREE.Color(0x64748b);
   if (stops.length < 2) return stops[0].clone();
   const clamped = Math.min(1, Math.max(0, t));
   const scaled = clamped * (stops.length - 1);
@@ -269,6 +275,8 @@ export class FeatureStyleManager {
   private _dirtyAll = false;
   private _flushScheduled = false;
   private _batchConflictWarned = false;
+  /** crossFade 在途：此时 blend 状态由双纹理流程独占，微任务冲刷不许抢回去 */
+  private _crossFading = false;
 
   constructor(
     private readonly _getLayerFloorHeight: () => number,
@@ -438,13 +446,22 @@ export class FeatureStyleManager {
     const nullCol = options.nullColor ?? '#334155';
 
     if (isNumeric) {
-      const vals = numericValues.map((v) => v.val);
-      const min = Math.min(...vals);
-      const max = Math.max(...vals);
+      // Math.min(...vals) 在 10 万+ 元素上会爆栈（参数个数超过引擎上限）
+      let min = Infinity;
+      let max = -Infinity;
+      for (const v of numericValues) {
+        if (!Number.isFinite(v.val)) continue;
+        if (v.val < min) min = v.val;
+        if (v.val > max) max = v.val;
+      }
+      if (!Number.isFinite(min) || !Number.isFinite(max)) {
+        min = 0;
+        max = 0;
+      }
       const span = max - min || 1;
-      const stops = (options.ramp ?? ['#3b82f6', '#10b981', '#f59e0b', '#ef4444']).map(
-        (c) => new THREE.Color(c)
-      );
+      // 空 ramp 会让 sampleRamp 拿到空 stops；回到默认色带，不崩
+      const ramp = options.ramp?.length ? options.ramp : DEFAULT_RAMP;
+      const stops = ramp.map((c) => new THREE.Color(c));
       const count = Math.max(2, options.stops ?? 5);
 
       for (let i = 0; i < count; i++) {
@@ -475,9 +492,8 @@ export class FeatureStyleManager {
         distinct.set(val, (distinct.get(val) ?? 0) + 1);
       }
       const sorted = [...distinct.entries()].sort((a, b) => b[1] - a[1]);
-      const palette = Array.isArray(options.colors)
-        ? options.colors
-        : ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'];
+      // 空 colors 会让 palette[i % 0] 取到 undefined，legend 里写进 undefined 颜色
+      const palette = Array.isArray(options.colors) && options.colors.length ? options.colors : DEFAULT_PALETTE;
       const mapConfig = !Array.isArray(options.colors) && options.colors ? options.colors : null;
 
       for (let i = 0; i < sorted.length; i++) {
@@ -520,6 +536,7 @@ export class FeatureStyleManager {
     const all = this._resolveFieldTargets(options, query, loadedSmids);
     const mode = options.mode ?? 'keep';
     const onMissing = options.onMissing ?? 'drop';
+    const isKeep = mode === 'keep';
     const result: FieldFilterResult = { field: options.field, mode, matched: 0, hidden: [] };
 
     if (!all.length) {
@@ -533,13 +550,17 @@ export class FeatureStyleManager {
     for (const smid of all) {
       const row = rows.get(smid);
       if (!row) {
-        if (onMissing === 'keep') matched.add(smid);
+        // matched 在 keep 模式下是「要保留的」，在 hide/drop 模式下是「要隐藏的」。
+        // 所以 onMissing 的含义必须跟着 mode 翻转：keep 模式 onMissing='keep' 才加进
+        // matched，hide/drop 模式 onMissing='hide'/'drop' 才加进 matched。
+        // 原先无条件 `onMissing === 'keep' → matched.add` 会把缺失单体在 hide 模式下
+        // 当成「命中待隐藏」反而全藏起来（或反过来全保留），语义正好反了。
+        if (isKeep ? onMissing === 'keep' : onMissing !== 'keep') matched.add(smid);
         continue;
       }
       if (matchFieldValue(row[options.field] ?? null, row, options)) matched.add(smid);
     }
     result.matched = matched.size;
-    const isKeep = mode === 'keep';
     this.fieldFilter = matched.size || isKeep ? { field: options.field, mode: isKeep ? 'keep' : 'drop', matched } : null;
     result.hidden = all.filter((smid) => (isKeep ? !matched.has(smid) : matched.has(smid)));
 
@@ -589,9 +610,18 @@ export class FeatureStyleManager {
       return empty;
     }
 
-    const values = [...numeric.values()];
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    // 同样不能用展开：10 万+ SMID 会让 Math.min(...values) 爆栈
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of numeric.values()) {
+      if (!Number.isFinite(v)) continue;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      min = 0;
+      max = 0;
+    }
     const scale = options.scale ?? 1;
     const offset = options.offset ?? 0;
     const next = new Map<number, number>();
@@ -667,10 +697,17 @@ export class FeatureStyleManager {
     let record = this._meshBatchTextures.get(mesh);
     if (!record || record.width < width) {
       const { data, texture } = this._createBatchTexture(width);
+      // 扩容 = 换整张 DataTexture。旧的不能再被任何材质引用，必须显式 dispose ——
+      // 否则每次加载一个 batchId 更大的瓦片就漏一张 Float32 纹理（几 MB 起）。
+      if (record) {
+        record.texture.dispose();
+        record.texture2?.dispose();
+      }
       record = { texture, data, width };
       this._meshBatchTextures.set(mesh, record);
       mat.userData.uBatchTex.value = texture;
       mat.userData.uBatchTexWidth.value = width;
+      if (mat.userData.uBatchTex2) mat.userData.uBatchTex2.value = texture;
     }
     return record;
   }
@@ -763,7 +800,9 @@ export class FeatureStyleManager {
         conflicts++;
       }
       if (b.hidden) {
-        data[bId * 4 + 3] = -1;
+        // 隐藏哨兵不能是 -1：那一格同时是「单体拔高」，-1 是合法高程
+        // （下沉超过 0.5 米的单体以前会整栋消失）。用浮点远端值。
+        data[bId * 4 + 3] = FEATURE_HIDDEN_SENTINEL;
         hasActive = true;
         continue;
       }
@@ -853,9 +892,16 @@ export class FeatureStyleManager {
       this.featureStyles
     );
 
-    // 有淡化单体时整块材质要开混合才有透明效果；清除后还原为「自身语义 || 全局透明度」
+    // 有淡化单体时整块材质要开混合才有透明效果；清除后还原为「自身语义 || 全局透明度」。
+    // 两种情况不许碰：
+    //   1. uTileFade < 1 —— 瓦片正在淡入，blend 由淡入通道独占；微任务冲刷（比如
+    //      加载中途调用 setStyle）原本会把 transparent 抢回 false，淡入直接变硬切。
+    //   2. crossFade 在途 —— 双纹理流程提交后自己恢复，这里抢先恢复会让目标态提前显形。
+    const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
     if (hasFade && !mat.transparent) mat.transparent = true;
-    else if (!hasFade && mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
+    else if (!hasFade && mat.transparent && !this._baseTransparent(mat) && !fadingTile && !this._crossFading) {
+      restoreBaseBlendState(mat, false);
+    }
 
     if (conflicts > 0 && !this._batchConflictWarned) {
       this._batchConflictWarned = true;
@@ -877,6 +923,7 @@ export class FeatureStyleManager {
    * 准备双纹理交叉淡化：烘焙目标样式到第二纹理 (uBatchTex2)
    */
   prepareCrossFade(targetStyles: Map<number, FeatureStyle>, meshes: Iterable<THREE.Mesh>): void {
+    this._crossFading = true;
     for (const mesh of meshes) {
       const mat = styledMaterialOf(mesh);
       if (!mat) continue;
@@ -886,6 +933,8 @@ export class FeatureStyleManager {
 
       const record = this._ensureBatchRecord(mesh, mat, pickInfo);
       if (!record.texture2 || !record.data2 || record.data2.length < record.width * 6 * 4) {
+        // 旧的第二张纹理也要回收：每次 crossFade 都新建一张，反复切换会一直堆
+        record.texture2?.dispose();
         const { data, texture } = this._createBatchTexture(record.width);
         record.data2 = data;
         record.texture2 = texture;
@@ -913,6 +962,7 @@ export class FeatureStyleManager {
     for (const [k, v] of targetStyles) {
       this.featureStyles.set(k, v);
     }
+    this._crossFading = false;
     for (const mesh of meshes) {
       const mat = styledMaterialOf(mesh);
       if (!mat) continue;
@@ -922,6 +972,24 @@ export class FeatureStyleManager {
       record.data.set(record.data2);
       record.texture.needsUpdate = true;
       mat.userData.uBatchTex2.value = mat.userData.uBatchTex.value;
+
+      // 提交后必须把 prepareCrossFade 临时置位的东西全部还原：
+      // uBatchTexActive 按目标态重算，transparent 按目标态是否还有淡化单体恢复。
+      // 少了这一步，目标态没有任何单体样式时材质会永远挂在 transparent 上。
+      const pickInfo = (mesh.userData as any).geoRef?.pickInfo;
+      if (pickInfo) {
+        const { hasActive, hasFade } = this._bakeStylesIntoBuffer(
+          record.data,
+          record.width,
+          pickInfo,
+          mesh,
+          this.featureStyles
+        );
+        if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = hasActive ? 1 : 0;
+        if (!hasFade && mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
+      } else if (mat.userData.uBatchTexActive) {
+        mat.userData.uBatchTexActive.value = 0;
+      }
     }
     this._onStyleChanged();
     this._triggerRepaint();
@@ -931,10 +999,26 @@ export class FeatureStyleManager {
    * 取消交叉淡化并恢复单一纹理
    */
   cancelCrossFade(meshes: Iterable<THREE.Mesh>): void {
+    this._crossFading = false;
     for (const mesh of meshes) {
       const mat = styledMaterialOf(mesh);
       if (!mat) continue;
       mat.userData.uBatchTex2.value = mat.userData.uBatchTex.value;
+      // 取消 = 回到起始态，按当前 featureStyles 重新算 active / transparent
+      const record = this._meshBatchTextures.get(mesh);
+      const pickInfo = (mesh.userData as any).geoRef?.pickInfo;
+      if (record && pickInfo) {
+        const { hasActive, hasFade } = this._bakeStylesIntoBuffer(
+          record.data,
+          record.width,
+          pickInfo,
+          mesh,
+          this.featureStyles
+        );
+        record.texture.needsUpdate = true;
+        if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = hasActive ? 1 : 0;
+        if (!hasFade && mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
+      }
     }
     this._triggerRepaint();
   }

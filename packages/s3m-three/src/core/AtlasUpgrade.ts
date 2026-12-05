@@ -62,8 +62,15 @@ export const DEFAULT_MAX_ASPECT_DELTA = 0.02;
 export const DEFAULT_MAX_MEAN_ERROR = 24;
 
 /**
- * 解成 RGBA。**不翻行**：比较双方都用同一套方向，翻不翻不影响结论。
+ * 解成 RGBA，**统一成自上而下**（第 0 行是图像顶部）。
  * 非 DXT / 解不出来返回 null。
+ *
+ * 方向必须显式统一：RGBA 分支拿到的是原始字节（第 0 行 = 顶部），而
+ * `DXTTextureDecode.decode` 内部写像素时**已经无条件翻过一次行**
+ * （`height - 1 - sy`，见 `TextureDecode.decodeDXT` 的注释）。
+ * 两条路不统一的话，同一张图的高清版与低清版会上下镜像着比 ——
+ * 平均误差直接爆表，`canUpgrade` 判 false，「该升级的图集永远不升级」，
+ * 画面一直停在低清代理上。
  */
 function decodeRgba(tex: AtlasPixels): Uint8Array | null {
   if (!tex.data?.length || !tex.width || !tex.height) return null;
@@ -81,7 +88,22 @@ function decodeRgba(tex: AtlasPixels): Uint8Array | null {
   } catch {
     return null;
   }
+  flipRowsInPlace(out, tex.width, tex.height);
   return out;
+}
+
+/** 就地按行翻转（把 DXT 解码器翻过的行序翻回来，与原始 RGBA 对齐） */
+function flipRowsInPlace(rgba: Uint8Array, width: number, height: number): void {
+  const rowBytes = width * 4;
+  if (rowBytes <= 0 || height < 2) return;
+  const tmp = new Uint8Array(rowBytes);
+  for (let y = 0; y < height >> 1; y++) {
+    const top = y * rowBytes;
+    const bottom = (height - 1 - y) * rowBytes;
+    tmp.set(rgba.subarray(top, top + rowBytes));
+    rgba.copyWithin(top, bottom, bottom + rowBytes);
+    rgba.set(tmp, bottom);
+  }
 }
 
 /** 面积平均缩小到 dw×dh（最近邻会在比较时引入大量假误差，必须用面积平均） */
@@ -92,7 +114,9 @@ export function boxDownsample(
   dw: number,
   dh: number
 ): Uint8Array {
-  if (!isSaneImageSize(dw, dh)) {
+  // 源尺寸也要验：负数 / NaN 会让采样下标算成负数 / NaN，读出 undefined 累加成
+  // NaN，写进 Uint8Array 全变 0 —— 比显式返回空缓冲更难排查
+  if (!isSaneImageSize(dw, dh) || !isSaneImageSize(sw, sh)) {
     // 目标尺寸异常：返回空缓冲而不是抛错（调用方按下标读，全 0 等价于「没有像素」）
     return new Uint8Array(0);
   }
@@ -224,10 +248,20 @@ export function canAdoptAtlasWithoutBaseline(
  */
 export function pickAtlasCandidate<T extends { id: string }>(
   recs: readonly T[] | undefined | null,
-  name: string
+  name: string,
+  /**
+   * 名字匹配不上时是否退回第一条。
+   *
+   * 调用方常常要「先按请求名找、再按图集 id 找、最后才退回第一条」——
+   * 如果这里恒兜底 `recs[0]`，第二次调用永远拿不到「没找到」这个信息，
+   * 整个 fallback 链就是个死分支（拿到的一直是第一条，而不是 id 对应的那张）。
+   */
+  fallbackToFirst = true
 ): T | null {
   if (!recs || !recs.length) return null;
   const norm = (s: string) => s.toLowerCase().replace(/\.texblock$/i, '');
   const want = norm(name);
-  return recs.find((r) => norm(r.id) === want) ?? recs[0] ?? null;
+  const hit = recs.find((r) => norm(r.id) === want);
+  if (hit) return hit;
+  return fallbackToFirst ? (recs[0] ?? null) : null;
 }

@@ -53,7 +53,10 @@ export class S3MWorkerClient {
   private constructor(worker: Worker) {
     this._worker = worker;
     worker.onmessage = (e: MessageEvent<Response>) => {
-      const msg = e.data;
+      const msg = e.data as Response | null | undefined;
+      // 结构化克隆失败 / 空帧：`e.data` 可能是 null，直接读 `msg.id` 会抛在
+      // 事件处理器里（异常被吞、Promise 永不 settle），表现为「加载卡住」。
+      if (!msg || typeof msg !== 'object') return;
       const waiter = this._pending.get(msg.id);
       if (!waiter) return;
       this._pending.delete(msg.id);
@@ -81,7 +84,15 @@ export class S3MWorkerClient {
     const id = ++this._seq;
     return new Promise<T>((resolve, reject) => {
       this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this._worker.postMessage({ ...payload, id });
+      try {
+        this._worker.postMessage({ ...payload, id });
+      } catch (e) {
+        // `postMessage` 会**同步**抛出（DataCloneError / 已终止的 Worker）。
+        // 旧实现把 `_pending` 留在表里：这条请求的 Promise 永远不 settle，
+        // 调用方的 `await` 挂死，而 `_pending` 还占着一个 id。
+        this._pending.delete(id);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
     });
   }
 

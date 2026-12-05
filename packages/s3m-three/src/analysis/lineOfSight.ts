@@ -80,19 +80,27 @@ export function lineOfSight(
 
   const startOffset = Math.max(0, opts.originOffset ?? 0.05);
   const endOffset = Math.max(0, opts.targetOffset ?? 0.05);
-  // 两端各缩一点；太短的视线就不缩了，免得区间翻负
-  const shrink = Math.min(startOffset + endOffset, total * 0.5);
+  // 两端各缩一点，缩的总量不超过总长的一半（留至少一半的可见区）。
+  // 关键：缩的时候**两个偏移必须等比缩**，不能只缩总量、起点仍按原值外推 ——
+  // 短视线（total < startOffset + endOffset）下，起点会越过中点、`limit` 又是
+  // `total - 缩量`，于是 `起点 + limit > total`：射线射过目标点，命中它身后的东西，
+  // 结果是「贴脸的物体被判遮挡」。
+  const sumOffset = startOffset + endOffset;
+  const allowed = Math.min(sumOffset, total * 0.5);
+  const k = sumOffset > 0 ? allowed / sumOffset : 0;
+  const s0 = startOffset * k;
+  const s1 = endOffset * k;
   const origin: Vec3 = [
-    from[0] + dir[0] * startOffset,
-    from[1] + dir[1] * startOffset,
-    from[2] + dir[2] * startOffset,
+    from[0] + dir[0] * s0,
+    from[1] + dir[1] * s0,
+    from[2] + dir[2] * s0,
   ];
-  const limit = Math.max(0, total - shrink);
+  const limit = Math.max(0, total - s0 - s1);
 
   const hit = cast(origin, dir, limit);
   if (hit && hit.distance < limit) {
     // 距离要把起点外推量加回去，才是「从真实起点算起」
-    const blockedDistance = Math.min(total, hit.distance + startOffset);
+    const blockedDistance = Math.min(total, hit.distance + s0);
     return {
       visible: false,
       distance: total,

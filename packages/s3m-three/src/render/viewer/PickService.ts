@@ -66,6 +66,8 @@ export class PickService {
   readonly pickables = new Map<number, PickableRef>();
   private _pickSeq = 0;
   private readonly _freePickIds: number[] = [];
+  /** 空闲 id 去重集合：重复 release 会让两个网格拿到同一个 id（拾取结果串到别的网格上） */
+  private readonly _freePickIdSet = new Set<number>();
 
   constructor(private readonly host: PickHost) {}
 
@@ -120,7 +122,10 @@ export class PickService {
   /** 分配一个 pickId（优先复用回收的） */
   allocPickId(): number {
     const reused = this._freePickIds.pop();
-    if (reused !== undefined) return reused;
+    if (reused !== undefined) {
+      this._freePickIdSet.delete(reused);
+      return reused;
+    }
     if (this._pickSeq > MAX_PICK_ID) {
       for (let id = 0; id <= MAX_PICK_ID; id++) if (!this.pickables.has(id)) return id;
       throw new Error(`[s3m] 可拾取网格超过 ${MAX_PICK_ID + 1} 个，2 字节 ID 编码不够用`);
@@ -129,6 +134,12 @@ export class PickService {
   }
 
   releasePickId(id: number): void {
+    // 重复释放 / 释放仍在用的 id 都会让两个网格共用一个 pickId：
+    // 拾取结果里的 objectId 就会指到别的网格上。两种情况都直接忽略。
+    if (!Number.isInteger(id) || id < 0) return;
+    if (this.pickables.has(id)) return;
+    if (this._freePickIdSet.has(id)) return;
+    this._freePickIdSet.add(id);
     this._freePickIds.push(id);
   }
 
@@ -142,6 +153,7 @@ export class PickService {
   clear(): void {
     this.pickables.clear();
     this._freePickIds.length = 0;
+    this._freePickIdSet.clear();
     this._pickSeq = 0;
   }
 
@@ -206,6 +218,8 @@ export class PickService {
 
     let box: SegmentBox | null = null;
     let totalTriangles = 0;
+    /** 多网格单体：逐网格变换到规范 ENU 后的包围盒（局部坐标不能跨网格直接合并） */
+    let canon: { minX: number; minY: number; maxX: number; maxY: number } | null = null;
 
     if (instanceIndex != null) {
       box = this.instanceBox(ref.mesh, instanceIndex);
@@ -219,6 +233,10 @@ export class PickService {
       let maxY = -Infinity;
       let maxZ = -Infinity;
       let count = 0;
+      let cMinX = Infinity;
+      let cMinY = Infinity;
+      let cMaxX = -Infinity;
+      let cMaxY = -Infinity;
       for (const m of meshes) {
         const mUd = m.userData as MeshUserData;
         const mPick = mUd.geoRef?.pickInfo;
@@ -236,10 +254,29 @@ export class PickService {
           if (mBox.maxZ > maxZ) maxZ = mBox.maxZ;
           count += mBox.count;
           totalTriangles += mBox.triangles;
+          // 中心点必须用**各自**的 matrixWorld 变换：几块网格的局部坐标原点不同，
+          // 先合并再套 ref.mesh 的矩阵会得到完全错位的中心（#36 同类问题）
+          if (this.host.sceneAnchor) {
+            for (let i = 0; i < 8; i++) {
+              const v = new THREE.Vector3(
+                i & 1 ? mBox.maxX : mBox.minX,
+                i & 2 ? mBox.maxY : mBox.minY,
+                i & 4 ? mBox.maxZ : mBox.minZ
+              ).applyMatrix4(m.matrixWorld);
+              const c = this.host.toCanonicalScene(v, m);
+              if (c.x < cMinX) cMinX = c.x;
+              if (c.x > cMaxX) cMaxX = c.x;
+              if (c.y < cMinY) cMinY = c.y;
+              if (c.y > cMaxY) cMaxY = c.y;
+            }
+          }
         }
       }
       if (count > 0) {
         box = { minX, minY, minZ, maxX, maxY, maxZ, count, triangles: totalTriangles };
+      }
+      if (cMinX <= cMaxX && cMinY <= cMaxY) {
+        canon = { minX: cMinX, minY: cMinY, maxX: cMaxX, maxY: cMaxY };
       }
     }
 
@@ -249,7 +286,9 @@ export class PickService {
     const attributes = buildAttributes({ smid, box, triangles, floorHeight: this.host.style.floorHeight });
 
     let centerLngLat: [number, number] | null = null;
-    if (box && this.host.sceneAnchor) {
+    if (canon && this.host.sceneAnchor) {
+      centerLngLat = this._enuToLngLat((canon.minX + canon.maxX) / 2, (canon.minY + canon.maxY) / 2);
+    } else if (box && this.host.sceneAnchor) {
       const v = new THREE.Vector3((box.minX + box.maxX) / 2, (box.minY + box.maxY) / 2, (box.minZ + box.maxZ) / 2);
       v.applyMatrix4(ref.mesh.matrixWorld);
       const c = this.host.toCanonicalScene(v, ref.mesh);
@@ -270,14 +309,30 @@ export class PickService {
       const off = smid != null ? this.host.featureStyleManager.getFeatureEffectiveOffset(smid) : {};
       const trans = off.translation;
       const elev = off.elevation;
-      // 先反解瓦片级放置，再叠单体位移 —— 位移是「米」，必须落在规范 ENU 里
-      const finalPos = this.host.toCanonicalScene(hitPoint, ref.mesh).clone();
-
       const rot = this._resolveRotation(off);
-      if (rot) finalPos.sub(rot.piv).applyMatrix3(rot.m3).add(rot.piv);
 
+      // 旋转在**局部空间**里绕 pivot 发生（着色器与 getFeatureBounds 都是这个口径）。
+      // 命中点是世界坐标，必须先换回局部再转 —— 直接在规范 ENU 里绕 pivot 转，
+      // 中心就混用了局部与世界坐标，旋转过的单体会被算到别处去。
+      let world = hitPoint;
+      if (rot) {
+        const inv = ref.mesh.matrixWorld.clone().invert();
+        world = hitPoint
+          .clone()
+          .applyMatrix4(inv)
+          .sub(rot.piv)
+          .applyMatrix3(rot.m3)
+          .add(rot.piv)
+          .applyMatrix4(ref.mesh.matrixWorld);
+      }
+
+      // 先反解瓦片级放置，再叠单体位移 —— 位移是「米」，必须落在规范 ENU 里
+      const finalPos = this.host.toCanonicalScene(world, ref.mesh).clone();
+
+      // translation 与 elevation 是**两个独立**的偏移，同时存在时都要算
+      //（原先 `else if` 会把 elevation 整个丢掉）
       if (trans) finalPos.add(new THREE.Vector3(trans[0], trans[1], trans[2]));
-      else if (elev) finalPos.z += elev;
+      if (elev) finalPos.z += elev;
 
       point = [finalPos.x, finalPos.y, finalPos.z];
       lngLat = this._enuToLngLat(finalPos.x, finalPos.y);
@@ -491,6 +546,21 @@ export class PickService {
       const ref = this.pickables.get(ud.pickId);
       if (!ref) continue;
 
+      // 泼溅没有单体表，`instanceFeature()` 必然返回 null —— 原先在这里 `continue`，
+      // 等于把**全部**泼溅命中都丢了（穿透拾取永远看不到泼溅瓦片）。
+      if (ud.isGaussianSplat) {
+        const splatKey = `splat:${ud.pickId}`;
+        if (seenBatches.has(splatKey)) continue;
+        seenBatches.add(splatKey);
+        const splatRes = this.buildSplatPickResult(
+          { objectId: ud.pickId, batchId: -1 },
+          ref,
+          hit.point
+        );
+        if (splatRes) results.push(splatRes);
+        continue;
+      }
+
       let smid: number | null = null;
       let batchId = -1;
       let instanceIndex = hit.instanceId;
@@ -613,7 +683,7 @@ export class PickService {
             c.sub(piv).applyMatrix3(headM3).add(piv);
           }
           if (trans) c.add(new THREE.Vector3(trans[0], trans[1], trans[2]));
-          else if (elev) c.z += elev;
+          if (elev) c.z += elev;
           if (gpuPose) c.add(new THREE.Vector3(gpuPose.pos[0], gpuPose.pos[1], gpuPose.pos[2]));
 
           c.applyMatrix4(mesh.matrixWorld);

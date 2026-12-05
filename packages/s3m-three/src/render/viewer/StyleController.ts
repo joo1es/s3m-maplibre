@@ -30,6 +30,7 @@ import {
   normalizeColorPipeline,
   restoreBaseBlendState,
 } from '../StyleMaterial.js';
+import { abandonBandedUploads } from '../AtlasUpload.js';
 import { applyAnisotropyCap } from '../TextureFactory.js';
 import { applyPointCloudStyle } from '../PointCloudMaterial.js';
 import type { ThickLineMaterial } from '../EdgeLines.js';
@@ -135,6 +136,8 @@ const STYLE_COLOR_KEYS = ['colorA', 'colorB', 'colorC', 'selectColor', 'edgeColo
 export class StyleController {
   /** uniform 取色的复用缓冲（每帧多次取色，避免分配） */
   private readonly _colorScratch = new THREE.Color();
+  /** 上一次刷材质时的 depthWrite，用来识别「透明度没变但 depthWrite 变了」 */
+  private _lastDepthWrite: boolean | undefined;
 
   constructor(private readonly host: StyleHost) {}
 
@@ -155,6 +158,14 @@ export class StyleController {
 
     const duration = transition?.duration ?? 0;
     const wantAnim = duration > 0 || !!transition?.spring;
+    // 立即赋值必须取消同键的在途动画，否则下一帧动画的 write 会把刚写的值盖回去。
+    // 原先只有 wantAnim 为真时才检查 has()，立即路径就没有这道保护。
+    if (!wantAnim) {
+      for (const key of Object.keys(patch) as (keyof S3MStyle)[]) {
+        const k = `style.${String(key)}`;
+        if (this.host.animator.has(k)) this.host.animator.cancel(k);
+      }
+    }
 
     // 棱线开关是结构变更，不是插值：交给 setEdges 编排
     let rest = patch;
@@ -198,7 +209,18 @@ export class StyleController {
   animTargetOf(key: string, patch: Partial<S3MStyle>): number | number[] {
     const value = (patch as Record<string, unknown>)[key];
     const dim = this.animDimOf(key);
-    if (dim === 1) return Number(value);
+    if (dim === 1) {
+      const n = Number(value);
+      // Number(undefined) = NaN：把 NaN 灌进动画通道，整段过渡都是 NaN 值，
+      // 画面直接消失且再也回不来。缺失值回落到当前显示值。
+      if (!Number.isFinite(n)) {
+        const cur = Number((this.host.style as unknown as Record<string, number>)[key]);
+        return Number.isFinite(cur)
+          ? cur
+          : (SCALAR_ANIM_START[key as keyof typeof SCALAR_ANIM_START] ?? 0);
+      }
+      return n;
+    }
     this._colorScratch.set(String(value));
     return [this._colorScratch.r, this._colorScratch.g, this._colorScratch.b];
   }
@@ -414,7 +436,11 @@ export class StyleController {
     if (this.host.uniforms.uOpacity) this.host.uniforms.uOpacity.value = o;
 
     const transparent = o < 0.999;
-    if (transparent !== this.host.opacityTransparent()) {
+    // 已经半透明时单独改 depthWrite 也必须刷一遍材质：原先只在 transparent 状态
+    // 翻转时才遍历，depthWrite 的改动就被吞掉了。
+    const depthWriteChanged = this._lastDepthWrite !== this.host.style.depthWrite;
+    this._lastDepthWrite = this.host.style.depthWrite;
+    if (transparent !== this.host.opacityTransparent() || depthWriteChanged) {
       this.host.setOpacityTransparent(transparent);
       // 关键：若 depthWrite 开启（默认开启），即使半透明也保持深度写入，完美遮挡背面棱线，防止背面线条透出
       const keepDepth = this.host.style.depthWrite !== false;
@@ -517,6 +543,10 @@ export class StyleController {
       if (!cache) continue;
       for (const tex of cache.values()) {
         if (tex.colorSpace === want) continue;
+        // 先摘掉这台纹理的分带上传，再改 colorSpace 让 three 整张重传。
+        // 顺序反了：下一帧的 texSubImage2D 会往按新 internalFormat 重建的纹理里
+        // 写旧字节，颜色错乱且很难复现。
+        abandonBandedUploads([tex]);
         tex.colorSpace = want;
         tex.needsUpdate = true;
       }

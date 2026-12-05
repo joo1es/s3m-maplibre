@@ -30,6 +30,8 @@ const PACK_FACTOR_A = 16777216;
  * 精度：解包误差约 1e-5（受 g 通道 8 位量化限制），换算成 141m 处的位置误差约 0.2m。
  */
 export function packRGBADepth(depth: number): [number, number, number, number] {
+  // NaN 会让 Math.min/max 返回 NaN → modf/round 全 NaN → 解包出 NaN 深度
+  if (!Number.isFinite(depth)) return [0, 0, 0, 0];
   const v = Math.min(1, Math.max(0, depth));
   if (v <= 0) return [0, 0, 0, 0];
   if (v >= 1) return [255, 255, 255, 255];
@@ -90,6 +92,10 @@ export function unprojectNdc(
   depth01: number,
   inverseViewProj: ArrayLike<number>
 ): Vec3 {
+  if (
+    !Number.isFinite(ndcX) || !Number.isFinite(ndcY) ||
+    !Number.isFinite(depth01) || inverseViewProj.length < 16
+  ) return [NaN, NaN, NaN];
   const z = depth01 * 2 - 1;
   const m = inverseViewProj;
   const x = m[0]! * ndcX + m[4]! * ndcY + m[8]! * z + m[12]!;
@@ -115,9 +121,14 @@ export function azimuthElevation(
   from: Vec3,
   to: Vec3
 ): { azimuth: number; elevation: number; distance: number } {
+  // 大坐标（ENU 原点几公里外）直接相减会吃掉低位精度；先减再算已经比
+  // 先转世界坐标好，但输入里混进 NaN 时必须挡住，否则 atan2(NaN,...) 污染结果。
   const dx = to[0] - from[0];
   const dy = to[1] - from[1];
   const dz = to[2] - from[2];
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) {
+    return { azimuth: 0, elevation: 0, distance: 0 };
+  }
   const horizontal = Math.hypot(dx, dy);
   const distance = Math.hypot(horizontal, dz);
   const azimuth = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;

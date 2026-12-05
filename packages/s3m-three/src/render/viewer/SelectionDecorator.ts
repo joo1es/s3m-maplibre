@@ -290,6 +290,12 @@ export class SelectionDecorator {
     for (const edges of this._selectionEdgeMeshes) {
       edges.parent?.remove(edges);
       edges.geometry.dispose();
+      // 选中棱线的材质是**逐网格一份**（`createSelectionEdgeMaterial` 每次新建，
+      // 因为要绑各自的单体状态纹理）。只释放几何不释放材质，每切换一次选中就
+      // 白扔一份 program / uniform —— 反复点选几十次后就是几十份孤儿材质。
+      const mat = edges.material;
+      if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
+      else (mat as THREE.Material | undefined)?.dispose?.();
     }
     this._selectionEdgeMeshes = [];
   }

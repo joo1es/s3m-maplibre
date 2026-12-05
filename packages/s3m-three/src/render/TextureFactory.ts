@@ -259,6 +259,12 @@ export async function createTexture(
   let texture: THREE.Texture;
   if (data.bitmap) {
     texture = new THREE.Texture(data.bitmap);
+    // ImageBitmap 的解码像素在浏览器进程里，不受 JS GC 管：一张几 MB 的图漏掉
+    // 就是常驻内存。纹理被淘汰时显式 close 掉（decoder 侧的缩放路径已经自己关过）。
+    const bitmap = data.bitmap;
+    texture.addEventListener('dispose', () => {
+      (bitmap as ImageBitmap & { close?: () => void }).close?.();
+    });
   } else if (data.blocks && data.blockFormat) {
     // DXT 块直传：GPU 硬件解压，省 4~8 倍上传带宽与显存。压缩纹理不能 generateMipmaps
     // （WebGL 限制）——所以**数据自带的内联 mip 链**（官方 iClient3D 逐层上传的那条）
@@ -287,10 +293,11 @@ export async function createTexture(
   // DXTTextureDecode 解块时内置了一次 flipY，TextureDecode 又按 tex.flipY 翻一次，
   // 两次抵消 —— 解成 RGBA 的结果与块序逐字节相同，所以压缩上传与旧的 RGBA 上传同向。
   // （曾按「块是底朝上」在着色器里镜像 v，结果桥面整片错位；GPU 实测同向差 0、镜像差 200+。）
-  if (isAtlas && rawAtlas && data.blocks) {
-    // 镂空语义沿用旧口径：解成 RGBA 时 DataTexture 会置 s3mHasAlpha（DXT5 才有 alpha），
-    // 直传后必须保持一样，否则图集的 alphaTest 会静默消失。
-    if (data.hasAlpha) (texture.userData as { s3mHasAlpha?: boolean }).s3mHasAlpha = true;
+  // 镂空语义：解成 RGBA 时 DataTexture 会置 s3mHasAlpha（DXT5 才有 alpha），压缩直传
+  // 后必须一致，否则 alphaTest 静默消失。这条对**非图集**的单张 DXT5 同样成立 ——
+  // 原先只在 isAtlas && rawAtlas 下标记，非图集的镂空贴图就变成黑底方块。
+  if (data.blocks && data.hasAlpha) {
+    (texture.userData as { s3mHasAlpha?: boolean }).s3mHasAlpha = true;
   }
   const configured = isAtlas ? configureAtlas(texture, opts) : configure(texture, true, opts);
   if (data.blocks) {

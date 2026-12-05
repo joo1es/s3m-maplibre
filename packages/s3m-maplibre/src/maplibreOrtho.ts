@@ -116,16 +116,24 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
 
   // ---- 唯一改动处：正交而非透视 ----------------------------------------
   // 标准 ortho，x/y 缩放 2/w、2/h 保证中心平面与透视完全重合（见文件头）。
-  // centerOffset 在正交下是平移（透视里是 n[8]/n[9] 的 z 项），这里落到 12/13 位。
+  //
+  // centerOffset 的**符号**必须按透视的推导来，不能照抄字面：
+  // 透视把它写进 n[8] / n[9]（列主序 = 行 0/1 的第 z 列），clip.x 因此多出
+  // `n[8] * z_view` 这一项，而中心平面的 z_view = -camDist、w 也正好是 camDist：
+  //   x_ndc = (-ox·2/W) · (-camDist) / camDist = +2·ox/W
+  //   y_ndc = ( oy·2/H) · (-camDist) / camDist = -2·oy/H
+  // camDist 正好约掉，所以正交这边只要把这**同一个** ndc 位移写进平移项
+  // （第 12/13 位，w = 1）即可。写成 `-2ox/W` 会与透视方向相反 —— 表现是
+  // `setPadding()` 之后整幅图朝反方向平移 2·centerOffset。
   const n = new Matrix4().set(
     2 / width,
     0,
     0,
-    (-2 * offset.x) / width,
+    (2 * offset.x) / width,
     0,
     2 / height,
     0,
-    (2 * offset.y) / height,
+    (-2 * offset.y) / height,
     0,
     0,
     -2 / (far - near),
@@ -215,10 +223,30 @@ export function enableMapLibreOrtho(
     return ((map as any)._camera?.transform ?? (map as any).transform) as AnyTransform | null;
   };
 
+  /**
+   * Globe 投影下不能接管：正交那套推导假设的是**平面墨卡托**（世界坐标在相机
+   * 前方的一个平面上），而 GlobeTransform 会把世界坐标卷成球面、并按视点切换
+   * `currentTransform`。照原样套上去得到的是「平铺的地图叠在球上」，比不接管还糟。
+   * v5 起 `transform.projection.name === 'globe'` 能直接认出来。
+   */
+  const isGlobe = (t: AnyTransform | null): boolean => {
+    const name = (t as { projection?: { name?: unknown } } | null)?.projection?.name;
+    return typeof name === 'string' && name.toLowerCase() === 'globe';
+  };
+
+  let globeWarned = false;
+
   const install = (): void => {
     const t = getTransform();
     if (!t || typeof t._calcMatrices !== 'function') {
       console.warn('[s3m] 当前 maplibre 版本没有可接管的 _calcMatrices，正交不可用');
+      return;
+    }
+    if (isGlobe(t)) {
+      if (!globeWarned) {
+        globeWarned = true;
+        console.warn('[s3m] 当前为 globe 投影，正交接管不受支持（本帧保持透视）');
+      }
       return;
     }
     const state = (t as any).__s3mOrtho as { enabled: boolean; orig: () => void } | undefined;
@@ -230,7 +258,9 @@ export function enableMapLibreOrtho(
     (t as any).__s3mOrtho = { enabled, orig };
     t._calcMatrices = function (this: AnyTransform) {
       orig();
-      const on = (this as any).__s3mOrtho?.enabled;
+      // 运行中切到 globe（setProjection 之后同一个 transform 也可能被复用）：
+      // 这时候再套正交会把球面卷曲算进平面矩阵，整幅地图搓成一片
+      const on = (this as any).__s3mOrtho?.enabled && !isGlobe(this);
       const ok = on ? applyOrthoMatrices(this) : false;
       const dbg = (this as any).__s3mOrtho;
       if (on && options.debug && !dbg.reported) {
@@ -262,13 +292,24 @@ export function enableMapLibreOrtho(
       if (typeof tt?._calcMatrices === 'function') tt._calcMatrices();
       (map as any).triggerRepaint?.();
     },
-    reinstall: () => install(),
+    reinstall: () => {
+      install();
+      // 矩阵是惰性算的：`setProjection()` 换掉 transform 之后，新 transform 的
+      // 矩阵**已经按透视算过一遍**了，只补 patch 不重算的话，画面会一直停在旧投影，
+      // 直到用户随手拖一下地图（这也是「重新安装后没反应」的全部原因）。
+      const t = getTransform();
+      if (typeof t?._calcMatrices === 'function') t._calcMatrices();
+      (map as any).triggerRepaint?.();
+    },
     dispose: () => {
       const t = getTransform();
       const state = t && (t as any).__s3mOrtho;
       if (t && state) {
         t._calcMatrices = state.orig;
         delete (t as any).__s3mOrtho;
+        // 卸掉之后同样要重算：否则地图保留着最后一次正交的矩阵，
+        // 静止画面上就是「关了正交但看起来还是正交」。
+        if (typeof t._calcMatrices === 'function') t._calcMatrices();
         (map as any).triggerRepaint?.();
       }
     },

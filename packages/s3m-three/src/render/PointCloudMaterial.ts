@@ -37,17 +37,22 @@ export function pointCloudKindOf(mode: StyleMode): 'vertex' | 'solid' | 'height'
 /* ------------------------------------------------------------------ 着色器 */
 
 const POINT_VERT = /* glsl */ `
+  #include <clipping_planes_pars_vertex>
   uniform float uPointSize;
   varying float vWorldZ;
   void main() {
     vec4 world = modelMatrix * vec4( position, 1.0 );
     vWorldZ = world.z;
-    gl_Position = projectionMatrix * viewMatrix * world;
+    vec4 mvPosition = viewMatrix * world;
+    gl_Position = projectionMatrix * mvPosition;
+    // 剖切面：点云与网格必须走同一套裁剪，否则被切掉的地下点云仍能看见 / 拾取
+    #include <clipping_planes_vertex>
     gl_PointSize = uPointSize;
   }
 `;
 
 const HEIGHT_FRAG = /* glsl */ `
+  #include <clipping_planes_pars_fragment>
   uniform vec3 uColorA;
   uniform vec3 uColorB;
   uniform float uHeightMin;
@@ -55,16 +60,25 @@ const HEIGHT_FRAG = /* glsl */ `
   uniform float uOpacity;
   varying float vWorldZ;
   void main() {
+    #include <clipping_planes_fragment>
     float h = clamp( ( vWorldZ - uHeightMin ) / max( uHeightMax - uHeightMin, 0.001 ), 0.0, 1.0 );
     gl_FragColor = vec4( mix( uColorA, uColorB, h ), uOpacity );
+    // ShaderMaterial 不像内置材质那样自动补这两步：漏掉就是「明显偏暗」——
+    // 线性值直接当 sRGB 上屏，且没有色调映射
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
 const SELECTED_FRAG = /* glsl */ `
+  #include <clipping_planes_pars_fragment>
   uniform vec3 uSelColor;
   uniform float uOpacity;
   void main() {
+    #include <clipping_planes_fragment>
     gl_FragColor = vec4( uSelColor, uOpacity );
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -78,6 +92,8 @@ function createPointCloudMaterial(
   const mat: THREE.Material =
     kind === 'height' || kind === 'selected'
       ? new THREE.ShaderMaterial({
+          // 让 three 注入 clippingPlanes uniform：点云与网格共用 renderer 上的那组平面
+          clipping: true,
           uniforms:
             kind === 'height'
               ? {
@@ -134,7 +150,10 @@ export function applyPointCloudStyle(
     (points.material as THREE.PointsMaterial).color?.set(style.colorA);
   }
 
-  const o = Math.min(1, Math.max(0.05, style.opacity ?? 1));
+  // 与网格材质口径一致：opacity = 0 就是真的看不见。
+  // 早先这里有 0.05 的下限（本意是防「透明度太低被优化掉」），结果 setOpacity(0)
+  // 隐藏不了点云，与其它材质行为不一致。
+  const o = Math.min(1, Math.max(0, style.opacity ?? 1));
   const transparent = o < 0.999;
   const keepDepth = style.depthWrite !== false;
   const mat = points.material as THREE.Material & { uniforms?: Record<string, { value: unknown }> };

@@ -42,7 +42,7 @@
  */
 import * as THREE from 'three';
 import { supportsHalfFloatTargets } from './viewer/gpuCaps.js';
-import { QUAD_VERT, createPostTarget, FullscreenQuad } from './postPass.js';
+import { QUAD_VERT, createPostTarget, FullscreenQuad, normalizePassSize } from './postPass.js';
 
 /** 公共选项（S3MViewerOptions.motionBlur 的形状） */
 export interface MotionBlurOptions {
@@ -179,7 +179,11 @@ const VELOCITY_FRAG = /* glsl */ `
 
     vec4 ray = uCurInv * vec4( vUv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0 );
     vec4 prevClip = uPrevMvp * ray;
-    vec2 prevUv = ( prevClip.xy / prevClip.w ) * 0.5 + 0.5;
+    // prevClip.w <= 0 = 上一帧这个像素在相机背后。直接做透视除法会除零（w≈0 产出
+    // Inf/NaN，整片黑斑）或反号（w<0 把 prevUv 镜像到对侧，拖影方向整个反过来）。
+    // 这种像素没有可用的「上一帧位置」，按零速度处理。
+    vec2 prevUv = vUv;
+    if ( prevClip.w > 1e-6 ) prevUv = ( prevClip.xy / prevClip.w ) * 0.5 + 0.5;
     vec2 vel = prevUv - vUv;
     float len = length( vel );
     if ( len > uMaxOffset ) vel *= uMaxOffset / len;
@@ -272,11 +276,9 @@ export class MotionBlurPass {
   private ensureSceneTarget(width: number, height: number): void {
     if (this.rtScene && this.width === width && this.height === height) return;
     this.disposeTargets();
-    const w = Math.max(1, width);
-    const h = Math.max(1, height);
-    this.rtScene = createPostTarget(w, h, { depth: true });
-    this.width = w;
-    this.height = h;
+    this.rtScene = createPostTarget(width, height, { depth: true });
+    this.width = width;
+    this.height = height;
   }
 
   /** afterimage 才需要累积 RT；velocity 用不到就不建 */
@@ -298,46 +300,54 @@ export class MotionBlurPass {
     height: number,
     params: MotionBlurParams
   ): void {
-    if (width <= 0 || height <= 0) return;
-    this.ensureSceneTarget(width, height);
+    // 尺寸必须先归一化：NaN / 小数会让 ensureSceneTarget 每帧都判定「尺寸变了」，
+    // 于是每帧 dispose + 重建三张半精度 RT（显存抖动 + 首帧闪烁）。
+    const size = normalizePassSize(width, height);
+    if (!size) return;
+    const w = size.width;
+    const h = size.height;
+    this.ensureSceneTarget(w, h);
     const rtScene = this.rtScene;
     if (!rtScene) return;
 
     // ---- 1. 场景 → RT（线性空间，透明底） ----
     const prevClearColor = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
-    renderer.setRenderTarget(rtScene);
-    renderer.setViewport(0, 0, width, height);
-    renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, true);
-    renderer.render(scene, camera);
+    try {
+      renderer.setRenderTarget(rtScene);
+      renderer.setViewport(0, 0, w, h);
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, true);
+      renderer.render(scene, camera);
 
-    // ---- 2. 模糊 + 上屏 ----
-    if (params.mode === 'velocity') {
-      const u = this.velocityMat.uniforms;
-      u.tCur.value = rtScene.texture;
-      u.tDepth.value = rtScene.depthTexture;
-      (u.uCurInv.value as THREE.Matrix4).copy(params.mvpInverse);
-      (u.uPrevMvp.value as THREE.Matrix4).copy(this._hasPrev ? this._prevMvp : params.mvp);
-      u.uMaxOffset.value = params.maxOffset;
-      this.quad.render(renderer, this.velocityMat, null, width, height);
-    } else {
-      this.ensurePrevTargets(width, height);
-      if (!this.rtPrevRead || !this.rtPrevWrite) return;
-      const u = this.blendMat.uniforms;
-      u.tCur.value = rtScene.texture;
-      u.tPrev.value = this.rtPrevRead.texture;
-      u.uDamp.value = this._lastMode !== 'afterimage' ? 0 : params.damp;
-      this.quad.render(renderer, this.blendMat, this.rtPrevWrite, width, height, false);
+      // ---- 2. 模糊 + 上屏 ----
+      if (params.mode === 'velocity') {
+        const u = this.velocityMat.uniforms;
+        u.tCur.value = rtScene.texture;
+        u.tDepth.value = rtScene.depthTexture;
+        (u.uCurInv.value as THREE.Matrix4).copy(params.mvpInverse);
+        (u.uPrevMvp.value as THREE.Matrix4).copy(this._hasPrev ? this._prevMvp : params.mvp);
+        u.uMaxOffset.value = params.maxOffset;
+        this.quad.render(renderer, this.velocityMat, null, w, h);
+      } else {
+        this.ensurePrevTargets(w, h);
+        if (!this.rtPrevRead || !this.rtPrevWrite) return;
+        const u = this.blendMat.uniforms;
+        u.tCur.value = rtScene.texture;
+        u.tPrev.value = this.rtPrevRead.texture;
+        u.uDamp.value = this._lastMode !== 'afterimage' ? 0 : params.damp;
+        this.quad.render(renderer, this.blendMat, this.rtPrevWrite, w, h, false);
 
-      const cu = this.compositeMat.uniforms;
-      cu.tSrc.value = this.rtPrevWrite.texture;
-      cu.tDepth.value = rtScene.depthTexture;
-      this.quad.render(renderer, this.compositeMat, null, width, height);
-      [this.rtPrevRead, this.rtPrevWrite] = [this.rtPrevWrite, this.rtPrevRead];
+        const cu = this.compositeMat.uniforms;
+        cu.tSrc.value = this.rtPrevWrite.texture;
+        cu.tDepth.value = rtScene.depthTexture;
+        this.quad.render(renderer, this.compositeMat, null, w, h);
+        [this.rtPrevRead, this.rtPrevWrite] = [this.rtPrevWrite, this.rtPrevRead];
+      }
+    } finally {
+      // 清屏色是宿主的：这一帧之后还有别的图层要画，中途抛错也必须还原
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
     }
-
-    renderer.setClearColor(prevClearColor, prevClearAlpha);
     this._prevMvp.copy(params.mvp);
     this._hasPrev = true;
     this._lastMode = params.mode;

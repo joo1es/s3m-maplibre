@@ -31,7 +31,8 @@ export function mergeVerticesByPosition(
   const pos = geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
   if (!pos || pos.count === 0) return geometry;
 
-  const inv = 1 / Math.max(tolerance, 1e-9);
+  // NaN 容差会让 inv 也是 NaN，量化 key 全是 "NaN" —— 所有顶点塌成一个点
+  const inv = 1 / (Number.isFinite(tolerance) ? Math.max(tolerance, 1e-9) : 1e-9);
   /** 网格哈希：坐标量化到 tolerance 网格，同格即视为重合 */
   const map = new Map<string, number>();
   const out: number[] = [];

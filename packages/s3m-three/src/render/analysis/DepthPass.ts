@@ -19,6 +19,7 @@
  * 3. **回读是行倒序的**：WebGL 的 `readPixels` 原点在左下，这里翻成正序再交出去。
  */
 import * as THREE from 'three';
+import { normalizePassSize } from '../postPass.js';
 import type { Vec3 } from '../../analysis/measure.js';
 
 export interface DepthCaptureContext {
@@ -53,6 +54,9 @@ function withDepthPass<T>(
   const autoClear = r.autoClear;
   const clearColor = r.getClearColor(new THREE.Color());
   const clearAlpha = r.getClearAlpha();
+  // viewport 也是借来的：RT 的尺寸与宿主绘图缓冲不同，不还原的话
+  // 下一趟宿主绘制会被缩到这块小 RT 的尺寸里（画面只占一角）。
+  const viewport = r.getViewport(new THREE.Vector4());
   const detach = attachProxy(scene, include);
   try {
     r.resetState();
@@ -66,7 +70,11 @@ function withDepthPass<T>(
   } finally {
     detach();
     scene.overrideMaterial = prevOverride;
+    // 出口再 resetState 一次：fn() 里可能已经绕过 three 直接调过 GL，
+    // three 的状态缓存与真实 GL 不一致时，下一趟宿主绘制会深度测试失效
+    r.resetState();
     r.setRenderTarget(target);
+    r.setViewport(viewport.x, viewport.y, viewport.z, viewport.w);
     r.toneMapping = toneMapping;
     r.outputColorSpace = colorSpace;
     r.autoClear = autoClear;
@@ -124,8 +132,11 @@ export function captureSkylineDepth(
   const camera = ctx.camera();
   if (!r || !scene || !camera) return null;
 
-  const w = Math.max(1, Math.floor(width));
-  const h = Math.max(1, Math.floor(height));
+  // 非有限 / 非正尺寸直接放弃：NaN 会一路传到 makeTarget / readPixels，缓冲长度算成 NaN
+  const size = normalizePassSize(width, height);
+  if (!size) return null;
+  const w = size.width;
+  const h = size.height;
   const rt = makeTarget(w, h);
   const depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   const rgba = withDepthPass(r, scene, rt, depthMat, include, () => {
@@ -176,6 +187,19 @@ export function buildCubeCameras(origin: Vec3, near: number, far: number): THREE
 }
 
 /**
+ * 立方体深度图的边长归一化。
+ *
+ * 采集（`captureRadialCube`）与采样（`makeCubeDistanceSampler`）必须用**同一个整数**，
+ * 否则采样器的行步长 `size` 与实际回读缓冲对不上 —— 读到的是错位的像素，
+ * 可视域看着「有结果」但整片是错的。小数（`100.5`）与过小（`< 8`）都会踩到，
+ * 所以归一化做成一个函数、两处共用，而不是各自 `floor`。
+ */
+export function normalizeCubeSize(size: number): number {
+  if (!Number.isFinite(size) || size <= 0) return 128;
+  return Math.max(8, Math.floor(size));
+}
+
+/**
  * 从观察点朝 6 个方向渲染「到观察点的距离」，归一化到 [0,1] 后按
  * three 的 `packDepthToRGBA` 打包。
  *
@@ -193,12 +217,16 @@ export function captureRadialCube(
   const scene = ctx.scene();
   if (!r || !scene) return null;
 
-  const s = Math.max(8, Math.floor(size));
+  const s = normalizeCubeSize(size);
+  // maxDist 既是着色器里的归一化分母，也是立方体相机的 far。`maxDist <= near(0.1)`
+  // 会造出 far <= near 的奇异相机（投影矩阵全 0 / Inf），整张深度图报废。
+  const far = Number.isFinite(maxDist) && maxDist > 1 ? maxDist : 1;
+  const near = Math.min(0.1, far * 0.01);
   const rt = makeTarget(s, s);
   const mat = new THREE.ShaderMaterial({
     uniforms: {
       uOrigin: { value: new THREE.Vector3(origin[0], origin[1], origin[2]) },
-      uMaxDist: { value: maxDist },
+      uMaxDist: { value: far },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorld;
@@ -221,7 +249,7 @@ export function captureRadialCube(
     `,
   });
 
-  const cameras = buildCubeCameras(origin, 0.1, maxDist);
+  const cameras = buildCubeCameras(origin, near, far);
   return withDepthPass(r, scene, rt, mat, include, () =>
     cameras.map((cam) => {
       r.clear();

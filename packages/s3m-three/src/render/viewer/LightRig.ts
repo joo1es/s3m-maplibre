@@ -67,6 +67,24 @@ export class LightRig {
   private readonly _state: LightState;
   /** 环境贴图的 PMREM 渲染目标（setEnvironment 建的，dispose 时释放） */
   private _envRT: THREE.WebGLRenderTarget | null = null;
+  /**
+   * 最近一次 `setEnvironment` 的来源与强度。
+   *
+   * 为什么要留：PMREM 的结果只存在于 GPU（那是一张 RT 纹理，没有 CPU 副本）。
+   * WebGL 上下文丢失后 `scene.environment` 指向的就是一张内容已经消失的纹理 ——
+   * three 在新 renderer 上只能重新分配一张**空**的，金属度一高就整片发黑。
+   * 留着来源，`restoreContext()` 才能原样重建一遍。
+   */
+  private _envSource: string | THREE.Texture | null = null;
+  private _envIntensity = 1;
+  /**
+   * 环境贴图的代数：每次 `setEnvironment` / `restoreContext` / `dispose` 递增。
+   *
+   * `TextureLoader.loadAsync` 是异步的，等待期间可能已经换了新的环境图、恢复了上下文
+   * 或整个图层被卸载。回来时若代数变了（也或 renderer 换了实例），这次结果直接丢弃 ——
+   * 否则会把一张「旧请求的」纹理盖到当前场景上，甚至对着已销毁的 renderer 跑 PMREM。
+   */
+  private _envEpoch = 0;
 
   /** @internal 环境贴图 RT，供单测观察「有没有释放旧的」 */
   get envRT(): THREE.WebGLRenderTarget | null {
@@ -188,6 +206,12 @@ export class LightRig {
     if (normalized.mainIntensity !== undefined && normalized.keyLightIntensity === undefined) {
       normalized.keyLightIntensity = normalized.mainIntensity;
     }
+    // NaN 强度 / 角度会原样写进 light.intensity 和光位三角函数，整个场景变黑。
+    // 非有限值一律丢弃（保留旧值），别让一个坏参数污染全部光照
+    for (const k of ['ambientIntensity', 'hemisphereIntensity', 'keyLightIntensity', 'fillLightIntensity', 'mainIntensity', 'azimuth', 'altitude'] as const) {
+      const v = (normalized as Record<string, unknown>)[k];
+      if (v !== undefined && !Number.isFinite(v)) delete (normalized as Record<string, unknown>)[k];
+    }
     Object.assign(this._state, normalized);
     this._applyOptions();
     this.update();
@@ -200,11 +224,12 @@ export class LightRig {
 
   setToneMapping(toneMapping: THREE.ToneMapping, exposure = 1.0): void {
     this.ctx.options.toneMapping = toneMapping;
-    this.ctx.options.toneMappingExposure = exposure;
+    // NaN 曝光会让整帧输出 NaN —— 回落 1
+    this.ctx.options.toneMappingExposure = Number.isFinite(exposure) ? exposure : 1.0;
     const r = this.ctx.renderer();
     if (r) {
       r.toneMapping = toneMapping;
-      r.toneMappingExposure = exposure;
+      r.toneMappingExposure = this.ctx.options.toneMappingExposure;
         this.ctx.repaint();
     }
   }
@@ -236,7 +261,11 @@ export class LightRig {
     const renderer = this.ctx.renderer();
     const scene = this.ctx.scene();
     if (!renderer || !scene) return;
+    const epoch = ++this._envEpoch;
     scene.environmentIntensity = Math.max(0, intensity);
+    // 记下来：上下文恢复后要靠它重建（见 `_envSource` 的注释）
+    this._envSource = source;
+    this._envIntensity = intensity;
 
     if (source == null) {
       scene.environment = null;
@@ -248,6 +277,12 @@ export class LightRig {
 
     const fromUrl = typeof source === 'string';
     const tex = fromUrl ? await new THREE.TextureLoader().loadAsync(source) : source;
+    // 等待期间：换了新的环境图 / 上下文被恢复（renderer 换了实例）/ 图层已卸载。
+    // 这时既不能把旧结果盖上去，也不能拿新纹理去喂一个已经作废的 PMREMGenerator。
+    if (epoch !== this._envEpoch || this.ctx.renderer() !== renderer || this.ctx.scene() !== scene) {
+      if (fromUrl) tex.dispose();
+      return;
+    }
     // PMREM 只认等距柱状图；普通贴图也按 2:1 全景处理
     tex.mapping = THREE.EquirectangularReflectionMapping;
 
@@ -264,8 +299,33 @@ export class LightRig {
     this.ctx.repaint();
   }
 
+  /**
+   * WebGL 上下文恢复：把绑在旧上下文上的 GPU 资源全部作废，并按来源重建环境贴图。
+   *
+   * 后处理 / presenter 的 RT **不用管**：它们每帧内容都会被覆写，新 renderer 会按
+   * 自己的 properties 表重新分配（three 的 GL 状态是逐 renderer 的）。
+   * 环境贴图不同 —— 它的内容是一次性算好的，丢了就永久是黑的，所以必须重建。
+   */
+  restoreContext(): void {
+    this._envRT?.dispose();
+    this._envRT = null;
+    const scene = this.ctx.scene();
+    if (scene) scene.environment = null;
+    const source = this._envSource;
+    if (source == null) return;
+    /** 本次重建占用的代数（`setEnvironment` 进来后会再 +1） */
+    const intended = ++this._envEpoch;
+    void this.setEnvironment(source, this._envIntensity).catch(() => {
+      // 重建失败（比如 HDR 地址失效）不该把整帧渲染带崩：环境图退回「没有」，
+      // 画面暗一点但其余照常。只在自己仍是最新一次请求时清，别覆盖更新的。
+      if (this._envEpoch === intended + 1 && scene) scene.environment = null;
+    });
+  }
+
   /** 释放环境贴图与光源（unmount 时调） */
   dispose(): void {
+    this._envEpoch++;
+    this._envSource = null;
     this._envRT?.dispose();
     this._envRT = null;
   }
