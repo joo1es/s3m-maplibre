@@ -576,9 +576,9 @@ describe('8. 新瓦片淡入', () => {
       userData: { uTileFade: { value: number } };
     };
 
-    // 刚注册：完全透明
+    // 刚注册：uTileFade 从 0 起步，但走 Bayer 4×4 抖动不进透明队列
     expect(mat.userData.uTileFade.value).toBe(0);
-    expect(mat.transparent).toBe(true);
+    expect(mat.transparent).toBe(false);
 
     stepTo(v, 50);
     expect(mat.userData.uTileFade.value).toBeGreaterThan(0);
@@ -586,7 +586,6 @@ describe('8. 新瓦片淡入', () => {
 
     stepTo(v, 100);
     expect(mat.userData.uTileFade.value).toBe(1);
-    // 淡完把混合还给图层（图层不透明 → 关掉，别一直待在透明队列里）
     expect(mat.transparent).toBe(false);
   });
 
@@ -600,15 +599,15 @@ describe('8. 新瓦片淡入', () => {
     expect(mat.transparent).toBe(false);
   });
 
-  test('淡入中的网格不会被 setOpacity 抢走 transparent', () => {
+  test('淡入中的不透明网格在 setOpacity(1) 下始终保持不透明队列', () => {
     const v = makeViewer();
     v.setStyle({ fadeIn: 200 });
     const mesh = registerMesh(v, 903);
     const mat = mesh.material as THREE.MeshStandardMaterial;
 
     stepTo(v, 50);
-    v.setOpacity(1); // 图层本来就不透明，但淡入还没结束
-    expect(mat.transparent).toBe(true);
+    v.setOpacity(1);
+    expect(mat.transparent).toBe(false);
   });
 
   test('淡入中途被淘汰，通道要回收干净', () => {
@@ -657,13 +656,11 @@ describe('8. 新瓦片淡入', () => {
     expect(matDirect.transparent).toBe(true);
     expect(matDirect.depthWrite).toBe(false);
 
-    // 场景 2: 用户指定 depthWrite: false 且开启 fadeIn
+    // 场景 2: 用户指定 depthWrite: false 且开启 fadeIn（Bayer 抖动不篡改 depthWrite）
     const vNoDepthFade = makeViewer({ style: { depthWrite: false, fadeIn: 100, opacity: 0.5 } } as any);
     const meshFade = registerMesh(vNoDepthFade, 908);
     const matFade = meshFade.material as THREE.MeshStandardMaterial;
-    // 淡入期间为了遮挡背面临时保持 true
-    expect(matFade.depthWrite).toBe(true);
-    // 淡入结束时还原为 depthWrite: false
+    expect(matFade.depthWrite).toBe(false);
     stepTo(vNoDepthFade, 100);
     expect(matFade.depthWrite).toBe(false);
 

@@ -214,6 +214,10 @@ export class TileVisibility {
   private readonly _nodeDepths = new Map<string, number>();
   /** 记录上一帧各 fallback 节点的深度，深度不变且保持 fallback 时无需重复遍历 */
   private readonly _lastFallbackDepths = new Map<string, number>();
+  /** 当前正处于 Bayer 互补退场中的父瓦片（上一帧集合，用来精确还原 uTileFade = 1） */
+  private readonly _crossFadeNodes = new Set<string>();
+  /** 本帧被正在淡入的子瓦替代、需保持可见并互补退场的父瓦片（url → 子瓦最小进度） */
+  private readonly _nextCrossFade = new Map<string, number>();
 
   constructor(private readonly host: TileVisibilityHost) {}
 
@@ -404,6 +408,7 @@ export class TileVisibility {
         hasChanges = true;
       }
     } else {
+      this._nextCrossFade.clear();
       for (const rootUrl of this._roots) {
         if (this.updateVisibility(rootUrl, true, this._visited)) {
           hasChanges = true;
@@ -415,13 +420,16 @@ export class TileVisibility {
       const baseOrder = normalizeRenderOrder(this.host.renderOrder()) * DATASET_ORDER_STRIDE;
       for (const [url, node] of this.host.nodes) {
         if (!node.group.visible) continue;
-        this.host.primaryNodes.add(url);
+        if (!this._nextCrossFade.has(url)) this.host.primaryNodes.add(url);
         if (node.group.renderOrder !== baseOrder) {
           node.group.renderOrder = baseOrder;
           hasChanges = true;
         }
       }
       this.host.fallbackNodes.clear();
+      for (const u of this._nextCrossFade.keys()) this.host.fallbackNodes.add(u);
+      this._crossFadeNodes.clear();
+      for (const u of this._nextCrossFade.keys()) this._crossFadeNodes.add(u);
     }
 
     // 防御：若有任何未被 root 树访问到的游离瓦片，全部隐藏
@@ -431,6 +439,8 @@ export class TileVisibility {
           node.group.visible = false;
           hasChanges = true;
         }
+        this._restoreCrossFade(url, node);
+        this._crossFadeNodes.delete(url);
         // 不能先查 `fallbackNodes` 再还原：`updateIncremental` 末尾已经把那张表
         // **整批换成这一帧的结果**，上一帧是 fallback、这一帧游离（容器不再被遍历）
         // 的瓦片在表里根本查不到 —— polygonOffset 就永久留在材质上（所有面一起
@@ -550,6 +560,7 @@ export class TileVisibility {
         node.group.visible = false;
         changed = true;
       }
+      this._restoreCrossFade(url, node);
       // 记成「非结论性隐藏」：别的可见父瓦还可以来接管它
       this._culledOnly.add(url);
       for (let i = 0; i < childUrls.length; i++) {
@@ -575,16 +586,62 @@ export class TileVisibility {
       shouldRefine = hasReady && allResolved;
     }
 
-    const wantSelfVisible = !shouldRefine;
-    if (node.group.visible !== wantSelfVisible) {
-      node.group.visible = wantSelfVisible;
+    // 子瓦正在 Bayer 抖动淡入时，父瓦保持可见并写入互补掩码 -(1 + childFade)，
+    // 同一像素同一帧父子严格二选一，消除「父瓦立刻隐藏、子瓦从 0 起步」的露白闪烁。
+    const childFade = shouldRefine ? this._childFadeProgress(node) : null;
+    if (childFade !== null) {
+      if (!node.group.visible) node.group.visible = true;
+      this._setNodeFade(node, -(1 + childFade));
+      this._nextCrossFade.set(url, childFade);
       changed = true;
+    } else {
+      const wantSelfVisible = !shouldRefine;
+      if (node.group.visible !== wantSelfVisible) {
+        node.group.visible = wantSelfVisible;
+        changed = true;
+      }
+      this._restoreCrossFade(url, node);
     }
     for (let i = 0; i < childUrls.length; i++) {
       if (this.updateVisibility(childUrls[i]!, shouldRefine, visited)) changed = true;
     }
 
     return changed;
+  }
+
+  /** 若任意已就绪子瓦正在淡入（0 <= uTileFade < 0.999），返回其最小进度；否则返回 null */
+  private _childFadeProgress(node: TileNode): number | null {
+    const childUrls = getNodeChildUrls(node);
+    let minFade = 1;
+    let found = false;
+    for (let i = 0; i < childUrls.length; i++) {
+      const cUrl = childUrls[i]!;
+      if (!this._displayable(cUrl)) continue;
+      const child = this.host.nodes.get(cUrl);
+      if (!child?.group || typeof child.group.traverse !== 'function') continue;
+      this._forEachNodeMaterial(child, (mat) => {
+        const f = mat.userData?.uTileFade?.value;
+        if (typeof f === 'number' && f >= 0 && f < 0.999) {
+          if (f < minFade) minFade = f;
+          found = true;
+        }
+      });
+    }
+    return found ? minFade : null;
+  }
+
+  /** 写入整块瓦片全部样式材质的 uTileFade */
+  private _setNodeFade(node: TileNode, val: number): void {
+    if (!node.group || typeof node.group.traverse !== 'function') return;
+    this._forEachNodeMaterial(node, (mat) => {
+      if (mat.userData?.uTileFade) mat.userData.uTileFade.value = val;
+    });
+  }
+
+  /** 结束互补退场：把之前写成负值的 uTileFade 还原为 1，避免之后拉远切回父瓦时残留在退场态 */
+  private _restoreCrossFade(url: string, node: TileNode): void {
+    if (!this._crossFadeNodes.has(url)) return;
+    this._setNodeFade(node, 1);
   }
 
   private _forEachNodeMaterial(node: TileNode, fn: (mat: any) => void): void {
@@ -657,6 +714,7 @@ export class TileVisibility {
   updateIncremental(roots: Iterable<string> = this._roots, visited: Set<string> = this._visited): boolean {
     this._nextPrimary.clear();
     this._nextFallback.clear();
+    this._nextCrossFade.clear();
     this._nodeDepths.clear();
 
     const traverse = (url: string, depth: number) => {
@@ -695,6 +753,10 @@ export class TileVisibility {
       if (hasReady) {
         if (hasMissing) {
           this._nextFallback.add(url);
+        } else {
+          // 全部子瓦已就绪，但若有子瓦仍在 Bayer 抖动淡入，父瓦暂留并走互补退场
+          const childFade = this._childFadeProgress(node);
+          if (childFade !== null) this._nextCrossFade.set(url, childFade);
         }
         for (let i = 0; i < childUrls.length; i++) {
           const cUrl = childUrls[i]!;
@@ -722,6 +784,7 @@ export class TileVisibility {
 
       if (isPrimary || isFallback) {
         if (!node.group.visible) { node.group.visible = true; changed = true; }
+        this._restoreCrossFade(url, node);
         const depth = this._nodeDepths.get(url) ?? 0;
         const targetOrder = baseOrder + (isPrimary ? 100 : 0) + depth;
         if (node.group.renderOrder !== targetOrder) { node.group.renderOrder = targetOrder; changed = true; }
@@ -730,8 +793,19 @@ export class TileVisibility {
         } else if (!this.host.fallbackNodes.has(url) || this._lastFallbackDepths.get(url) !== depth) {
           if (this.applyFallbackPolygonOffset(node, depth)) changed = true;
         }
+      } else if (this._nextCrossFade.has(url)) {
+        if (!node.group.visible) node.group.visible = true;
+        this._setNodeFade(node, -(1 + this._nextCrossFade.get(url)!));
+        // incremental 模式下 4 个兄弟子瓦可能不同步到达：前 3 块已 1.0 实心、第 4 块刚 0→1 时，
+        // 父瓦仍需保留 fallbackPolygonOffset，避免父瓦与前 3 块实心子瓦 Z-fighting
+        const depth = this._nodeDepths.get(url) ?? 0;
+        if (!this.host.fallbackNodes.has(url) || this._lastFallbackDepths.get(url) !== depth) {
+          if (this.applyFallbackPolygonOffset(node, depth)) changed = true;
+        }
+        changed = true;
       } else {
         if (node.group.visible) { node.group.visible = false; changed = true; }
+        this._restoreCrossFade(url, node);
         if (this.host.fallbackNodes.has(url) && this.restorePolygonOffset(node)) changed = true;
       }
     }
@@ -740,6 +814,10 @@ export class TileVisibility {
     for (const u of this._nextPrimary) this.host.primaryNodes.add(u);
     this.host.fallbackNodes.clear();
     for (const u of this._nextFallback) this.host.fallbackNodes.add(u);
+    // 退场中的父瓦同样纳入 fallbackNodes 保护，防止预算淘汰在过渡中途把它踢出洞
+    for (const u of this._nextCrossFade.keys()) this.host.fallbackNodes.add(u);
+    this._crossFadeNodes.clear();
+    for (const u of this._nextCrossFade.keys()) this._crossFadeNodes.add(u);
     this._lastFallbackDepths.clear();
     for (const [u, d] of this._nodeDepths) {
       if (this._nextFallback.has(u)) {
