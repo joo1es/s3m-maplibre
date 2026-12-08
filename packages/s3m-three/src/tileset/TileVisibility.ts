@@ -16,7 +16,67 @@
  *      否则指数展开甚至成环（RangeError）。
  */
 import { splatLodDecision } from '../core/SplatLod.js';
+import type { PageLOD } from '../core/types.js';
 import type { TileNode, TileVisibilityTest } from './types.js';
+
+/**
+ * 计算一块瓦片内全部 `pageLods` 的联合包围球（用于视锥剔除）。
+ *
+ * - 只有 0 或 1 个有效球时返回 `null`（调用方直接沿用 `node.sphere`，零额外开销）；
+ * - 含 ≥ 2 个有效球（如四叉树 L18~L21 的 4 个象限）时迭代合并成一个完全包住所有
+ *   子球的包围球，保证父瓦的剔除球满足「子包围球在父之内」的不变式。
+ */
+export function unionPageLodSpheres(
+  pageLods?: readonly PageLOD[] | null
+): { center: { x: number; y: number; z: number }; radius: number } | null {
+  if (!pageLods || pageLods.length < 2) return null;
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  let r = 0;
+  let count = 0;
+  for (let i = 0; i < pageLods.length; i++) {
+    const s = pageLods[i]?.boundingSphere;
+    if (
+      !s ||
+      !Number.isFinite(s.radius) ||
+      s.radius <= 0 ||
+      !Number.isFinite(s.center.x) ||
+      !Number.isFinite(s.center.y) ||
+      !Number.isFinite(s.center.z)
+    ) {
+      continue;
+    }
+    if (count === 0) {
+      cx = s.center.x;
+      cy = s.center.y;
+      cz = s.center.z;
+      r = s.radius;
+      count = 1;
+      continue;
+    }
+    count++;
+    const dx = s.center.x - cx;
+    const dy = s.center.y - cy;
+    const dz = s.center.z - cz;
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (d + s.radius <= r) continue;
+    if (d + r <= s.radius) {
+      cx = s.center.x;
+      cy = s.center.y;
+      cz = s.center.z;
+      r = s.radius;
+      continue;
+    }
+    const newR = (r + d + s.radius) * 0.5;
+    const t = d > 0 ? (newR - r) / d : 0;
+    cx += dx * t;
+    cy += dy * t;
+    cz += dz * t;
+    r = newR;
+  }
+  return count >= 2 ? { center: { x: cx, y: cy, z: cz }, radius: r } : null;
+}
 
 /**
  * 叶子瓦片共用的空数组。
@@ -162,11 +222,12 @@ export class TileVisibility {
   /** 本次 update 是否按视锥决定绘制 */
   private _visibleCull = false;
 
-  /** 节点是否被视锥剔除；没有包围球时判不了，一律保留 */
+  /** 节点是否被视锥剔除；优先用多 pageLod 的联合球 `cullSphere`，没有包围球时一律保留 */
   private _culled(node: TileNode): boolean {
     const test = this._visibleTest;
-    if (!this._visibleCull || !test || !node.sphere) return false;
-    return !test(node.sphere.center, node.sphere.radius, node);
+    const sphere = node.cullSphere ?? node.sphere;
+    if (!this._visibleCull || !test || !sphere) return false;
+    return !test(sphere.center, sphere.radius, node);
   }
 
   /**
@@ -286,7 +347,8 @@ export class TileVisibility {
         ? splat.needRefine
         : childUrls.length > 0 &&
           (byDistance ? metric < refineThreshold * hFactor : metric > refineThreshold * hFactor);
-      if (needRefine && refineCull && isVisible && !isVisible(c, node.sphere.radius, node)) {
+      const cullSphere = node.cullSphere ?? node.sphere;
+      if (needRefine && refineCull && isVisible && cullSphere && !isVisible(cullSphere.center, cullSphere.radius, node)) {
         needRefine = false;
       }
       node.needRefine = needRefine;

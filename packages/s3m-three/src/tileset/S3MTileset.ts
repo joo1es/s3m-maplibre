@@ -15,7 +15,7 @@ import type { Anchor, ParsedTile, Stats, StyleUniforms } from '../core/types.js'
 import type { TileGeometryData } from '../core/TileGeometry.js';
 import { BlockAtlas } from './BlockAtlas.js';
 import { TileBudget, estimateObjectGeometryBytes } from './TileBudget.js';
-import { TileVisibility, normalizeRenderOrder } from './TileVisibility.js';
+import { TileVisibility, normalizeRenderOrder, unionPageLodSpheres } from './TileVisibility.js';
 import type { TileVisibilityOptions } from './TileVisibility.js';
 import { TileSource } from './TileSource.js';
 import { LoadSlicer } from './slicing.js';
@@ -1017,11 +1017,13 @@ export class S3MTileset {
         bytesTotal: tile.bytesTotal,
       };
 
+      const cullSphere = unionPageLodSpheres(tile.groupNode?.pageLods);
       const node: TileNode = {
         url,
         tile: slimTile,
         group,
         sphere: lod?.boundingSphere ?? null,
+        ...(cullSphere ? { cullSphere } : {}),
         rangeValue: lod?.rangeValue ?? 0,
         rangeMode: lod?.rangeMode ?? 1,
         ...(childRangeValue > 0 ? { childRangeValue } : {}),
