@@ -286,7 +286,7 @@ layer = new S3MLayer({
     edgeWidth: 1.25,
     edgeOpacity: 0,
     dimOthers: false,
-    fadeIn: 0,
+    fadeIn: 200, // Bayer 4×4 屏幕空间抖动交叉过渡（不透明通道，手势期间自动跳过）
     opacity: 1,
   },
   onStats: (s) => {

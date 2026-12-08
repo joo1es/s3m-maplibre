@@ -378,13 +378,40 @@ const FRAG_PARS = /* glsl */ `
     vec3 p = abs( fract( vec3( h ) + k.xyz ) * 6.0 - vec3( 3.0 ) );
     return v * mix( vec3( 1.0 ), clamp( p - vec3( 1.0 ), 0.0, 1.0 ), s );
   }
+
+  /**
+   * 标准 4×4 Bayer 屏幕空间抖动阈值，返回值严格落在 (0, 1) 的 16 个中点（0.5/16..15.5/16）。
+   * 纯浮点运算，WebGL1 / WebGL2 通用，不依赖位运算或纹理采样。
+   */
+  float s3mBayer4( vec2 fragCoord ) {
+    vec2 c = floor( mod( fragCoord, 4.0 ) );
+    float x0 = mod( c.x, 2.0 );
+    float y0 = mod( c.y, 2.0 );
+    float x1 = floor( c.x * 0.5 );
+    float y1 = floor( c.y * 0.5 );
+    float b0 = ( y0 < 0.5 ) ? ( x0 * 2.0 ) : ( 3.0 - x0 * 2.0 );
+    float b1 = ( y1 < 0.5 ) ? ( x1 * 2.0 ) : ( 3.0 - x1 * 2.0 );
+    return ( b0 * 4.0 + b1 + 0.5 ) / 16.0;
+  }
 `;
 
 const FRAG_COLOR = /* glsl */ `
   float s3mH = clamp( ( vWorldZ - uHeightMin ) / max( uHeightMax - uHeightMin, 0.001 ), 0.0, 1.0 );
   vec3 s3mBase = diffuseColor.rgb;   // 已含 diffuse × map
-  // 图层整体透明度（共享 uniform）+ 单瓦片淡入系数（逐材质），逐帧改都不产生重编译
-  diffuseColor.a *= uOpacity * uTileFade;
+  // 瓦片 LOD 过渡：Bayer 4×4 屏幕空间抖动交叉淡入/淡出（全程留在不透明通道，无露底变白与透明排序闪烁）。
+  //   uTileFade == 1.0          → 正常满显示（快路径，零开销）
+  //   0.0 <= uTileFade < 1.0    → 子瓦淡入：bayer > uTileFade 时 discard
+  //   uTileFade < 0.0           → 父瓦互补淡出（编码为 -(1.0 + progress)）：bayer <= progress 时 discard
+  if ( uTileFade < 0.999 ) {
+    float s3mDither = s3mBayer4( gl_FragCoord.xy );
+    if ( uTileFade < 0.0 ) {
+      if ( s3mDither <= ( -uTileFade - 1.0 ) ) discard;
+    } else {
+      if ( s3mDither > uTileFade ) discard;
+    }
+  }
+  // 图层整体透明度（共享 uniform）；瓦片过渡已由上面 Bayer 抖动完成，不再进透明混合
+  diffuseColor.a *= uOpacity;
   // 顶点色 alpha：官方 outColor = baseColorWithAlpha * uDiffuseColor，alpha 走的就是这条路。
   // 实测 3D-BIMbuilding-2 / SMID 4421 的材质无纹理、diffuse.a = 1，透明度只存在于
   // 顶点色 alpha（u8 63/255 ≈ 0.247）。不乘进来，这一片就是实心色。

@@ -66,8 +66,8 @@ export default function StyleSection() {
         </label>
         <label class="rng">
           <span>瓦片淡入</span>
-          <input type="range" id="optFadeIn" min="0" max="1200" step="100" value="0" />
-          <b id="fadeInVal">关闭</b>
+          <input type="range" id="optFadeIn" min="0" max="1200" step="100" value="200" />
+          <b id="fadeInVal">200ms</b>
         </label>
         <label
           class="chk"

@@ -215,11 +215,13 @@ export class TileRegistry {
   }
 
   /**
-   * 新瓦片淡入。
+   * 新瓦片淡入（Bayer 4×4 屏幕空间抖动交叉过渡）。
    *
-   * 每块网格有自己的材质实例，所以给一个逐材质的 `uTileFade` 就够，不需要动共享
-   * uniform、也不需要重建任何东西。淡入期间该网格进透明队列（混合 + 排序），
-   * 淡完立刻把 `transparent` 还给图层状态，避免长期留在透明通道里。
+   * 每块网格有自己的材质实例，给一个逐材质的 `uTileFade`（0 → 1）即可；
+   * 抖动丢弃在片元着色器里完成，全程留在不透明通道，**不改 `transparent` / `depthWrite`**——
+   * 避免旧版 Alpha 淡入造成的露底变白、自遮挡与结束瞬间切队列闪烁。
+   * 同时 `TileVisibility` 会让被替代的父瓦保持可见并写入互补编码 `-(1 + progress)`，
+   * 同一像素同一帧父子严格二选一，零 Z-fighting。
    *
    * 通道 key 用自增序号而不是 pickId：pickId 会被回收复用，用它会串到新瓦片上。
    */
@@ -242,9 +244,6 @@ export class TileRegistry {
     }
 
     uFade.value = 0;
-    mat.transparent = true;
-    // 淡入期间保持深度写入：否则能透过正在淡入的楼看到后面的东西，像在「漏」
-    mat.depthWrite = true;
 
     const key = `tile.${++this._fadeSeq}.fade`;
     (mesh.userData as MeshUserData).tileFadeKey = key;
@@ -264,17 +263,6 @@ export class TileRegistry {
         uFade.value = 1;
         (mesh.userData as MeshUserData).tileFadeKey = undefined;
         this.host.animator.unregister(key);
-        // 淡入期间强制开了 transparent + depthWrite，结束时不能自己拍板关掉——
-        // 先恢复「材质自身语义 || 图层透明度」的基础状态（材质可能是 blend /
-        // 顶点 alpha 透明，如 SMID 4421），再让单体淡化流程有需要时重新打开。
-        // 数据集覆盖过 opacity 的，基础状态按数据集来，不能被图层踩平。
-        const dsOpacity = (mat.userData as MeshUserData).s3mDatasetOpacity;
-        restoreBaseBlendState(
-          mat,
-          dsOpacity !== undefined ? dsOpacity < 0.999 : this.host.opacityTransparent(),
-          this.host.style.depthWrite !== false
-        );
-        this.host.featureStyles.applyOverridesToMesh(mesh);
         this.host.requestRepaint();
       },
     });

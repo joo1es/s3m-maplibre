@@ -569,6 +569,7 @@ const layer = new S3MLayer({
     dimOthers: true,
     edgeWidth: 1.2, // 全局棱线粗细（像素）
     edgeOpacity: 0.45,
+    fadeIn: 200, // Bayer 4×4 屏幕空间抖动交叉过渡（不透明通道，无露白闪烁）
   },
   onStats: (s) => {
     // 第一次出统计时回显内核真实预算，用来确认 ?maxTiles= 有没有生效
