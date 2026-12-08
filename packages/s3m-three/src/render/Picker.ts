@@ -27,6 +27,9 @@ import {
   GLSL_SAMPLE_BATCH,
   glslBatchPathTransform,
   createBatchPathUniforms,
+  createSelectionUniforms,
+  glslSelectionUniforms,
+  glslSelectionFactor,
 } from './StyleMaterial.js';
 import { GPUPathManager } from './GPUPathManager.js';
 
@@ -42,9 +45,7 @@ export const PICK_VERT = /* glsl */ `
   #endif
   uniform float uObjectId;
   ${GLSL_BATCH_PATH_UNIFORMS}
-  uniform float uSelBatch;
-  uniform float uSelWhole;
-  uniform float uSelElevation;
+  ${glslSelectionUniforms('uSelElevation')}
   varying float vBatch;
   ${GLSL_SAMPLE_BATCH}
 
@@ -81,7 +82,7 @@ export const PICK_VERT = /* glsl */ `
     }
 
     // 选中单体自身的拔高（selectElevation）
-    float sel = max( step( 0.0, uSelBatch ) * step( abs( s3mBatch - uSelBatch ), 0.5 ), uSelWhole );
+    float sel = ${glslSelectionFactor('s3mBatch')};
     p.z += sel * uSelElevation;
 
     #ifdef USE_INSTANCING
@@ -146,8 +147,7 @@ export function createPickMaterial(objectId: number): THREE.ShaderMaterial {
     uniforms: {
       uObjectId: { value: objectId },
       ...createBatchPathUniforms(),
-      uSelBatch: { value: -1 },
-      uSelWhole: { value: 0 },
+      ...createSelectionUniforms(),
       uSelElevation: { value: 0 },
     },
     // 拾取材质必须拿同一套剖切：否则被剖掉的几何照样能点中（点击处出现一个
