@@ -61,11 +61,15 @@ export interface S3MLayerOptions extends HostRendererOptions {
   geo?: GeoAdapter;
 }
 
-const CAMERA_EVENTS = [
-  'movestart', 'move', 'moveend',
-  'zoomstart', 'zoom', 'zoomend',
-  'rotatestart', 'rotate', 'rotateend',
-  'pitchstart', 'pitch', 'pitchend',
+const CAMERA_ACTIVE_EVENTS = [
+  'movestart', 'move',
+  'zoomstart', 'zoom',
+  'rotatestart', 'rotate',
+  'pitchstart', 'pitch',
+] as const;
+
+const CAMERA_END_EVENTS = [
+  'moveend', 'zoomend', 'rotateend', 'pitchend',
 ] as const;
 
 /** 1:1 透传给 `this.viewer` 的方法名清单（运行时挂在原型，类型层靠同名 interface 合并） */
@@ -175,7 +179,7 @@ export class S3MLayer extends HostRenderer {
    * `cameraMoving` 另外看 `map.isMoving()`：程序飞行期间它为真，
    * 加载照样按「相机在动」的低预算走。
    */
-  /** 「交互中」窗口截止时间：最后一次原始输入 + 260ms */
+  /** 「交互中」窗口截止时间：最后一次原始输入 + 150ms（松手事件会立刻归零） */
   private _gestureUntil = 0;
   private _gestureTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -189,7 +193,7 @@ export class S3MLayer extends HostRenderer {
    * 三条加起来说明：**不能靠地图事件的配对或字段来判断手势**，只能看 DOM 输入本身。
    */
   private _bumpInput(): void {
-    this._gestureUntil = performance.now() + 260;
+    this._gestureUntil = performance.now() + 150;
     this.viewer.setInteracting(true);
     this.viewer.setCameraMoving(true);
     this._releaseWhenIdle();
@@ -197,12 +201,18 @@ export class S3MLayer extends HostRenderer {
 
   private readonly _onUserInput = (): void => { this._bumpInput(); };
 
+  /** 松手 / 触摸结束：立刻结束手势窗口，不再硬等 150ms 才放开细化 */
+  private readonly _onUserInputEnd = (): void => {
+    this._gestureUntil = 0;
+    this._checkIdle();
+  };
+
   /** 指针移动只在「按着」时算输入：单纯鼠标划过画布不能把瓦片闸门关掉 */
   private readonly _onPointerMove = (e: PointerEvent): void => {
     if (e.pointerType === 'touch' || e.buttons !== 0) this._bumpInput();
   };
 
-  /** 相机事件：只用来驱动 cameraMoving（程序飞行也要降预算），不再参与 interacting 判定 */
+  /** 相机运动中事件：只用来驱动 cameraMoving（程序飞行也要降预算），不再参与 interacting 判定 */
   private readonly _onCameraActivity = (): void => {
     // 当帧就置位。旧实现只排一个 120ms 后的轮询，手势**开头**那两帧仍按全量提交 ——
     // 而那两帧恰恰是最卡的（新瓦片进场景 + program 首编译）。
@@ -210,20 +220,39 @@ export class S3MLayer extends HostRenderer {
     this._releaseWhenIdle();
   };
 
+  /** 相机结束事件（moveend / zoomend…）：立刻复核空闲状态，而不是反过来再置一次 true */
+  private readonly _onCameraEnd = (): void => {
+    this._checkIdle();
+  };
+
+  /** 立即检查是否已空闲；未空闲时按剩余窗口排下一次检查（不再硬等 120ms） */
+  private _checkIdle(): void {
+    const now = performance.now();
+    const hostMap = this.map as unknown as { isMoving?: () => boolean } | null;
+    const moving = typeof hostMap?.isMoving === 'function' ? hostMap.isMoving() : false;
+    const remaining = this._gestureUntil - now;
+    const active = remaining > 0;
+    this.viewer.setInteracting(active);
+    this.viewer.setCameraMoving(active || moving);
+    if (this._gestureTimer !== null) {
+      clearTimeout(this._gestureTimer);
+      this._gestureTimer = null;
+    }
+    if (!active && !moving) return;
+    const delay = active ? Math.max(16, Math.min(50, Math.ceil(remaining))) : 50;
+    this._gestureTimer = setTimeout(() => {
+      this._gestureTimer = null;
+      this._checkIdle();
+    }, delay);
+  }
+
   /** 轮询式收尾：没有新输入、且宿主相机也不在动时才清状态 */
   private _releaseWhenIdle(): void {
     if (this._gestureTimer !== null) return;
-    const tick = (): void => {
-      const now = performance.now();
-      const hostMap = this.map as unknown as { isMoving?: () => boolean } | null;
-      const moving = typeof hostMap?.isMoving === 'function' ? hostMap.isMoving() : false;
-      const active = now < this._gestureUntil;
-      this.viewer.setInteracting(active);
-      this.viewer.setCameraMoving(active || moving);
-      if (!active && !moving) { this._gestureTimer = null; return; }
-      this._gestureTimer = setTimeout(tick, 120);
-    };
-    this._gestureTimer = setTimeout(tick, 120);
+    this._gestureTimer = setTimeout(() => {
+      this._gestureTimer = null;
+      this._checkIdle();
+    }, 50);
   }
 
   private readonly _onContextLost = (): void => {
@@ -366,7 +395,8 @@ export class S3MLayer extends HostRenderer {
       toggle.call(map, 'projectiontransition', this._onProjectionChange);
       toggle.call(map, 'webglcontextlost', this._onContextLost);
       toggle.call(map, 'webglcontextrestored', this._onContextRestored);
-      for (const ev of CAMERA_EVENTS) toggle.call(map, ev, this._onCameraActivity);
+      for (const ev of CAMERA_ACTIVE_EVENTS) toggle.call(map, ev, this._onCameraActivity);
+      for (const ev of CAMERA_END_EVENTS) toggle.call(map, ev, this._onCameraEnd);
     }
     // 原始输入打点：滚轮 / 指针按下 / 按着移动 / 触摸，不依赖地图事件的先后顺序；passive 不拖慢滚动
     const container = (map as unknown as { getCanvasContainer?: () => HTMLElement }).getCanvasContainer?.();
@@ -376,8 +406,12 @@ export class S3MLayer extends HostRenderer {
       domToggle.call(container, 'wheel', this._onUserInput, passive);
       domToggle.call(container, 'pointerdown', this._onUserInput, passive);
       domToggle.call(container, 'pointermove', this._onPointerMove as EventListener, passive);
+      domToggle.call(container, 'pointerup', this._onUserInputEnd, passive);
+      domToggle.call(container, 'pointercancel', this._onUserInputEnd, passive);
       domToggle.call(container, 'touchstart', this._onUserInput, passive);
       domToggle.call(container, 'touchmove', this._onUserInput, passive);
+      domToggle.call(container, 'touchend', this._onUserInputEnd, passive);
+      domToggle.call(container, 'touchcancel', this._onUserInputEnd, passive);
       domToggle.call(container, 'keydown', this._onUserInput);
     }
   }

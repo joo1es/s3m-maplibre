@@ -2428,8 +2428,8 @@ export class S3MViewer {
    *
    * 三条节奏：
    *   ① 相机在动 → 一块都不放（画面本来就在变，晚几帧补细节看不出来）；
-   *   ② 刚停下来的 250ms 内也不放 —— 否则「停住那一帧」会把积压一次性砸进来，
-   *      实测一次放 4 块能卡 784ms（单块图集可以到几十 MB，纹理上传是同步的）；
+   *   ② 刚停下来的 80ms 内也不放 —— 挡掉连续滚轮刻度之间的微停顿，同时把原本
+   *      250ms 的死等压短（已经按每帧 1 块 + 上帧耗时 ≤16ms 限流，不会一次砸进多块）；
    *   ③ 上一帧已经超过 16ms 就跳过本帧，等它缓过来。
    *
    * 没有排队瓦片时只有几次长度判断，默认路径开销可以忽略。
@@ -2445,7 +2445,7 @@ export class S3MViewer {
     // 判据是**上一帧的渲染耗时**，不是帧间隔：60Hz 下间隔恒 > 16ms，用它判
     // 等于永久关闸，而每次进来还 `_requestRepaint()` 自续一帧 —— 于是持续重绘
     // 却一块瓦片都放不出来。
-    if (now - this._lastMovingAt < 250 || this._frameCostMs > 16) {
+    if (now - this._lastMovingAt < 80 || this._frameCostMs > 16) {
       // 还在冷却 / 上一帧就卡了：稍后再来，别让队列无限期压着
       this._requestRepaint();
       return;
@@ -2485,7 +2485,14 @@ export class S3MViewer {
     if (this._cameraMoving === val) return;
     this._cameraMoving = val;
     const budget = val ? this._movingSliceBudget : this._sliceBudget;
-    for (const entry of this.datasets.values()) entry.tileset?.setLoadSliceBudget(budget);
+    let hasHeld = false;
+    for (const entry of this.datasets.values()) {
+      entry.tileset?.setLoadSliceBudget(budget);
+      if (!val && (entry.tileset?.heldCommits ?? 0) > 0) hasHeld = true;
+    }
+    // 程序相机（fitBounds / easeTo）停下时 interacting 本来就是 false，
+    // 这里不主动要一帧的话，暂缓提交的瓦片可能等到下次交互才被放出来。
+    if (!val && hasHeld) this._requestRepaint();
   }
 
   /**

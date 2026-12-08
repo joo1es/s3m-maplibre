@@ -67,6 +67,17 @@ export interface TileNode {
   tile: ParsedTile;
   group: Group;
   sphere: { center: { x: number; y: number; z: number }; radius: number } | null;
+  /**
+   * 视锥剔除专用的联合包围球（仅在瓦片含多个 `pageLods` 时挂载）。
+   *
+   * 四叉树 / 八叉树瓦片（例如 S3M 1.x 倾斜摄影 L18~L21）一块文件里有 4 个象限的
+   * `PagedLOD`，各自带只包住自己 1/4 区域的包围球，而 `node.sphere` 只取主 LOD
+   * （通常是 `lods[0]` 西南象限）用于 LOD 像素阈值判定。直接拿它做视锥剔除时，
+   * 倾角一大只要西南象限刚滚出底边，整块瓦片和另外 3 个仍在视野内的象限及其整棵
+   * 子树都会被一锅端。用联合包围球做剔除既不改变既有 LOD 阈值，又保证所有象限
+   * 完整受保护。单 `pageLod` 瓦片不写此字段，回退到 `sphere`。
+   */
+  cullSphere?: { center: { x: number; y: number; z: number }; radius: number } | null;
   rangeValue: number;
   rangeMode: number;
   /**
