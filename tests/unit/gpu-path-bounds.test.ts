@@ -185,7 +185,8 @@ describe('3. autoHeading 的旋转矩阵口径', () => {
    * 所以这里直接读四处着色器源码，钉住「第 0 列 = (c, s)」这个口径。
    */
   const SITES = [
-    { file: '../../packages/s3m-three/src/render/StyleMaterial.ts', count: 2 },
+    { file: '../../packages/s3m-three/src/render/material/styledMaterial.ts', count: 1 },
+    { file: '../../packages/s3m-three/src/render/material/outlineMaterial.ts', count: 1 },
     { file: '../../packages/s3m-three/src/render/EdgeLines.ts', count: 1 },
     { file: '../../packages/s3m-three/src/render/Picker.ts', count: 1 },
   ];
