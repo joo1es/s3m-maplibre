@@ -382,6 +382,8 @@ readonly projection: 'perspective' | 'orthographic'
 readonly projectionT: number                              // 0 = 纯透视，1 = 纯正交
 readonly animation: S3MViewer['animator']                 // 动画调度器，见[动画与过渡](#动画与过渡)
 readonly overlay: S3MViewer['overlay']                    // 三维覆盖物容器，见[三维覆盖物](#三维覆盖物)
+isIdle(): boolean                                         // 联合判定底图 loaded / 相机静止 与 S3M 内核空闲
+waitForIdle(options?: WaitForIdleOptions): Promise<WaitForIdleResult> // 等瓦片、纹理上传、淡入与底图全就绪（支持 onInteract: 'reset' | 'abort'）
 dispose(): void
 ```
 

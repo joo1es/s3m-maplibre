@@ -99,6 +99,10 @@ export { S3MViewer } from './render/S3MViewer.js';
 export type {
   S3MViewerOptions,
   PickResult,
+  IdleInteractPolicy,
+  WaitForIdleOptions,
+  WaitForIdleResult,
+  WaitForIdleStatus,
 } from './render/S3MViewer.js';
 export { HostRenderer } from './render/HostRenderer.js';
 export type { HostRendererOptions, HostFrame } from './render/HostRenderer.js';

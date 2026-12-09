@@ -42,6 +42,8 @@ const PUBLIC_METHODS = [
   'prewarmStyleVariants',
   // setCameraMoving：相机运动时把加载切片预算压小（不是拆分产物）
   'setCameraMoving',
+  // isIdle / waitForIdle：等待瓦片与渲染稳定的官方入口（不是拆分产物）
+  'isIdle', 'waitForIdle',
   'registerGPUPath', 'removeDataset', 'removeFeatureStyle', 'renderFrame', 'resolveDepthMode', 'restoreContext',
   'rotateFeature', 'rotateFeatureBy', 'sceneAnchor', 'select',   'setAnisotropyCap', 'setAttributeSource', 'setColorPipeline', 'setCullRefine', 'setDatasetAlign', 'setDatasetHeight', 'setDatasetVisible', 'setDatasetRenderOrder', 'setDepthMode', 'setEdges',
   'setClipping', 'setEnvironment', 'setExcavationBounds', 'setFeatureStyle', 'setFeaturesStyle', 'setFilter',

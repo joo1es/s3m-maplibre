@@ -28,6 +28,8 @@ import type {
   DatasetAlignment,
   DepthMode,
   GeoAdapter,
+  WaitForIdleOptions,
+  WaitForIdleResult,
 } from 's3m-three';
 import { Matrix4 } from 'three';
 import {
@@ -732,6 +734,38 @@ export class S3MLayer extends HostRenderer {
   /** 动画调度器：取消 / 直跳 / 改预算都走这里 */
   get animation(): S3MViewer['animator'] {
     return this.viewer.animator;
+  }
+
+  /** 宿主地图是否处于稳定就绪态（无上下文丢失、底图已加载、相机静止） */
+  private _isHostReady(): boolean {
+    if (this._contextLost) return false;
+    const hostMap = this.map as unknown as {
+      loaded?: () => boolean;
+      isMoving?: () => boolean;
+    } | null;
+    if (hostMap) {
+      if (typeof hostMap.loaded === 'function' && !hostMap.loaded()) return false;
+      if (typeof hostMap.isMoving === 'function' && hostMap.isMoving()) return false;
+    }
+    return true;
+  }
+
+  /** 联合判定宿主地图与 S3M 内核是否都已空闲稳定 */
+  isIdle(): boolean {
+    return this._isHostReady() && this.viewer.isIdle();
+  }
+
+  /**
+   * 等待宿主底图与 S3M 瓦片、纹理上传、淡入动画全部完成并稳定。
+   * 等待期间若用户拖拽地图：默认 `onInteract: 'reset'` 会重置计时并等松手后新视口载完
+   * （结果中 `interacted: true`）；传 `onInteract: 'abort'` 会在用户介入瞬间返回 `'interrupted'`。
+   */
+  waitForIdle(options?: WaitForIdleOptions): Promise<WaitForIdleResult> {
+    const userHostReady = options?.hostReady;
+    return this.viewer.waitForIdle({
+      ...options,
+      hostReady: () => this._isHostReady() && (userHostReady ? userHostReady() : true),
+    });
   }
 
   dispose(): void {

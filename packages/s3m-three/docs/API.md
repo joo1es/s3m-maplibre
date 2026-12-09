@@ -683,6 +683,32 @@ const patched = applyAnchorOverride(config, { lon: 116.4581, lat: 39.9123 });
 
 内核只消费宿主给的 `mvp`；正交 MVP 由宿主在传入前自行替换，数学工具（`buildOrthoMVP` / `extractFovRadians` / `extractNearFar` / `extractProjectionMatrix`）从本包导出，见[投影](#投影)。
 
+### 等待空闲（截图 / 智能体采集）
+
+```ts
+isIdle(): boolean
+waitForIdle(options?: WaitForIdleOptions): Promise<WaitForIdleResult>
+
+interface WaitForIdleOptions {
+  settleMs?: number;                 // 连续空闲多长时间才算稳定，默认 300ms（<=0 归一为 0）
+  timeout?: number;                  // 兜底超时，默认 15000ms（Infinity 不限时）
+  onInteract?: 'reset' | 'abort';    // 等待期间用户拖拽策略：默认 'reset'（重等新视口）；'abort' 立刻返回 'interrupted'
+  signal?: AbortSignal;              // 外部取消信号，触发后返回 'aborted'
+  hostReady?: () => boolean;         // 宿主附加就绪判据（S3MLayer 自动接入 map.loaded() && !map.isMoving()）
+  pollIntervalMs?: number;           // 轮询间隔，默认 50ms
+}
+
+interface WaitForIdleResult {
+  status: 'idle' | 'timeout' | 'interrupted' | 'aborted' | 'disposed';
+  elapsedMs: number;
+  interacted: boolean;               // 期间是否发生过用户手势（reset 模式也能感知画面曾被拖动）
+  stats: Stats;
+}
+```
+
+- 综合检查：手势 / 相机静止、着色器预热完成、全部可见数据集 `.scp` 初始化完成、`pendingWork === 0`（含在途、排队、退避重试与 `heldCommits` 提交闸门）、`loading === 0 && ready === required`、无在途分带纹理上传、无 `tile.*.fade` 瓦片淡入动画（业务层无限循环动画不阻塞）。
+- `unmount()` / `dispose()` 时会立即结清全部在途 `waitForIdle()` 并返回 `{ status: 'disposed' }`，避免 Promise 永久挂起。
+
 ### 释放
 
 ```ts
