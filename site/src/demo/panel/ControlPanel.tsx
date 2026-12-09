@@ -1,6 +1,7 @@
 import SourceSection from './SourceSection';
 import StyleSection from './StyleSection';
 import SelectSection from './SelectSection';
+import CaptureSection from './CaptureSection';
 import StatsFooter from './StatsFooter';
 
 /** 左侧主控制面板：只负责结构，交互由 initDemo 里的原逻辑按 id 绑定 */
@@ -20,6 +21,7 @@ export default function ControlPanel() {
       <SourceSection />
       <StyleSection />
       <SelectSection />
+      <CaptureSection />
       <StatsFooter />
     </div>
   );

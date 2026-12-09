@@ -368,6 +368,14 @@ export class Animator {
     return this._tracks.has(key);
   }
 
+  /** 是否存在任意键以给定前缀开头的进行中动画（如 `'tile.'` 瓦片淡入） */
+  hasActivePrefix(prefix: string): boolean {
+    for (const key of this._tracks.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
   /**
    * 把通道推向目标值。
    *

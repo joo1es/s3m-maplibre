@@ -2691,6 +2691,111 @@ map.once('style.load', async () => {
   if (!nos3m) await loadSource(initialUrl);
 });
 
+/* ---------------------------------------------------------------- 等待空闲截图 */
+
+let captureController = null;
+
+/**
+ * 在下一帧渲染完成时同步导出 PNG，无需全局常开 preserveDrawingBuffer（避免每帧额外显存拷贝）。
+ */
+function captureCanvasNextFrame() {
+  return new Promise((resolve, reject) => {
+    map.once('render', () => {
+      try {
+        resolve(map.getCanvas().toDataURL('image/png'));
+      } catch (e) {
+        reject(e);
+      }
+    });
+    map.triggerRepaint();
+  });
+}
+
+async function captureScreenshot(opts = {}) {
+  const btn = $('btnCapture');
+  const statusEl = $('captureStatus');
+  const previewWrap = $('capturePreviewWrap');
+  const previewImg = $('capturePreview');
+
+  // 正在等时再次点击 = 主动取消（演示 AbortSignal）
+  if (captureController) {
+    captureController.abort();
+    return { status: 'aborted' };
+  }
+
+  const onInteract = opts.onInteract ?? $('optCaptureInteract')?.value ?? 'reset';
+  const ac = new AbortController();
+  captureController = ac;
+
+  if (btn) {
+    btn.textContent = '等待瓦片加载…（点击取消）';
+    btn.classList.remove('btn-primary');
+    btn.classList.add('btn-danger');
+  }
+  if (statusEl) {
+    statusEl.textContent =
+      onInteract === 'abort'
+        ? '等待瓦片就绪中…（此时拖拽将立刻中止）'
+        : '等待瓦片就绪中…（此时拖拽会重置等待，松手后继续）';
+  }
+
+  try {
+    const res = await layer.waitForIdle({
+      settleMs: opts.settleMs ?? 300,
+      timeout: opts.timeout ?? 15000,
+      onInteract,
+      signal: ac.signal,
+    });
+    const ms = Math.round(res.elapsedMs);
+
+    if (res.status !== 'idle') {
+      const reasonMap = {
+        interrupted: `已中止：等待期间用户拖拽了地图（${ms}ms）`,
+        aborted: `已手动取消（${ms}ms）`,
+        timeout: `等待超时（${ms}ms），未截屏`,
+        disposed: '图层已卸载',
+      };
+      if (statusEl) statusEl.textContent = reasonMap[res.status] ?? `未截屏（${res.status}）`;
+      return res;
+    }
+
+    const dataUrl = await captureCanvasNextFrame();
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `s3m-capture-${ts}.png`;
+
+    if (previewImg && previewWrap) {
+      previewImg.src = dataUrl;
+      previewWrap.href = dataUrl;
+      previewWrap.download = filename;
+      previewWrap.style.display = 'block';
+    }
+    // 自动触发一次下载
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = filename;
+    a.click();
+
+    if (statusEl) {
+      statusEl.textContent = `已截图（${ms}ms${res.interacted ? ' · 期间有拖拽，已等新视口载完' : ''}）`;
+    }
+    return { ...res, dataUrl };
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `截图失败：${err?.message ?? err}`;
+    return { status: 'error', error: err };
+  } finally {
+    if (captureController === ac) captureController = null;
+    if (btn) {
+      btn.textContent = '等待瓦片就绪并截图';
+      btn.classList.remove('btn-danger');
+      btn.classList.add('btn-primary');
+    }
+  }
+}
+
+$('btnCapture')?.addEventListener('click', () => {
+  void captureScreenshot();
+});
+
 /* ---------------------------------------------------------------- 状态轮询 */
 
 const statsTimer = setInterval(() => {
@@ -2706,9 +2811,10 @@ const statsTimer = setInterval(() => {
   if (currentDatasets.length > 0) updateLegend();
 }, 600);
 
-window.__s3m = { map, layer, renderFeature, loadSource };
+window.__s3m = { map, layer, renderFeature, loadSource, captureScreenshot };
 
 return () => {
+  captureController?.abort();
   clearInterval(statsTimer);
   // 先摘掉自己的覆盖物，触发 onRemove 释放几何与材质；map.remove() 之后底座就没了
   glowCube?.handle.remove();

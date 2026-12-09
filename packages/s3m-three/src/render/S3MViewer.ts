@@ -28,7 +28,14 @@ import type { TileNode, TileVisibilityTest } from '../tileset/S3MTileset.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
 import { setSplatViewport } from './GeometryBuilder.js';
 import { setMaxAnisotropy, setCompressedTexturesSupported, setTextureOffThreadDecode, setMaxTextureSize as setTextureSizeCap } from './TextureFactory.js';
-import { flushBandedUploads, pumpBandedUploads } from './AtlasUpload.js';
+import { flushBandedUploads, hasPendingBandedUploads, pumpBandedUploads } from './AtlasUpload.js';
+import { IdleWaiter } from './viewer/IdleWaiter.js';
+import type {
+  IdleInteractPolicy,
+  WaitForIdleOptions,
+  WaitForIdleResult,
+  WaitForIdleStatus,
+} from './viewer/IdleWaiter.js';
 import { perf } from '../core/perf.js';
 import { setAtlasOffThreadDecode } from '../core/atlasDecodeCache.js';
 import { getMaterialQuality, normalizeMaterialQuality, getColorPipeline, normalizeColorPipeline } from './StyleMaterial.js';
@@ -305,6 +312,7 @@ export class S3MViewer {
   private readonly _paths: PathFollow;
   /** 瓦片注册 / 注销，见 viewer/TileRegistry.ts */
   private readonly _tiles: TileRegistry;
+  private readonly _idleWaiter: IdleWaiter;
   /** 图层视觉状态（样式补间 / uniform / 不透明度 / 材质档位），见 viewer/StyleController.ts */
   private readonly _styles: StyleController;
 
@@ -625,6 +633,12 @@ export class S3MViewer {
       interacting: () => this._interacting,
       calmWhileInteracting: () => this._calmWhileInteracting,
     });
+    this._idleWaiter = new IdleWaiter({
+      isIdle: () => this.isIdle(),
+      isInteracting: () => this._interacting,
+      getStats: () => this.stats,
+      triggerRepaint: repaint,
+    });
     if (options.attributes) {
       this.attributeQuery = new AttributeQuery({
         ...options.attributes,
@@ -763,6 +777,8 @@ export class S3MViewer {
     // animator.clear() 之后 onComplete 永不会来，调用方 await 的 Promise 会永久挂起。
     this._modeGen++;
     this._pipelineGen++;
+    // 在途的 waitForIdle 随卸载一起结清，避免调用方 Promise 永久挂起
+    this._idleWaiter.disposeAll();
     this._settlePipelineTransition?.();
     this._settleModeTransition = null;
     this._settlePipelineTransition = null;
@@ -2377,6 +2393,7 @@ export class S3MViewer {
     const val = !!on;
     if (this._interacting === val) return;
     this._interacting = val;
+    if (val) this._idleWaiter.notifyInteraction();
     // 手势结束立刻要一帧：否则要等下一次宿主重绘才会补发请求
     if (!val && this._calmWhileInteracting) this._requestRepaint();
   }
@@ -2932,6 +2949,34 @@ export class S3MViewer {
     return total;
   }
 
+  /**
+   * 当前渲染内核是否处于空闲稳定态（无手势/相机运动、无在途瓦片/初始化/提交闸门/分带纹理上传/瓦片淡入）。
+   * 业务层的无限循环动画（如巡游路径）不阻塞此判据。
+   */
+  isIdle(): boolean {
+    if (!this.scene && this._datasetQueue.length > 0) return false;
+    if (this._interacting || this._cameraMoving || this._prewarming) return false;
+    for (const entry of this.datasets.values()) {
+      if (!entry.visible || !entry.tileset) continue;
+      if (!entry.anchor && !entry.error) return false;
+      if ((entry.tileset.pendingWork ?? 0) > 0) return false;
+      const s = entry.tileset.stats;
+      if (s && (s.loading > 0 || s.ready !== s.required)) return false;
+    }
+    if (this.renderer && hasPendingBandedUploads()) return false;
+    if (this.animator.hasActivePrefix('tile.')) return false;
+    return true;
+  }
+
+  /**
+   * 等待当前视口下的瓦片加载、分带纹理上传与淡入动画全部完成并稳定。
+   * 适合智能体或自动化截图流程；等待期间若发生用户拖拽，可通过 `onInteract` 选择
+   * `'reset'`（默认，重置计时并等松手后新视口加载完）或 `'abort'`（立刻返回 `'interrupted'`）。
+   */
+  waitForIdle(options?: WaitForIdleOptions): Promise<WaitForIdleResult> {
+    return this._idleWaiter.wait(options);
+  }
+
   /** 所有数据集合并后的经纬度包围盒 */
   getBounds(): [[number, number], [number, number]] | null {
     return this._datasetManager.getBounds(false);
@@ -2941,3 +2986,10 @@ export class S3MViewer {
     this.unmount();
   }
 }
+
+export type {
+  IdleInteractPolicy,
+  WaitForIdleOptions,
+  WaitForIdleResult,
+  WaitForIdleStatus,
+};
