@@ -198,50 +198,10 @@ export class TileBudget {
   }
 
   evictOne(allowUncovered = false, onEvicted?: (fp: TileFootprint) => void): boolean {
-
     // 只挑安全候选：已被子瓦接手的父瓦 → 叶子。allowUncovered 仅在超出硬上限时开启（内存兜底）
     const victim = this.pickVictim(true, allowUncovered) ?? this.pickVictim(false, allowUncovered);
     if (!victim) return false;
-
-    const parentUrl = victim.parentUrl ?? this.host.parentOf.get(victim.url);
-    const childUrls = getNodeChildUrls(victim);
-
-    const fp = this.evictTileNode(victim);
-    onEvicted?.(fp);
-
-    // 淘汰的是中间层时，把子瓦改挂到它的父级上：
-    // 不然它们瞬间"无父"，父级那边还留着指向 victim 的 childUrls，
-    // 于是 allChildrenReady 永远为假 —— 既显示不对，也白占预算。
-    //
-    // ⚠️ 必须搬**全部** childUrls（含还没加载的），不能只搬 nodes 里已有的：
-    // 父瓦是「哪里该细化的唯一记录」，只搬已加载的那几块，剩下的兄弟从此没有任何
-    // 地方引用得到 —— 那片区域再也细化不出来（永久局部缺块），而且父瓦一旦回收，
-    // 连重新请求的入口都没了。
-    const pendingSiblings = childUrls.filter((u) => u !== victim.url && u !== parentUrl);
-    const loadedSiblings = pendingSiblings.filter((u) => this.host.nodes.has(u));
-    if (loadedSiblings.length) {
-      for (const k of loadedSiblings) {
-        const kn = this.host.nodes.get(k);
-        if (!kn) continue;
-        kn.parentUrl = parentUrl ?? undefined;
-        if (parentUrl) this.host.parentOf.set(k, parentUrl);
-        else this.host.parentOf.delete(k);
-      }
-    }
-    // 只有当被淘汰节点存在「仍然留驻在 nodes 里」的已加载子瓦时（中间层淘汰），才把子瓦改挂到父级；
-    // 淘汰叶子节点时绝不能把叶子的未加载/404 childUrls 写进父级，否则再次拉近会永久跳过该层或卡死在 404。
-    if (parentUrl && loadedSiblings.length && pendingSiblings.length) {
-      const pn = this.host.nodes.get(parentUrl);
-      if (pn) {
-        const merged = new Set<string>(pn.childUrls ?? []);
-        if (pn.childUrl) merged.add(pn.childUrl);
-        merged.delete(victim.url);
-        for (const k of pendingSiblings) merged.add(k);
-        pn.childUrls = [...merged];
-        pn.childUrl = pn.childUrls[0] ?? null;
-      }
-    }
-
+    this.evictAndRelink(victim, onEvicted);
     return true;
   }
 
@@ -311,17 +271,58 @@ export class TileBudget {
     }
     // 只有当被淘汰节点存在「仍然留驻在 nodes 里」的已加载子瓦时（中间层淘汰），才把子瓦改挂到父级；
     // 淘汰叶子节点时绝不能把叶子的未加载/404 childUrls 写进父级，否则再次拉近会永久跳过该层或卡死在 404。
-    if (parentUrl && loadedSiblings.length && pendingSiblings.length) {
+    if (parentUrl) {
       const pn = this.host.nodes.get(parentUrl);
       if (pn) {
-        const merged = new Set<string>(pn.childUrls ?? []);
-        if (pn.childUrl) merged.add(pn.childUrl);
-        merged.delete(victim.url);
-        for (const k of pendingSiblings) merged.add(k);
-        pn.childUrls = [...merged];
-        pn.childUrl = pn.childUrls[0] ?? null;
+        if (loadedSiblings.length && pendingSiblings.length) {
+          const merged = new Set<string>(pn.childUrls ?? []);
+          if (pn.childUrl) merged.add(pn.childUrl);
+          merged.delete(victim.url);
+          for (const k of pendingSiblings) merged.add(k);
+          pn.childUrls = [...merged];
+          pn.childUrl = pn.childUrls[0] ?? null;
+        } else if (pn.declaredChildUrls && pn.declaredChildUrls.length > 0) {
+          // 若父节点曾经因中间层淘汰被改写过 childUrls，且如今其所有运行期子瓦均已卸载，
+          // 自动恢复到解析期声明的原始子列表，确保再次拉近永远能从完整 LOD 树细化。
+          const curChildren = getNodeChildUrls(pn);
+          const anyLoaded = curChildren.some((u) => u !== pn.url && this.host.nodes.has(u));
+          if (!anyLoaded) {
+            pn.childUrls = [...pn.declaredChildUrls];
+            pn.childUrl = pn.childUrls[0] ?? null;
+          }
+        }
       }
     }
+  }
+
+  /**
+   * 单一淘汰安全判据（`pickVictim` 与 `trimBudget` 批量快路径共用同一套口径）：
+   * - `refined` 必须匹配 `allowRefined`（先淘汰有已加载子瓦的父瓦，再淘汰叶子）；
+   * - 非兜底模式（`!allowUncovered`）下，正在显示且处于 incremental/fallback 交叉淡出、
+   *   或子瓦未全员可见的节点不可淘汰，防止画面开洞。
+   */
+  private _canEvict(node: TileNode, allowRefined: boolean, allowUncovered: boolean): boolean {
+    const childUrls = getNodeChildUrls(node);
+    let refined = false;
+    for (let i = 0; i < childUrls.length; i++) {
+      const u = childUrls[i]!;
+      if (u !== node.url && this.host.nodes.has(u)) {
+        refined = true;
+        break;
+      }
+    }
+    if (refined !== allowRefined) return false;
+    if (!allowUncovered && node.group.visible) {
+      if (this.host.lodTransition() === 'incremental' || this.host.fallbackNodes?.has(node.url)) {
+        return false;
+      }
+      if (childUrls.length === 0) return false;
+      for (let i = 0; i < childUrls.length; i++) {
+        const c = this.host.nodes.get(childUrls[i]!);
+        if (!c || !c.group.visible) return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -363,7 +364,6 @@ export class TileBudget {
     let guard = 0;
     const iterationCap = this.host.nodes.size + maxTiles + 16;
     const hardCap = this.host.hardCap();
-    const isIncremental = this.host.lodTransition() === 'incremental';
 
     // 批量快速路径：当没有超出 hardCap 且需要淘汰多块不可见叶子时，一次 O(N log N) 扫描排序，
     // 消除 K 次全表 O(N) pickVictim 的 O(K×N) 二次开销。
@@ -385,32 +385,7 @@ export class TileBudget {
       // 第二优先级：收集所有安全叶子候选并按完全相同的比较器排序，连续批量淘汰
       const leaves: TileNode[] = [];
       for (const node of this.host.nodes.values()) {
-        const childUrls = getNodeChildUrls(node);
-        let hasLoadedChild = false;
-        for (let i = 0; i < childUrls.length; i++) {
-          const u = childUrls[i]!;
-          if (u !== node.url && this.host.nodes.has(u)) {
-            hasLoadedChild = true;
-            break;
-          }
-        }
-        if (hasLoadedChild) continue;
-        if (!allowUncovered && node.group.visible) {
-          if (isIncremental || this.host.fallbackNodes?.has(node.url)) continue;
-          // 与 pickVictim 口径一致：脏数据（childUrl 指回自己）在此处 covered 为 true，不能卡死淘汰
-          let covered = childUrls.length > 0;
-          if (covered) {
-            for (let i = 0; i < childUrls.length; i++) {
-              const c = this.host.nodes.get(childUrls[i]!);
-              if (!c || !c.group.visible) {
-                covered = false;
-                break;
-              }
-            }
-          }
-          if (!covered) continue;
-        }
-        leaves.push(node);
+        if (this._canEvict(node, false, allowUncovered)) leaves.push(node);
       }
 
       if (leaves.length === 0) break;
@@ -467,24 +442,7 @@ export class TileBudget {
   pickVictim(allowRefined: boolean, allowUncovered = false): TileNode | null {
     let victim: TileNode | null = null;
     for (const node of this.host.nodes.values()) {
-      const childUrls = getNodeChildUrls(node);
-      const refined = childUrls.length > 0 && childUrls.some((u) => u !== node.url && this.host.nodes.has(u));
-      if (refined !== allowRefined) continue;
-      // 正在显示且没有可见子瓦接手 → 踢了就是洞
-      if (!allowUncovered && node.group.visible) {
-        if (this.host.lodTransition() === 'incremental' || this.host.fallbackNodes?.has(node.url)) {
-          continue;
-        }
-        // 「已覆盖」必须是**全部**子瓦都在显示，不能是 some：
-        // 只显示一块子瓦时，父瓦其余的几何还在画面上顶着，踢掉就是那些区域的洞。
-        const covered =
-          childUrls.length > 0 &&
-          childUrls.every((u) => {
-            const c = this.host.nodes.get(u);
-            return !!c && c.group.visible;
-          });
-        if (!covered) continue;
-      }
+      if (!this._canEvict(node, allowRefined, allowUncovered)) continue;
       if (!victim) {
         victim = node;
         continue;

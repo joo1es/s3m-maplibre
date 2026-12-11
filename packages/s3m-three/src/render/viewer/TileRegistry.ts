@@ -287,29 +287,36 @@ export class TileRegistry {
    *
    * 用 `group.parent` 摘是从场景移除的唯一必要动作，和 `evictTileNode` 里那次幂等。
    */
-  unregisterTile(node: TileNode, entry?: S3MDatasetEntry): void {
-    node.group.traverse((child) => {
-      const obj = child as any;
-      if ((child as THREE.LineSegments).isLineSegments && obj.userData?.isEdgeLines) {
-        this.host.edges.unregisterNativeLine(child as THREE.LineSegments);
-      }
-      if (isPointCloudObject(child)) this.host.pointClouds.delete(child);
-      else if (obj.userData?.isGaussianSplat) this.host.splatMeshes.delete(child);
-      // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
-      if (obj.userData?.tileFadeKey) {
-        this.host.animator.unregister(obj.userData.tileFadeKey);
-        obj.userData.tileFadeKey = undefined;
-      }
-      if (obj.userData?.pickId != null) {
-        this.host.picks.pickables.delete(obj.userData.pickId);
-        if (this.host.releasePickId) this.host.releasePickId(obj.userData.pickId);
-        else this.host.picks.releasePickId(obj.userData.pickId);
-        obj.userData.pickId = undefined;
-        obj.userData.s3mEvicted = true;
-      }
-      // 拾取材质归网格所有，跟着网格一起走（放在 pickId 之后：它按 userData 找人）
-      this.host.releasePickMaterial?.(obj);
-      if (obj.isMesh) {
+  /**
+   * 单个场景对象的统一销毁入口（瓦片淘汰 `unregisterTile` 与数据集卸载 `removeDataset` 共用）。
+   * 收口全部附属资源回收：动画通道、拾取表、拾取材质、棱线/外扩壳、点云/泼溅集合、SMID 索引、
+   * 高度索引、单体样式纹理、几何体与非共享材质，杜绝多处清理路径漂移导致显存泄漏。
+   *
+   * @param transferSelection true（瓦片淘汰）时尝试将选中身份移交至承载同 SMID 的子瓦；false（整数据集卸载）时跳过移交
+   */
+  disposeObject(child: THREE.Object3D, transferSelection = true): void {
+    const obj = child as any;
+    if ((child as THREE.LineSegments).isLineSegments && obj.userData?.isEdgeLines) {
+      this.host.edges.unregisterNativeLine(child as THREE.LineSegments);
+    }
+    if (isPointCloudObject(child)) this.host.pointClouds.delete(child);
+    if (obj.userData?.isGaussianSplat) this.host.splatMeshes.delete(child);
+    // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
+    if (obj.userData?.tileFadeKey) {
+      this.host.animator.unregister(obj.userData.tileFadeKey);
+      obj.userData.tileFadeKey = undefined;
+    }
+    if (obj.userData?.pickId != null) {
+      this.host.picks.pickables.delete(obj.userData.pickId);
+      if (this.host.releasePickId) this.host.releasePickId(obj.userData.pickId);
+      else this.host.picks.releasePickId(obj.userData.pickId);
+      obj.userData.pickId = undefined;
+      obj.userData.s3mEvicted = true;
+    }
+    // 拾取材质归网格所有，跟着网格一起走（放在 pickId 之后：它按 userData 找人）
+    this.host.releasePickMaterial?.(obj);
+    if (obj.isMesh) {
+      if (transferSelection) {
         const wasSelected = this.host.sel.selectedMeshes.includes(obj);
         if (wasSelected) {
           this.host.sel.selectedMeshes = this.host.sel.selectedMeshes.filter((m) => m !== obj);
@@ -331,36 +338,41 @@ export class TileRegistry {
             this.host.select(null);
           }
         }
-        this.host.unindexMeshSmids(obj);
-        this.host.heights.remove(obj);
-        this.host.featureStyles.disposeMesh(obj);
-        const styled = styledMaterialOf(obj);
-        styled?.dispose?.();
-      } else if (isPointCloudObject(child)) {
-        // 点云不是 Mesh，但同样进过 `selectedMeshes`。漏掉这一支的话，淘汰一块
-        // 被选中的点云后集合里留着一份死引用：`uSelMix` 永远是 1，整个场景永久压暗，
-        // 而且再也点不亮别的单体。
-        if (this.host.sel.selectedMeshes.includes(obj)) {
-          this.host.sel.selectedMeshes = this.host.sel.selectedMeshes.filter((m) => m !== obj);
-        }
-        if (this.host.sel.selection?.mesh === obj) this.host.select(null);
       }
-      // 深度释放材质（点云、普通材质、材质数组）
-      //
-      // 跨瓦片共用的单例（泼溅 / 点云 / 选中外扩）一律不碰：它们不属于这一块瓦片，
-      // 销毁它们等于把同场景其他瓦片（甚至其他图层）的 program 和 uniform 一起作废。
-      if (obj.material && !isSharedMaterial(obj.material)) {
-        if (isOwnedPointCloudMaterial(obj.material)) {
-          (obj.material as THREE.Material).dispose();
-        } else if (Array.isArray(obj.material)) {
-          obj.material.forEach((m: any) => m?.dispose?.());
-        } else {
-          obj.material.dispose?.();
-        }
+      this.host.edges?.removeEdges?.(obj);
+      this.host.unindexMeshSmids(obj);
+      this.host.heights.remove(obj);
+      this.host.featureStyles.disposeMesh(obj);
+      const styled = styledMaterialOf(obj);
+      styled?.dispose?.();
+    } else if (transferSelection && isPointCloudObject(child)) {
+      // 点云不是 Mesh，但同样进过 `selectedMeshes`。漏掉这一支的话，淘汰一块
+      // 被选中的点云后集合里留着一份死引用：`uSelMix` 永远是 1，整个场景永久压暗，
+      // 而且再也点不亮别的单体。
+      if (this.host.sel.selectedMeshes.includes(obj)) {
+        this.host.sel.selectedMeshes = this.host.sel.selectedMeshes.filter((m) => m !== obj);
       }
-      // 释放几何体显存缓冲
-      obj.geometry?.dispose?.();
-    });
+      if (this.host.sel.selection?.mesh === obj) this.host.select(null);
+    }
+    // 深度释放材质（点云、普通材质、材质数组）
+    //
+    // 跨瓦片共用的单例（泼溅 / 点云 / 选中外扩）一律不碰：它们不属于这一块瓦片，
+    // 销毁它们等于把同场景其他瓦片（甚至其他图层）的 program 和 uniform 一起作废。
+    if (obj.material && !isSharedMaterial(obj.material)) {
+      if (isOwnedPointCloudMaterial(obj.material)) {
+        (obj.material as THREE.Material).dispose();
+      } else if (Array.isArray(obj.material)) {
+        obj.material.forEach((m: any) => m?.dispose?.());
+      } else {
+        obj.material.dispose?.();
+      }
+    }
+    // 释放几何体显存缓冲
+    obj.geometry?.dispose?.();
+  }
+
+  unregisterTile(node: TileNode, entry?: S3MDatasetEntry): void {
+    node.group.traverse((child) => this.disposeObject(child, true));
     // entry 可能不存在（见方法头注释）：从实际父节点摘，别再依赖 entry.root
     node.group?.parent?.remove(node.group);
     entry?.root?.remove(node.group);

@@ -157,6 +157,35 @@ export const GLSL_BATCH_ROW_SAMPLERS = /* glsl */ `
   }
 `;
 
+/** 全部顶点着色器共用的单体状态 + GPU 路径声明与采样器打包片段 */
+export const GLSL_BATCH_VERTEX_SUPPORT = /* glsl */ `
+  ${GLSL_BATCH_PATH_UNIFORMS}
+  ${GLSL_SAMPLE_BATCH}
+  ${GLSL_BATCH_ROW_SAMPLERS}
+`;
+
+/** `S3M_BAKED_MERCATOR` 逐顶点烘焙位置的 uniform/attribute 声明（主渲染/拾取/轮廓共用） */
+export const GLSL_BAKED_MERCATOR_PARS = /* glsl */ `
+  #ifdef S3M_BAKED_MERCATOR
+    attribute vec3 aMercatorOffset;
+    uniform vec3 uTilePivot;
+    uniform vec3 uInvTileScale;
+  #endif
+`;
+
+/** 将 `posVar` 按 `S3M_BAKED_MERCATOR` 还原到 object space（主渲染/拾取/轮廓共用同一公式） */
+export function glslBakedMercatorPos(posVar: string): string {
+  return /* glsl */ `
+    #ifdef S3M_BAKED_MERCATOR
+      ${posVar} = uTilePivot + vec3(
+        aMercatorOffset.x * uInvTileScale.x,
+        -aMercatorOffset.y * uInvTileScale.y,
+        aMercatorOffset.z * uInvTileScale.z
+      );
+    #endif
+  `;
+}
+
 /** 构造 6 行单体状态 + GPU 路径动画的顶点变换 GLSL 片段（4 处着色器共用同一套语义） */
 export function glslBatchPathTransform(opts: {
   batchVar: string;
@@ -168,7 +197,8 @@ export function glslBatchPathTransform(opts: {
   offsetVar?: string;
   onHidden?: string;
 }): string {
-  const r0 = opts.row0Fn ?? 's3mSampleBatch';
+  // 默认强制走 s3mSampleBatchRow0：确保 4 处着色器对 crossFadeStyles 隐藏哨兵保持一致的 0.5 阶跃口径
+  const r0 = opts.row0Fn ?? 's3mSampleBatchRow0';
   const r1 = opts.row1Fn ?? 's3mSampleBatch';
   const rot = opts.rotVar ?? 's3mRot';
   const piv = opts.pivotVar ?? 's3mPivot';

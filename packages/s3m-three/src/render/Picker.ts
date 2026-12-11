@@ -23,9 +23,9 @@ import { createSplatPickMaterial } from './SplatMaterial.js';
 import { hasPickDisplacement, sphereMayCoverNdcPoint } from './PickCulling.js';
 import {
   DUMMY_BATCH_TEX,
-  GLSL_BATCH_PATH_UNIFORMS,
-  GLSL_SAMPLE_BATCH,
-  GLSL_BATCH_ROW_SAMPLERS,
+  GLSL_BATCH_VERTEX_SUPPORT,
+  GLSL_BAKED_MERCATOR_PARS,
+  glslBakedMercatorPos,
   glslBatchPathTransform,
   createBatchPathUniforms,
   createSelectionUniforms,
@@ -45,11 +45,10 @@ export const PICK_VERT = /* glsl */ `
     attribute float aInstanceIndex;
   #endif
   uniform float uObjectId;
-  ${GLSL_BATCH_PATH_UNIFORMS}
+  ${GLSL_BAKED_MERCATOR_PARS}
+  ${GLSL_BATCH_VERTEX_SUPPORT}
   ${glslSelectionUniforms('uSelElevation')}
   varying float vBatch;
-  ${GLSL_SAMPLE_BATCH}
-  ${GLSL_BATCH_ROW_SAMPLERS}
 
   void main() {
     float s3mBatch;
@@ -64,6 +63,7 @@ export const PICK_VERT = /* glsl */ `
 
     // 单体状态与主着色器共用同一套 6 行状态纹理与变换口径
     vec3 p = position;
+    ${glslBakedMercatorPos('p')}
     mat3 rot = mat3( 1.0 );
     vec3 pivot = vec3( 0.0 );
     vec3 offset = vec3( 0.0 );
@@ -149,6 +149,8 @@ export function createPickMaterial(objectId: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uObjectId: { value: objectId },
+      uTilePivot: { value: new THREE.Vector3(0, 0, 0) },
+      uInvTileScale: { value: new THREE.Vector3(1, 1, 1) },
       ...createBatchPathUniforms(),
       ...createSelectionUniforms(),
       uSelElevation: { value: 0 },
@@ -367,6 +369,17 @@ export class Picker {
           uniforms?: Record<string, THREE.IUniform>;
         };
         const su = src?.userData;
+        const hasBaked = !!mesh.geometry?.getAttribute('aMercatorOffset') && !!su?.uTilePivot && !!su?.uInvTileScale;
+        const pmHasBaked = !!pm.defines?.S3M_BAKED_MERCATOR;
+        if (hasBaked !== pmHasBaked) {
+          if (hasBaked) pm.defines = { ...(pm.defines ?? {}), S3M_BAKED_MERCATOR: '' };
+          else if (pm.defines) delete pm.defines.S3M_BAKED_MERCATOR;
+          pm.needsUpdate = true;
+        }
+        if (hasBaked) {
+          pm.uniforms.uTilePivot.value.copy(su.uTilePivot.value);
+          pm.uniforms.uInvTileScale.value.copy(su.uInvTileScale.value);
+        }
         const batchTex = su?.uBatchTex;
         pm.uniforms.uBatchTex.value = batchTex ? batchTex.value : DUMMY_BATCH_TEX;
         pm.uniforms.uBatchTex2.value = batchTex ? (su?.uBatchTex2?.value ?? batchTex.value) : DUMMY_BATCH_TEX;

@@ -4,9 +4,9 @@
 import * as THREE from 'three';
 import type { StyleUniforms } from '../../core/types.js';
 import {
-  GLSL_BATCH_PATH_UNIFORMS,
-  GLSL_SAMPLE_BATCH,
-  GLSL_BATCH_ROW_SAMPLERS,
+  GLSL_BATCH_VERTEX_SUPPORT,
+  GLSL_BAKED_MERCATOR_PARS,
+  glslBakedMercatorPos,
   createBatchPathUniforms,
   createSelectionUniforms,
   glslBatchPathTransform,
@@ -18,10 +18,9 @@ const OUTLINE_VERT = /* glsl */ `
   attribute float aBatchId;
   ${glslSelectionUniforms('uElevation')}
   uniform float uWidth;
-  ${GLSL_BATCH_PATH_UNIFORMS}
+  ${GLSL_BAKED_MERCATOR_PARS}
+  ${GLSL_BATCH_VERTEX_SUPPORT}
   varying float vSel;
-  ${GLSL_SAMPLE_BATCH}
-  ${GLSL_BATCH_ROW_SAMPLERS}
 
   void main() {
     vSel = ${glslSelectionFactor('aBatchId')};
@@ -30,13 +29,14 @@ const OUTLINE_VERT = /* glsl */ `
     vec3 s3mPivot = vec3( 0.0 );
     ${glslBatchPathTransform({
       batchVar: 'aBatchId',
-      row0Fn: 's3mSampleBatchRow0',
       onHidden: 'vSel = 0.0;',
       headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
     })}
     // 外扩量必须在**未旋转的局部空间**里加：下一行会把整个 p 绕 pivot 转一次，
     // 法线再乘一次 s3mRot 就等于转了 2θ —— 旋转过的单体轮廓会扭/内陷。
-    vec3 p = position + normal * uWidth * vSel;
+    vec3 p = position;
+    ${glslBakedMercatorPos('p')}
+    p += normal * uWidth * vSel;
     p = s3mRot * ( p - s3mPivot ) + s3mPivot + s3mCustomOffset;
     p.z += vSel * uElevation;
     gl_Position = projectionMatrix * modelViewMatrix * vec4( p, 1.0 );

@@ -26,7 +26,7 @@
  *
  * 渲染时 `_enuMatrix` 依旧作用在整个场景上，于是合成结果是中心精确落位，周边顶点按自己的尺度缩放。
  */
-import { worldFromLngLat, enuToLngLat, type GeoAdapter } from './GeoAdapter.js';
+import { worldFromLngLat, enuToLngLat, worldOffsetToEnu, type GeoAdapter } from './GeoAdapter.js';
 
 /** 归一化世界坐标 + 米尺度（`DatasetManager.sceneAnchor` 的形状） */
 export interface SceneAnchorLike {
@@ -112,15 +112,11 @@ export function computeTilePlacement(input: TilePlacementInput): TilePlacement |
   if (!Number.isFinite(sTileEast) || sTileEast <= 0 || !Number.isFinite(sTileNorth) || sTileNorth <= 0) return null;
 
   // 3) 精确的场景 ENU 位置（与 `_enuMatrix` 互逆），再扣掉父级的偏移
-  // 跨 ±180° 日界线时 Web Mercator [0, 1) 的 x 会跳变 ±1，折叠到 [-0.5, 0.5] 取最短弧
-  let dxMerc = tMerc.x - sceneAnchor.x;
-  if ((!geo || sSceneEast < 1e-4) && Math.abs(dxMerc) > 0.5) {
-    dxMerc -= Math.round(dxMerc);
-  }
+  const [ex, ey, ez] = worldOffsetToEnu(geo, sceneAnchor, tMerc);
   const position: [number, number, number] = [
-    dxMerc / sSceneEast - datasetOffset[0],
-    -(tMerc.y - sceneAnchor.y) / sSceneNorth - datasetOffset[1],
-    (tMerc.z - sceneAnchor.z) / sSceneUp - datasetOffset[2],
+    ex - datasetOffset[0],
+    ey - datasetOffset[1],
+    ez - datasetOffset[2],
   ];
 
   const scaleEast = sTileEast / sSceneEast;

@@ -265,3 +265,33 @@ export function lngLatFromWorld(adapter: GeoAdapter | null, x: number, y: number
   if (adapter) return adapter.lngLatFromWorld(x, y);
   return lngLatFromMercator(x, y);
 }
+
+/**
+ * 两个世界坐标点之间的场景 ENU 偏移（米）：`[east, north, up]`。
+ *
+ * 收口全仓唯一的世界坐标差分口径（`tilePlacement`、`DatasetManager.layoutDataset`、`S3MViewer.lngLatToPoint` 共用）：
+ * - Web Mercator `[0, 1)` 坐标系跨 ±180° 日界线时自动做 `[-0.5, 0.5]` 最短弧折叠；
+ * - 自定义米制平面 CRS（`sEast >= 1e-4`）不触发模 1 折叠，保持原米制位移。
+ */
+export function worldOffsetToEnu(
+  adapter: GeoAdapter | null,
+  anchor: {
+    x: number;
+    y: number;
+    z: number;
+    meterInMercator: number;
+    meterInMercatorEast?: number;
+    meterInMercatorNorth?: number;
+    meterInMercatorUp?: number;
+  },
+  target: { x: number; y: number; z: number }
+): [number, number, number] {
+  const sEast = anchor.meterInMercatorEast ?? anchor.meterInMercator;
+  const sNorth = anchor.meterInMercatorNorth ?? anchor.meterInMercator;
+  const sUp = anchor.meterInMercatorUp ?? sEast;
+  let dx = target.x - anchor.x;
+  if ((!adapter || sEast < 1e-4) && Math.abs(dx) > 0.5) {
+    dx -= Math.round(dx);
+  }
+  return [dx / sEast, -(target.y - anchor.y) / sNorth, (target.z - anchor.z) / sUp];
+}

@@ -1061,6 +1061,7 @@ export class S3MTileset {
         ...(childRangeValue > 0 ? { childRangeValue } : {}),
         childUrl: childUrls[0] ?? childUrlOf(lod?.childTile),
         childUrls,
+        declaredChildUrls: [...childUrls],
         parentUrl: this._parentOf.get(url),
         state: 'ready',
         ...(stats.splatSigma ? { splatSigma: stats.splatSigma } : {}),

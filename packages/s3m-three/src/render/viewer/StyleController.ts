@@ -562,13 +562,10 @@ export class StyleController {
   /** 按创建参数原位重建所有 styled 材质（materialQuality 切换用） */
   rebuildStyledMaterials(): void {
     // 逐材质 own uniform 的状态要在重建时搬过去，否则选中高亮 / 瓦片淡入会闪没
+    // （uBatchTex* 已通过 batchUniforms 槽位直接复用同一份引用，无需拷贝或重绑棱线/轮廓）
     const PRESERVED = [
       'uSelBatch',
       'uSelWhole',
-      'uBatchTex',
-      'uBatchTex2',
-      'uBatchTexWidth',
-      'uBatchTexActive',
       'uTileFade',
       'uTilePivot',
       'uInvTileScale',
@@ -582,6 +579,15 @@ export class StyleController {
       const opts = old.userData.s3mOpts as StyledMaterialOptions;
       // 数据集有自己的样式时，重建必须继续绑它那份 uniform，否则覆盖项会在重建后丢回图层级
       const dsUniforms = this.host.datasets.get(p.datasetId)?.uniforms;
+      const batchUniforms =
+        old.userData.uBatchTex && old.userData.uBatchTex2 && old.userData.uBatchTexWidth && old.userData.uBatchTexActive
+          ? {
+              uBatchTex: old.userData.uBatchTex,
+              uBatchTex2: old.userData.uBatchTex2,
+              uBatchTexWidth: old.userData.uBatchTexWidth,
+              uBatchTexActive: old.userData.uBatchTexActive,
+            }
+          : undefined;
       // 显式传本层档位与管线：s3mOpts 里记的是创建时的参数，可能是 undefined（跟随全局），
       // 重建时必须钉成本层当前值，否则「别处改了全局」会把这一层带跑。
       const fresh = createStyledMaterial({
@@ -589,6 +595,7 @@ export class StyleController {
         uniforms: dsUniforms ?? this.host.uniforms,
         materialQuality: this.host.materialQuality(),
         colorPipeline: this.host.colorPipeline(),
+        batchUniforms,
       });
       for (const key of PRESERVED) {
         const src = old.userData[key] as { value: unknown } | undefined;
@@ -619,19 +626,6 @@ export class StyleController {
         if (u) u.value = dsShading !== 'smooth' ? 1 : 0;
       }
       mesh.material = fresh;
-      // 重建生成了新的 batch uniform 包装对象，同步重绑逐网格棱线与外扩壳的引用，
-      // 否则后续 setFeatureStyle 移动/隐藏建筑时，棱线/轮廓会滞留在旧状态
-      const ud = mesh.userData as { edges?: THREE.Mesh | null; edgeHull?: THREE.Mesh | null };
-      const rebind = (deco: THREE.Mesh | null | undefined): void => {
-        const dm = deco?.material as THREE.ShaderMaterial | undefined;
-        if (!dm?.uniforms || !fresh.userData.uBatchTex) return;
-        if ('uBatchTex' in dm.uniforms) dm.uniforms.uBatchTex = fresh.userData.uBatchTex;
-        if ('uBatchTex2' in dm.uniforms) dm.uniforms.uBatchTex2 = fresh.userData.uBatchTex2;
-        if ('uBatchTexWidth' in dm.uniforms) dm.uniforms.uBatchTexWidth = fresh.userData.uBatchTexWidth;
-        if ('uBatchTexActive' in dm.uniforms) dm.uniforms.uBatchTexActive = fresh.userData.uBatchTexActive;
-      };
-      rebind(ud.edges);
-      rebind(ud.edgeHull);
       old.dispose();
     }
   }

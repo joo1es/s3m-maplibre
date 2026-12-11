@@ -691,7 +691,8 @@ export class EdgeDecorator {
 
   /** 拆掉一块网格的棱线与外扩壳（瓦片淘汰时调） */
   removeEdges(mesh: THREE.Mesh): void {
-    const ud = mesh.userData as EdgeUserData;
+    const ud = mesh.userData as EdgeUserData | undefined;
+    if (!ud) return;
 
     const lines = ud.edges;
     if (lines) {
