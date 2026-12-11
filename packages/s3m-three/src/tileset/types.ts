@@ -94,6 +94,8 @@ export interface TileNode {
   childRangeValue?: number;
   childUrl: string | null;
   childUrls?: string[];
+  /** 解析期声明的原始子瓦清单（只读，绝不因中间层重挂被破坏；子树全部回收后用于恢复原始 LOD 树） */
+  readonly declaredChildUrls?: readonly string[];
   state: string;
   /**
    * 是否已经**提交进场景**（`_onTile` 走过）。`false` = 建好了但被提交闸门排队中：

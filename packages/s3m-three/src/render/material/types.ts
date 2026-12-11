@@ -391,4 +391,14 @@ export interface StyledMaterialOptions {
   tilePivot?: THREE.Vector3;
   /** 逐瓦片逆尺度 (1 / sTileEast, 1 / sTileNorth, 1 / sTileUp)，供烘焙着色器抵消各向异性缩放 */
   invTileScale?: THREE.Vector3;
+  /**
+   * 复用的逐网格 batch 状态 uniform 包装槽位（`rebuildStyledMaterials` 重建材质时透传）。
+   * 不传时自动新建；传入时新材质与棱线/外扩壳/选区边共享同一份稳定引用，无需额外重绑。
+   */
+  batchUniforms?: {
+    uBatchTex: { value: THREE.Texture };
+    uBatchTex2: { value: THREE.Texture };
+    uBatchTexWidth: { value: number };
+    uBatchTexActive: { value: number };
+  };
 }

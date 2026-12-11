@@ -730,10 +730,10 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // uniforms，这里兜底一份独立对象，与旧代码容忍 uniforms === undefined 的口径一致。
   // 兼容旧参数：显式传 flatShading: false（旧语义 = smooth）映射为初始值 0
   const uFlatShading = uniforms?.uFlatShading ?? { value: opts.flatShading === false ? 0 : 1 };
-  const uBatchTex = { value: DUMMY_BATCH_TEX };
-  const uBatchTex2 = { value: DUMMY_BATCH_TEX };
-  const uBatchTexWidth = { value: 1.0 };
-  const uBatchTexActive = { value: 0 };
+  const uBatchTex = opts.batchUniforms?.uBatchTex ?? { value: DUMMY_BATCH_TEX };
+  const uBatchTex2 = opts.batchUniforms?.uBatchTex2 ?? { value: DUMMY_BATCH_TEX };
+  const uBatchTexWidth = opts.batchUniforms?.uBatchTexWidth ?? { value: 1.0 };
+  const uBatchTexActive = opts.batchUniforms?.uBatchTexActive ?? { value: 0 };
   /** 单块瓦片的淡入系数：逐材质独享（每块网格一份材质），默认 1 = 完全显示 */
   const uTileFade = { value: 1 };
 

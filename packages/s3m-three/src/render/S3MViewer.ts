@@ -112,7 +112,7 @@ import type {
   StyleUniforms,
 } from '../core/types.js';
 
-import { lngLatFromWorld, worldFromLngLat, type GeoAdapter } from './GeoAdapter.js';
+import { lngLatFromWorld, worldFromLngLat, worldOffsetToEnu, type GeoAdapter } from './GeoAdapter.js';
 import type { SceneAnchorLike } from './tilePlacement.js';
 
 import {
@@ -1604,49 +1604,15 @@ export class S3MViewer {
     if (!entry) return;
     if (this._sel.selection?.datasetId === id) this.select(null);
     this._datasetManager.removeDataset(id, this.scene!, this.geo, (e) => {
-      e.root.traverse((o) => {
-        const mesh = o as THREE.Mesh;
-        const ud = mesh.userData as MeshUserData;
-        // 淡入通道：不收掉就会对着已释放的材质继续写（和 `unregisterTile` 同一理由）
-        if (ud.tileFadeKey) {
-          this.animator.unregister(ud.tileFadeKey);
-          ud.tileFadeKey = undefined;
-        }
-        if (ud.pickId != null) {
-          this._picks.pickables.delete(ud.pickId);
-          this._releasePickId(ud.pickId);
-          ud.pickId = undefined;
-          (ud as Record<string, unknown>).s3mEvicted = true;
-        }
-        // 集合类登记也要摘：只删场景节点的话，点云 / 泼溅 / 原生棱线会永久留在
-        // 集合里继续被排序、被样式刷新（指向已释放的几何）
-        if (isPointCloudObject(o)) this._pointClouds.delete(o as THREE.Points);
-        if (ud.isGaussianSplat) this._splatMeshes.delete(o);
-        if ((o as unknown as THREE.LineSegments).isLineSegments && ud.isEdgeLines) {
-          this._edges.unregisterNativeLine(o as THREE.LineSegments);
-        }
-        this._unindexMeshSmids(mesh);
-        this._heights.remove(mesh);
-        this._edges.removeEdges(mesh);
-        this.picker?.releasePickMaterial(mesh);
-        mesh.geometry?.dispose?.();
-        const styled = styledMaterialOf(mesh);
-        if (styled) styled.dispose();
-        if (isOwnedPointCloudMaterial(mesh.material)) (mesh.material as THREE.Material).dispose();
-        this._featureStyleManager.disposeMesh(mesh);
-      });
+      // 统一走 TileRegistry.disposeObject：与瓦片淘汰共用同一套销毁口径，避免多处漂移漏释放
+      e.root.traverse((o) => this._tiles.disposeObject(o, false));
     });
-    // 兜底：不在场景树上的残留 pickId 也要还池并清理辅助登记
-    for (const [pickId, p] of this._picks.pickables) {
+    // 兜底：不在场景树上的残留 pickId 同样走统一销毁入口（先按 map key 归还 pickId，兼容 userData.pickId 未写入的用例）
+    for (const [pickId, p] of [...this._picks.pickables]) {
       if (p.datasetId !== id) continue;
       this._picks.pickables.delete(pickId);
       this._releasePickId(pickId);
-      this._unindexMeshSmids(p.mesh);
-      this._heights.remove(p.mesh);
-      this._edges.removeEdges(p.mesh);
-      this.picker?.releasePickMaterial(p.mesh);
-      if (isPointCloudObject(p.mesh)) this._pointClouds.delete(p.mesh as unknown as THREE.Points);
-      if ((p.mesh.userData as MeshUserData).isGaussianSplat) this._splatMeshes.delete(p.mesh);
+      if (p.mesh) this._tiles.disposeObject(p.mesh, false);
     }
     // 移除数据集会重算场景锚点（剩下的数据集位置整体变），已放置的瓦片与高度索引
     // 都得跟着重来；不重摆的话剩余数据集停在旧锚点上，整块错位。
@@ -2092,12 +2058,9 @@ export class S3MViewer {
   lngLatToPoint(p: LngLatAlt): Vec3 {
     const anchor = this.sceneAnchor;
     if (!anchor) return [0, 0, 0];
-    const sEast = anchor.meterInMercatorEast ?? anchor.meterInMercator;
-    const sNorth = anchor.meterInMercatorNorth ?? anchor.meterInMercator;
     const w = worldFromLngLat(this.geo, p.lng, p.lat, p.altitude);
-    let dx = w.x - anchor.x;
-    if ((!this.geo || sEast < 1e-4) && Math.abs(dx) > 0.5) dx -= Math.round(dx);
-    return [dx / sEast, -(w.y - anchor.y) / sNorth, p.altitude - (anchor.altitude ?? 0)];
+    const [ex, ey] = worldOffsetToEnu(this.geo, anchor, w);
+    return [ex, ey, p.altitude - (anchor.altitude ?? 0)];
   }
 
   /** 场景 ENU 米制坐标 → 经纬度 + 绝对高程（`lngLatToPoint` 的逆） */

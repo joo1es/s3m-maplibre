@@ -14,7 +14,7 @@ import type { AuthenticateFn } from '../core/AuthFetch.js';
 import type { Anchor } from '../core/types.js';
 import type { StyleUniforms } from '../core/types.js';
 import type { UnsupportedPolicy } from '../core/degradations.js';
-import { worldFromLngLat, type GeoAdapter } from './GeoAdapter.js';
+import { worldFromLngLat, worldOffsetToEnu, type GeoAdapter } from './GeoAdapter.js';
 import type { SceneAnchorLike } from './tilePlacement.js';
 import type { TextureCreateOptions } from './TextureFactory.js';
 import type { S3MStyle } from './StyleMaterial.js';
@@ -471,18 +471,9 @@ export class DatasetManager {
     if (!this.sceneAnchor) {
       this.sceneAnchor = worldFromLngLat(geo, entry.anchor.lon, entry.anchor.lat, entry.anchor.height ?? 0);
     }
-    const sEast = this.sceneAnchor.meterInMercatorEast ?? this.sceneAnchor.meterInMercator;
-    const sNorth = this.sceneAnchor.meterInMercatorNorth ?? this.sceneAnchor.meterInMercator;
-    // 竖向必须与 `_enuMatrix` 用的是同一个系数，否则 offset 的 z 与场景 z 换算不成反比
-    const sUp = this.sceneAnchor.meterInMercatorUp ?? sEast;
     const a = worldFromLngLat(geo, entry.anchor.lon, entry.anchor.lat, entry.anchor.height ?? 0);
-    let dx = a.x - this.sceneAnchor.x;
-    if ((!geo || sEast < 1e-4) && Math.abs(dx) > 0.5) dx -= Math.round(dx);
-    entry.offset = [
-      dx / sEast,
-      -(a.y - this.sceneAnchor.y) / sNorth,
-      (a.z - this.sceneAnchor.z) / sUp + (entry.heightOffset ?? 0),
-    ];
+    const [ex, ey, ez] = worldOffsetToEnu(geo, this.sceneAnchor, a);
+    entry.offset = [ex, ey, ez + (entry.heightOffset ?? 0)];
     entry.root.position.set(entry.offset[0], entry.offset[1], entry.offset[2]);
     entry.root.updateMatrixWorld(true);
   }
