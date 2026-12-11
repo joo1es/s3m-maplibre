@@ -316,6 +316,11 @@ export class S3MTileset {
   private _textureOptions: TextureCreateOptions | undefined;
   private readonly _uniforms: StyleUniforms | null;
   private _queue: string[] = [];
+  /** 与 _queue 同步的去重集合，让入队与根池检查从 O(Q) 降为 O(1) */
+  private readonly _queueSet = new Set<string>();
+  /** _reclaimFarSubtiles 复用容器，避免每帧重复分配 Set/Array */
+  private readonly _farScratch = new Set<string>();
+  private readonly _victimsScratch: TileNode[] = [];
   /** 已 `dispose()`：在途 `_load()` 恢复后必须停手，`_pump` / `_enqueue` 也不再发请求 */
   private _disposed = false;
   private _active = 0;
@@ -622,7 +627,7 @@ export class S3MTileset {
     if (this._disposed) return false;
     if (parentUrl) this._parentOf.set(url, parentUrl);
     if (this.nodes.has(url) || this.pending.has(url) || this.failed.has(url)) return false;
-    if (this._queue.includes(url)) return false;
+    if (this._queueSet.has(url)) return false;
     // 失败退避期间不重入队，等 update() 下一轮再来
     const retryAt = this._retryAt.get(url);
     if (retryAt !== undefined && performance.now() < retryAt) return false;
@@ -632,6 +637,7 @@ export class S3MTileset {
     // _trimBudget() 统一裁。这里只用硬上限挡住失控的请求量。
     if (this.nodes.size + this.pending.size + this._queue.length >= this._hardCap()) return false;
     this._queue.push(url);
+    this._queueSet.add(url);
     this._pump();
     return true;
   }
@@ -880,6 +886,7 @@ export class S3MTileset {
     const limit = this._concurrency();
     while (this._active < limit && this._queue.length) {
       const url = this._queue.shift()!;
+      this._queueSet.delete(url);
       this._active++;
       void this._load(url).finally(() => {
         this._active--;
@@ -1163,9 +1170,11 @@ export class S3MTileset {
    * 不做兜底：视锥内全部放行，不存在"一块都没有"的空白场景。
    */
   private _pumpRoots(isVisible?: TileVisibilityTest): void {
+    if (this._rootCandidates.length === 0) return;
     const keep: RootCandidate[] = [];
 
-    for (const c of this._rootCandidates) {
+    for (let i = 0; i < this._rootCandidates.length; i++) {
+      const c = this._rootCandidates[i]!;
       // 视锥外的留到池里：转身之前不请求，这是唯一该省的部分
       if (isVisible && !isVisible(c.center, c.radius)) {
         keep.push(c);
@@ -1178,7 +1187,8 @@ export class S3MTileset {
       if (
         this.nodes.has(c.url) ||
         this.pending.has(c.url) ||
-        this._queue.includes(c.url) ||
+        this._queueSet.has(c.url) ||
+        (this._queue.length > this._queueSet.size && this._queue.includes(c.url)) ||
         this.failed.has(c.url)
       ) {
         continue;
@@ -1215,27 +1225,22 @@ export class S3MTileset {
     /** 回收阈值比加载宽松 20%：临界带里保持现状，不装也不卸 */
     const RECLAIM_SLACK = 0.8;
 
-    const far = new Set<string>();
+    const far = this._farScratch;
+    far.clear();
+    const camX = camEnu[0], camY = camEnu[1], camZ = camEnu[2];
     for (const [url, node] of this.nodes) {
       // 根层永不回收：它是最粗的表示，卸掉就是画面碎成几块，不是变糊
       if (this._rootUrlSet.has(url) || !node.sphere) continue;
-      // **正在显示的块一律不碰**。这一条比距离判据优先：只要它这帧还是可见的，
-      // 屏幕上就有人依赖它，卸了当场就是洞。
-      //
-      // 不能用 `primaryNodes.has(url)` 代替：binary 分支会先把所有 `group.visible`
-      // 为真的节点塞进 primary，随后防御循环才隐藏未访问的那些 —— 集合里存在
-      // "已经不可见"的残留，拿它判会永远不回收。
       if (node.group?.visible) continue;
-      const c = node.sphere.center;
-      const dx = c.x - camEnu[0];
-      const dy = c.y - camEnu[1];
-      const dz = c.z - camEnu[2];
-      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
-      // `rangeMode` 决定 `rangeValue` 的单位（见 `TileVisibility` 同一处语义）：
-      //   0 = Distance_From_EyePoint，单位是**米**，越近越该细化 → 拿距离比；
-      //   1/2 = 屏幕像素 → 拿投影半径比。
-      // 旧实现一律按像素比，米制数据（`rangeMode === 0`）等于拿米和像素比大小，
-      // 阈值完全错位：近处的块被判远端，远处的块判不出去。
+      // 优先复用同帧 TileVisibility.update() 已算好的 node.distance，仅在非法时现算 sqrt
+      let dist = node.distance;
+      if (!(typeof dist === 'number' && Number.isFinite(dist) && dist > 0)) {
+        const c = node.sphere.center;
+        const dx = c.x - camX;
+        const dy = c.y - camY;
+        const dz = c.z - camZ;
+        dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
+      }
       const tooFar =
         node.rangeMode === 0
           ? dist > (node.rangeValue * scale) / RECLAIM_SLACK
@@ -1245,12 +1250,10 @@ export class S3MTileset {
 
     if (!far.size) return;
 
-    const victims: TileNode[] = [];
+    const victims = this._victimsScratch;
+    victims.length = 0;
     for (const [url, node] of this.nodes) {
       if (this._rootUrlSet.has(url)) continue;
-      // **正在显示的块一律留下。** `far` 只由隐藏节点算出来，但这里查的是**祖先**：
-      // 父瓦因为「子瓦已接手显示」而隐藏（正常状态）又被判远端时，它下面正在屏幕上
-      // 画的子瓦会被连坐淘汰 —— 当场开洞，下一帧再重拉，形成「卸 - 装」抖动。
       if (node.group?.visible) continue;
       let cur: string | undefined = url;
       let guard = 0;
@@ -1264,7 +1267,8 @@ export class S3MTileset {
       }
     }
 
-    for (const victim of victims) this._evictTileNode(victim);
+    for (let i = 0; i < victims.length; i++) this._evictTileNode(victims[i]!);
+    victims.length = 0;
   }
 
   /**
@@ -1298,6 +1302,7 @@ export class S3MTileset {
     if (this._disposed) return;
     this._disposed = true;
     this._queue.length = 0;
+    this._queueSet.clear();
     this._rootCandidates.length = 0;
     this._retryAt.clear();
     this._retryCount.clear();

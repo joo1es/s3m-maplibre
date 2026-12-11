@@ -28,6 +28,7 @@ import {
 import type { InstanceFeature } from '../../core/FeatureInfo.js';
 import { resolveRotationMatrix } from '../FeatureStyleManager.js';
 import { splatCenterBounds } from '../SplatMaterial.js';
+import { getOrBuildMeshBVH } from '../MeshBVH.js';
 import type { GeoPackageEntry, PickSegment, SegmentBox } from '../../core/types.js';
 import type { SceneAnchorLike } from '../tilePlacement.js';
 import type { MeshUserData, PickResult, PickableRef } from './types.js';
@@ -68,6 +69,14 @@ export class PickService {
   private readonly _freePickIds: number[] = [];
   /** 空闲 id 去重集合：重复 release 会让两个网格拿到同一个 id（拾取结果串到别的网格上） */
   private readonly _freePickIdSet = new Set<number>();
+  /** 复用射线求交 scratch 对象，避免每次 pick / raycastDistance 重复分配 */
+  private readonly _rcScratch = new THREE.Raycaster();
+  private readonly _invMatScratch = new THREE.Matrix4();
+  private readonly _localRayScratch = new THREE.Ray();
+  private readonly _worldSphereScratch = new THREE.Sphere();
+  private readonly _vecScratchA = new THREE.Vector3();
+  private readonly _vecScratchB = new THREE.Vector3();
+  private readonly _vecScratchC = new THREE.Vector3();
 
   constructor(private readonly host: PickHost) {}
 
@@ -178,9 +187,55 @@ export class PickService {
     return new THREE.Ray(near, dir);
   }
 
+  /** 尝试对普通单材质网格走三角面 BVH 快速求交；不满足条件返回 undefined 让调用方回退原生 Raycaster */
+  private _raycastMeshBVH(
+    mesh: THREE.Mesh,
+    ray: THREE.Ray,
+    maxDist: number
+  ): { distance: number; point: THREE.Vector3 } | null | undefined {
+    if ((mesh as THREE.InstancedMesh).isInstancedMesh) return undefined;
+    if ((mesh.userData as MeshUserData).isGaussianSplat) return undefined;
+    const mat = mesh.material;
+    if (!mat || Array.isArray(mat)) return undefined;
+    const bvh = getOrBuildMeshBVH(mesh.geometry);
+    if (!bvh) return undefined;
+
+    this._invMatScratch.copy(mesh.matrixWorld).invert();
+    this._localRayScratch.copy(ray).applyMatrix4(this._invMatScratch);
+
+    let maxLocalT = Infinity;
+    if (Number.isFinite(maxDist)) {
+      this._vecScratchA.copy(ray.origin).addScaledVector(ray.direction, maxDist).applyMatrix4(this._invMatScratch);
+      maxLocalT = this._vecScratchA.distanceTo(this._localRayScratch.origin);
+    }
+
+    const hit = bvh.raycastFirst(
+      this._localRayScratch.origin.x,
+      this._localRayScratch.origin.y,
+      this._localRayScratch.origin.z,
+      this._localRayScratch.direction.x,
+      this._localRayScratch.direction.y,
+      this._localRayScratch.direction.z,
+      maxLocalT,
+      mat.side
+    );
+    if (!hit) return null;
+
+    const pt = new THREE.Vector3(hit.x, hit.y, hit.z).applyMatrix4(mesh.matrixWorld);
+    const dist = pt.distanceTo(ray.origin);
+    if (dist > maxDist) return null;
+    return { distance: dist, point: pt };
+  }
+
   intersectMeshAtRay(mesh: THREE.Mesh, ray: THREE.Ray, instanceIndex?: number): THREE.Vector3 | null {
-    const raycaster = new THREE.Raycaster();
+    if (instanceIndex == null) {
+      const fast = this._raycastMeshBVH(mesh, ray, Infinity);
+      if (fast !== undefined) return fast ? fast.point : null;
+    }
+    const raycaster = this._rcScratch;
     raycaster.ray.copy(ray);
+    raycaster.near = 0;
+    raycaster.far = Infinity;
     const hits = raycaster.intersectObject(mesh, false);
     if (!hits.length) return null;
     if (instanceIndex != null) {
@@ -507,21 +562,82 @@ export class PickService {
     const meshes = this._visiblePickableMeshes();
     if (!meshes.length) return null;
 
-    const raycaster = new THREE.Raycaster();
-    raycaster.set(
-      new THREE.Vector3(origin[0], origin[1], origin[2]),
-      new THREE.Vector3(dir[0], dir[1], dir[2]).normalize()
-    );
+    const raycaster = this._rcScratch;
+    this._vecScratchB.set(origin[0], origin[1], origin[2]);
+    this._vecScratchC.set(dir[0], dir[1], dir[2]).normalize();
+    raycaster.set(this._vecScratchB, this._vecScratchC);
     raycaster.near = 0;
     raycaster.far = maxDistance;
+    const ray = raycaster.ray;
+    const ox = ray.origin.x, oy = ray.origin.y, oz = ray.origin.z;
+    const dx = ray.direction.x, dy = ray.direction.y, dz = ray.direction.z;
 
-    const hits = raycaster.intersectObjects(meshes, false);
-    if (!hits.length) return null;
-    const h = hits[0];
-    return {
-      distance: h.distance,
-      point: [h.point.x, h.point.y, h.point.z],
-    };
+    // 1. 世界包围球粗筛 + 计算射线进入包围球的最近距离 tEnter，过滤掉绝大多数不相关网格
+    const candidates: Array<{ mesh: THREE.Mesh; tEnter: number }> = [];
+    const worldSphere = this._worldSphereScratch;
+    for (let i = 0; i < meshes.length; i++) {
+      const mesh = meshes[i]!;
+      if ((mesh as THREE.InstancedMesh).isInstancedMesh) {
+        candidates.push({ mesh, tEnter: 0 });
+        continue;
+      }
+      const geo = mesh.geometry;
+      if (!geo) continue;
+      if (geo.boundingSphere === null) geo.computeBoundingSphere();
+      const bs = geo.boundingSphere;
+      if (!bs) continue;
+      worldSphere.copy(bs).applyMatrix4(mesh.matrixWorld);
+
+      const vx = worldSphere.center.x - ox;
+      const vy = worldSphere.center.y - oy;
+      const vz = worldSphere.center.z - oz;
+      const tca = vx * dx + vy * dy + vz * dz;
+      const r2 = worldSphere.radius * worldSphere.radius;
+      const d2 = vx * vx + vy * vy + vz * vz - tca * tca;
+      if (d2 > r2) continue;
+      const thc = Math.sqrt(r2 - d2);
+      const t1 = tca + thc;
+      if (t1 < 0) continue; // 整球在射线后方
+      const t0 = tca - thc;
+      const tEnter = t0 > 0 ? t0 : 0;
+      if (tEnter > maxDistance) continue;
+      candidates.push({ mesh, tEnter });
+    }
+
+    if (candidates.length === 0) return null;
+
+    // 2. 按进入距离由近到远排序：一旦命中并收紧 bestDist，后续 tEnter > bestDist 的网格全部早停跳过
+    if (candidates.length > 1) {
+      candidates.sort((a, b) => a.tEnter - b.tEnter);
+    }
+
+    let bestDist = maxDistance;
+    let bestPoint: [number, number, number] | null = null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i]!;
+      if (cand.tEnter > bestDist) break;
+
+      const fast = this._raycastMeshBVH(cand.mesh, ray, bestDist);
+      if (fast !== undefined) {
+        if (fast && fast.distance < bestDist) {
+          bestDist = fast.distance;
+          bestPoint = [fast.point.x, fast.point.y, fast.point.z];
+        }
+        continue;
+      }
+
+      raycaster.far = bestDist;
+      const hits = raycaster.intersectObject(cand.mesh, false);
+      if (hits.length > 0 && hits[0]!.distance < bestDist) {
+        const h = hits[0]!;
+        bestDist = h.distance;
+        bestPoint = [h.point.x, h.point.y, h.point.z];
+      }
+    }
+
+    if (!bestPoint) return null;
+    return { distance: bestDist, point: bestPoint };
   }
 
   /**
