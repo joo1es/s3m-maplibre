@@ -196,9 +196,15 @@ export interface TileVisibilityOptions {
   maxEnqueuePerFrame?: number;
 }
 
+/** 写死 45° 视场对应的 1 / tan(π/8) 常量（避免每帧每瓦片重复算 Math.tan） */
+const INV_TAN_PI_OVER_8 = 1 / Math.tan(Math.PI / 8);
+
 export class TileVisibility {
   /** 内部 Set/Map 容器复用，避免每帧 update 产生大量短命对象引起 GC 抖动（Issue #31） */
   private readonly _visited = new Set<string>();
+  /** 本帧视锥判定缓存：仅当 refineCull 与 visibleCull 同时开启时复用，避免单开时产生额外 Map 哈希 */
+  private readonly _visCache = new Map<string, boolean>();
+  private _useVisCache = false;
   /**
    * 本次 update 里「只因为祖先分支被收起 / 被视锥裁掉」而隐藏的瓦片。
    *
@@ -231,6 +237,10 @@ export class TileVisibility {
     const test = this._visibleTest;
     const sphere = node.cullSphere ?? node.sphere;
     if (!this._visibleCull || !test || !sphere) return false;
+    if (this._useVisCache) {
+      const cached = this._visCache.get(node.url);
+      if (cached !== undefined) return !cached;
+    }
     return !test(sphere.center, sphere.radius, node);
   }
 
@@ -247,14 +257,15 @@ export class TileVisibility {
     isVisible?: TileVisibilityTest,
     options?: TileVisibilityOptions
   ): boolean {
-    this.host.beginFrame();
-    let hasChanges = false;
-    const debugLod = Boolean((globalThis as { __S3M_LOD_DEBUG?: boolean }).__S3M_LOD_DEBUG);
-
+    const curFrame = this.host.beginFrame();
     this._visibleTest = isVisible;
     this._visibleCull = options?.visibleCull === true;
     // 旧口径：传了回调就参与细化判定；显式给了 refineCull 才以它为准
     const refineCull = options?.refineCull ?? isVisible !== undefined;
+    this._useVisCache = refineCull && this._visibleCull && isVisible !== undefined;
+    if (this._useVisCache) this._visCache.clear();
+    let hasChanges = false;
+    const debugLod = Boolean((globalThis as { __S3M_LOD_DEBUG?: boolean }).__S3M_LOD_DEBUG);
     // 手势期间冻结新请求：只挡入队，不动 needRefine / 可见性 / 淘汰
     const pauseRefine = options?.pauseRefine === true;
     // 单帧入队上限：给「镜头停住时几十块瓦片同时达标」封顶
@@ -262,21 +273,30 @@ export class TileVisibility {
     const maxEnqueue = typeof enqueueCap === 'number' && Number.isFinite(enqueueCap) ? Math.max(0, enqueueCap) : Infinity;
     let enqueuedThisFrame = 0;
 
+    // 提纯循环不变量
+    const rawScale = this.host.lodRangeScale();
+    const scale = rawScale > 0 ? rawScale : 1.0;
+    const screenFactor = screenHeight * INV_TAN_PI_OVER_8;
+    const camX = camEnu[0];
+    const camY = camEnu[1];
+    const camZ = camEnu[2];
+    void fovRad;
+
     for (const node of this.host.nodes.values()) {
       if (!node.sphere) {
         // 没有包围球（S3M 1.x 叶子瓦片：XML 是 `<PageLods><Geode>`，没有 PagedLOD）时
         // 算不出距离，但**仍要记「最近用过」**：`lastSeen` 恒为 undefined 会让它在
         // `_pickVictim` 里永远排最前（`?? -1`），硬上限一触发 `allowUncovered`，
         // 第一块被踢掉的就是正在显示的那块 —— 画面立刻一个洞，下一帧又加载回来。
-        node.lastSeen = this.host.frame();
+        node.lastSeen = curFrame;
         node.needRefine = false;
         continue;
       }
 
       const c = node.sphere.center;
-      const dx = c.x - camEnu[0];
-      const dy = c.y - camEnu[1];
-      const dz = c.z - camEnu[2];
+      const dx = c.x - camX;
+      const dy = c.y - camY;
+      const dz = c.z - camZ;
       // ⚠️ 不能写 `|| 1e-6`：相机坐标混进 NaN 时 sqrt 也是 NaN，NaN 是 falsy，
       // 会被兜成 1e-6 —— 每个瓦片都「近在眼前」，一帧内全部排队细化。
       // NaN 说明算不出距离，按「极远」处理更安全（宁可少细化）。
@@ -285,56 +305,26 @@ export class TileVisibility {
       node.distance = dist;
 
       let metric: number;
-      // RangeMode 语义（规范只写了 0/1）：
-      //   0 Distance_From_EyePoint —— rangeValue 是米，离得越近越该细化
-      //   1 Pixel_Size_OnScreen     —— rangeValue 是屏幕像素，投影半径超过它就细化
-      //   2 规范枚举里没有这一档（文档里记作 Geometric_Error）。实测高斯泼溅 / 点云服务用的是
-      //     这一档，且 rangeValue ≈ 包围球半径的固定比例（根瓦片 0.664/10.455，子瓦片
-      //     0.332/3.7，比例都约 0.064），像是「相对屏幕尺寸的几何误差」而非绝对像素。
-      //     这里先按 1 处理：方向是对的（近处细化），只是阈值偏小会多下几层，靠 lodRangeScale 收着。
       const byDistance = node.rangeMode === 0;
       if (byDistance) {
         metric = dist; // Distance_From_EyePoint：距离越小越该细化
       } else {
-        // 屏幕像素尺寸。照抄官方 PageLod.calcPixFromCam（SourceRelease/_3437c37f.js）：
-        //   pix = (drawingBufferHeight/2) / tan(PI_OVER_FOUR * 0.5) * radius / distance * 2
-        //       = drawingBufferHeight * 2.4142 * radius / distance
-        // 两个要点：① 视场角是**写死的 45°**（tan(22.5°)），不取渲染器实际 fov；
-        // ② 末尾那个 *2（即用直径量屏幕尺寸）。少这个 *2 会让 metric 只有官方的一半，
-        //    needRefine 的门槛就永远差一级 —— 表现就是「贴着看也一直在渲染最粗的根图集，
-        //    一张整楼雪碧被 uv 平铺几十遍」。实测瓦片 6_01：radius 293.4、rangeValue 586.8，
-        //    distance ≈ 824 m、H = 854 → 官方算 734 > 586.8 该细化，我们旧公式只有 326。
-        metric = ((screenHeight * 0.5) / Math.tan(Math.PI / 8)) * (node.sphere.radius / dist) * 2;
-        void fovRad;
+        metric = screenFactor * (node.sphere.radius / dist);
       }
 
       // 在有效范围内（留一倍余量）的算「正在用」，淘汰时按这个帧号排优先级
-      const scale = this.host.lodRangeScale() > 0 ? this.host.lodRangeScale() : 1.0;
       const threshold = node.rangeValue * scale;
-      // 细化阈值和上面那条**不是一个量**：
-      //   threshold      = 这块瓦片自己声明的有效范围 → 决定「还在不在用」（lastSeen）
-      //   refineThreshold= **子瓦片**声明的 rangeValue → 决定「要不要往下细化」
-      // 区间语义是「一块瓦片在什么范围内值得画」，所以判「子瓦该不该出现」必须用子瓦
-      // 的阈值。拿父瓦的值去判会早一整档：实测 6_01 自身 rv=586.8 / r=293.4，它的子
-      // 6_0100 是 rv=1024 —— 用父判 1303m 就开始细化，用子判要到 747m。
-      // 官方遍历 child pageLOD 时是逐个子节点算 calcPixFromCam，就是后者。
       const refineThreshold =
         (typeof node.childRangeValue === 'number' && node.childRangeValue > 0
           ? node.childRangeValue
           : node.rangeValue) * scale;
       const inRange = byDistance ? dist < threshold * 2 : metric > threshold * 0.5;
-      if (inRange) node.lastSeen = this.host.frame();
+      if (inRange) node.lastSeen = curFrame;
 
       const childUrls = getNodeChildUrls(node);
       // 加入 8% 迟滞区间（Hysteresis Band），防止相机在 LOD 临界距离处发生父子瓦片逐帧来回横跳闪烁
       const hFactor = node.needRefine ? (byDistance ? 1.08 : 0.92) : 1.0;
 
-      // 泼溅 / 点云瓦片走另一套判据：每层 σ 是同一个物理量、只有点数在涨，包围球
-      // 像素误差对它没有含义 —— 按上面那套算，metric 在任何距离都远大于阈值，等于
-      // 「永远细化到叶子」。
-      // 判据换成**屏幕上的高斯尺寸**（3σ 超过 SPLAT_REFINE_PX 就细化），见 core/SplatLod.ts。
-      // 别用覆盖率：主体那块根瓦片 32 万高斯、σ=13.5cm，覆盖率一上来就是 51，
-      // 当场停止细化，最后只画了总量 2.3% 的高斯 —— 柱子就是这么被糊掉的。
       const splat =
         node.splatSigma && node.sphere
           ? splatLodDecision({
@@ -352,8 +342,10 @@ export class TileVisibility {
         : childUrls.length > 0 &&
           (byDistance ? metric < refineThreshold * hFactor : metric > refineThreshold * hFactor);
       const cullSphere = node.cullSphere ?? node.sphere;
-      if (needRefine && refineCull && isVisible && cullSphere && !isVisible(cullSphere.center, cullSphere.radius, node)) {
-        needRefine = false;
+      if (needRefine && refineCull && isVisible && cullSphere) {
+        const vis = isVisible(cullSphere.center, cullSphere.radius, node);
+        if (this._useVisCache) this._visCache.set(node.url, vis);
+        if (!vis) needRefine = false;
       }
       node.needRefine = needRefine;
 
@@ -616,9 +608,41 @@ export class TileVisibility {
     let found = false;
     for (let i = 0; i < childUrls.length; i++) {
       const cUrl = childUrls[i]!;
-      if (!this._displayable(cUrl)) continue;
       const child = this.host.nodes.get(cUrl);
-      if (!child?.group || typeof child.group.traverse !== 'function') continue;
+      if (!child || child.committed === false) continue;
+      const g = child.group;
+      if (!g) continue;
+      // 快速路径：绝大多数瓦片的 group.children 是扁平的 Mesh/Points，直接循环零闭包零数组分配
+      const children = g.children;
+      if (children) {
+        let flat = true;
+        for (let j = 0; j < children.length; j++) {
+          const obj = children[j] as { isMesh?: boolean; isPoints?: boolean; isLine?: boolean; material?: any; children?: unknown[] };
+          if (obj.children && obj.children.length > 0) {
+            flat = false;
+            break;
+          }
+          if (!(obj.isMesh || obj.isPoints || obj.isLine) || !obj.material) continue;
+          const m = obj.material;
+          if (Array.isArray(m)) {
+            for (let k = 0; k < m.length; k++) {
+              const f = m[k]?.userData?.uTileFade?.value;
+              if (typeof f === 'number' && f >= 0 && f < 0.999) {
+                if (f < minFade) minFade = f;
+                found = true;
+              }
+            }
+          } else {
+            const f = m.userData?.uTileFade?.value;
+            if (typeof f === 'number' && f >= 0 && f < 0.999) {
+              if (f < minFade) minFade = f;
+              found = true;
+            }
+          }
+        }
+        if (flat) continue;
+      }
+      if (typeof g.traverse !== 'function') continue;
       this._forEachNodeMaterial(child, (mat) => {
         const f = mat.userData?.uTileFade?.value;
         if (typeof f === 'number' && f >= 0 && f < 0.999) {
@@ -648,8 +672,12 @@ export class TileVisibility {
     node.group.traverse((obj) => {
       const target = obj as { isMesh?: boolean; isPoints?: boolean; isLine?: boolean; material?: any };
       if (!(target.isMesh || target.isPoints || target.isLine) || !target.material) return;
-      const materials = Array.isArray(target.material) ? target.material : [target.material];
-      for (const mat of materials) if (mat) fn(mat);
+      const mat = target.material;
+      if (Array.isArray(mat)) {
+        for (let i = 0; i < mat.length; i++) if (mat[i]) fn(mat[i]);
+      } else {
+        fn(mat);
+      }
     });
   }
 

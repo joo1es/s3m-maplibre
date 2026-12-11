@@ -164,6 +164,12 @@ export interface GeoAdapter {
     lat: number,
     altitude?: number
   ): WorldCoordinateResult;
+  /** 可选轻量版：仅求归一化世界坐标 {x, y}，跳过各向异性尺度差分（供每帧相机 ENU 反算用） */
+  worldPointFromLngLat?(
+    lng: number,
+    lat: number,
+    altitude?: number
+  ): { x: number; y: number };
   /** 归一化世界坐标 → 经纬度 [lng, lat] */
   lngLatFromWorld(x: number, y: number): [number, number];
 }

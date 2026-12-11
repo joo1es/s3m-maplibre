@@ -95,8 +95,12 @@ export class PickService {
   }
 
   /** 先按单体顶点区间测盒，测不出时退回几何整体包围盒 */
-  private _measureOrGeoBox(geometry: THREE.BufferGeometry | undefined, segments: PickSegment[]): SegmentBox | null {
-    const box = measureSegments(geometry, segments);
+  private _measureOrGeoBox(
+    geometry: THREE.BufferGeometry | undefined,
+    segments: PickSegment[],
+    countTriangles = true
+  ): SegmentBox | null {
+    const box = measureSegments(geometry, segments, countTriangles);
     if (box || !geometry) return box;
     if (!geometry.boundingBox) geometry.computeBoundingBox();
     const bb = geometry.boundingBox;
@@ -616,8 +620,39 @@ export class PickService {
     let maxLat = -Infinity;
     let found = false;
 
-    for (const ref of this.pickables.values()) {
-      const mesh = ref.mesh;
+    // 优先走 O(1) 的 smidMeshes 倒排索引；仅在未建索引（如单测直写 pickables）或负 smid 时回退全表扫描
+    let candidates: Iterable<THREE.Mesh>;
+    if (this.host.smidMeshes.size > 0 && Number.isFinite(smid) && smid >= 0) {
+      const indexed = this.host.smidMeshes.get(smid);
+      if (!indexed || indexed.size === 0) return null;
+      candidates = indexed;
+    } else {
+      const list: THREE.Mesh[] = [];
+      for (const ref of this.pickables.values()) list.push(ref.mesh);
+      candidates = list;
+    }
+
+    const off = smid != null ? this.host.featureStyleManager.getFeatureEffectiveOffset(smid) : {};
+    const trans = off.translation;
+    const elev = off.elevation;
+    const rot = this._resolveRotation(off);
+
+    // GPU 路径：位移发生在顶点着色器里，包围盒要按同一套公式在 CPU 复算，
+    // 否则「运动中的车」的包围盒会停在路径原点（相机 fitBounds / 属性过滤都会错）。
+    const gpuPose = smid != null ? this.host.gpuPathPoseAt(smid) : null;
+    let headM3: THREE.Matrix3 | null = null;
+    if (gpuPose && gpuPose.yaw !== 0) {
+      const c = Math.cos(gpuPose.yaw);
+      const s = Math.sin(gpuPose.yaw);
+      // 与着色器的 mat3( c, s, 0, -s, c, 0, 0, 0, 1 ) 等价：GLSL 是列优先，
+      // three 的 Matrix3.set 是行优先，所以这里写成 (c, -s; s, c) 才是同一个矩阵。
+      headM3 = new THREE.Matrix3().set(c, -s, 0, s, c, 0, 0, 0, 1);
+    }
+
+    const corner = new THREE.Vector3();
+    const zeroPiv = new THREE.Vector3(0, 0, 0);
+
+    for (const mesh of candidates) {
       const ud = mesh.userData as MeshUserData;
       const geoRef = ud.geoRef;
       const pickInfo = geoRef?.pickInfo;
@@ -625,69 +660,58 @@ export class PickService {
 
       let box: SegmentBox | null = null;
       if ((mesh as THREE.InstancedMesh).isInstancedMesh) {
-        let lookup = ud.instanceLookup as Map<number, InstanceFeature> | undefined;
-        if (!lookup) {
-          lookup = buildInstanceLookup(pickInfo);
-          ud.instanceLookup = lookup;
-        }
-        for (const [instIdx, feat] of lookup) {
-          if (feat.smid === smid) {
-            box = this.instanceBox(mesh, instIdx);
-            break;
+        const infoMap = pickInfo as Record<string | number, { instanceIds?: number[] } | undefined>;
+        const entry = infoMap[smid] ?? infoMap[String(smid)];
+        if (entry?.instanceIds?.length) {
+          box = this.instanceBox(mesh, entry.instanceIds[0]!);
+        } else {
+          let lookup = ud.instanceLookup as Map<number, InstanceFeature> | undefined;
+          if (!lookup) {
+            lookup = buildInstanceLookup(pickInfo);
+            ud.instanceLookup = lookup;
+          }
+          for (const [instIdx, feat] of lookup) {
+            if (feat.smid === smid) {
+              box = this.instanceBox(mesh, instIdx);
+              break;
+            }
           }
         }
       } else {
-        const infoMap = pickInfo as Record<string | number, unknown>;
+        const infoMap = pickInfo as Record<string | number, { segments?: PickSegment[]; batchId?: number; instanceBatchId?: number } | undefined>;
         const entry = infoMap[smid] ?? infoMap[String(smid)];
         if (entry) {
-          const bId = pickEntryId(entry);
-          const resolved = resolveFeature(geoRef, bId);
-          box = this._measureOrGeoBox(mesh.geometry, resolved.segments);
+          const segs = entry.segments ?? resolveFeature(geoRef, pickEntryId(entry)).segments;
+          // 仅需包围盒，不需要三角面数：跳过 Uint8Array 分配与全量索引扫描
+          box = this._measureOrGeoBox(mesh.geometry, segs, false);
         }
       }
 
       if (box) {
         found = true;
-        const corners = [
-          new THREE.Vector3(box.minX, box.minY, box.minZ),
-          new THREE.Vector3(box.maxX, box.minY, box.minZ),
-          new THREE.Vector3(box.minX, box.maxY, box.minZ),
-          new THREE.Vector3(box.maxX, box.maxY, box.minZ),
-          new THREE.Vector3(box.minX, box.minY, box.maxZ),
-          new THREE.Vector3(box.maxX, box.minY, box.maxZ),
-          new THREE.Vector3(box.minX, box.maxY, box.maxZ),
-          new THREE.Vector3(box.maxX, box.maxY, box.maxZ),
-        ];
-
-        const off = smid != null ? this.host.featureStyleManager.getFeatureEffectiveOffset(smid) : {};
-        const trans = off.translation;
-        const elev = off.elevation;
-        const rot = this._resolveRotation(off);
-
-        // GPU 路径：位移发生在顶点着色器里，包围盒要按同一套公式在 CPU 复算，
-        // 否则「运动中的车」的包围盒会停在路径原点（相机 fitBounds / 属性过滤都会错）。
-        const gpuPose = smid != null ? this.host.gpuPathPoseAt(smid) : null;
-        let headM3: THREE.Matrix3 | null = null;
-        if (gpuPose && gpuPose.yaw !== 0) {
-          const c = Math.cos(gpuPose.yaw);
-          const s = Math.sin(gpuPose.yaw);
-          // 与着色器的 mat3( c, s, 0, -s, c, 0, 0, 0, 1 ) 等价：GLSL 是列优先，
-          // three 的 Matrix3.set 是行优先，所以这里写成 (c, -s; s, c) 才是同一个矩阵。
-          headM3 = new THREE.Matrix3().set(c, -s, 0, s, c, 0, 0, 0, 1);
-        }
-
-        for (const c of corners) {
-          if (rot) c.sub(rot.piv).applyMatrix3(rot.m3).add(rot.piv);
-          if (headM3) {
-            const piv = rot?.piv ?? new THREE.Vector3(0, 0, 0);
-            c.sub(piv).applyMatrix3(headM3).add(piv);
+        const headPiv = rot?.piv ?? zeroPiv;
+        for (let i = 0; i < 8; i++) {
+          corner.set(
+            i & 1 ? box.maxX : box.minX,
+            i & 2 ? box.maxY : box.minY,
+            i & 4 ? box.maxZ : box.minZ
+          );
+          if (rot) corner.sub(rot.piv).applyMatrix3(rot.m3).add(rot.piv);
+          if (headM3) corner.sub(headPiv).applyMatrix3(headM3).add(headPiv);
+          if (trans) {
+            corner.x += trans[0];
+            corner.y += trans[1];
+            corner.z += trans[2];
           }
-          if (trans) c.add(new THREE.Vector3(trans[0], trans[1], trans[2]));
-          if (elev) c.z += elev;
-          if (gpuPose) c.add(new THREE.Vector3(gpuPose.pos[0], gpuPose.pos[1], gpuPose.pos[2]));
+          if (elev) corner.z += elev;
+          if (gpuPose) {
+            corner.x += gpuPose.pos[0];
+            corner.y += gpuPose.pos[1];
+            corner.z += gpuPose.pos[2];
+          }
 
-          c.applyMatrix4(mesh.matrixWorld);
-          const [lng, lat] = this._enuToLngLat(c.x, c.y);
+          corner.applyMatrix4(mesh.matrixWorld);
+          const [lng, lat] = this._enuToLngLat(corner.x, corner.y);
           if (lng < minLng) minLng = lng;
           if (lng > maxLng) maxLng = lng;
           if (lat < minLat) minLat = lat;

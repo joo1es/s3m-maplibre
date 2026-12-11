@@ -67,8 +67,13 @@ export function resolveFeature(
 
 /**
  * 统计单体顶点区间包围盒 + 该单体自身的三角面数。
+ * @param countTriangles 为 false 时跳过全量索引扫描（仅需包围盒时省去 Uint8Array 分配与 O(T) 遍历）
  */
-export function measureSegments(geometry: BufferGeometry | undefined, segments: PickSegment[]): SegmentBox | null {
+export function measureSegments(
+  geometry: BufferGeometry | undefined,
+  segments: PickSegment[],
+  countTriangles = true
+): SegmentBox | null {
   const pos = geometry?.getAttribute('position');
   if (!pos || !segments.length) return null;
 
@@ -80,23 +85,47 @@ export function measureSegments(geometry: BufferGeometry | undefined, segments: 
   let maxZ = -Infinity;
   let count = 0;
 
-  for (const seg of segments) {
+  const isDirect = !(pos as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && pos.itemSize >= 3;
+  const posArr = isDirect ? (pos.array as ArrayLike<number>) : null;
+  const stride = pos.itemSize;
+
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s]!;
     const end = Math.min(seg.vertexOffset + seg.vertexCount, pos.count);
-    for (let i = seg.vertexOffset; i < end; i++) {
-      const x = pos.getX(i);
-      const y = pos.getY(i);
-      const z = pos.getZ(i);
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-      if (z < minZ) minZ = z;
-      if (z > maxZ) maxZ = z;
-      count++;
+    if (posArr) {
+      for (let i = seg.vertexOffset; i < end; i++) {
+        const o = i * stride;
+        const x = posArr[o]!;
+        const y = posArr[o + 1]!;
+        const z = posArr[o + 2]!;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+        count++;
+      }
+    } else {
+      for (let i = seg.vertexOffset; i < end; i++) {
+        const x = pos.getX(i);
+        const y = pos.getY(i);
+        const z = pos.getZ(i);
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+        count++;
+      }
     }
   }
 
   if (!count) return null;
+  if (!countTriangles) {
+    return { minX, minY, minZ, maxX, maxY, maxZ, count, triangles: 0 };
+  }
 
   // 单体三角面数：索引三元组的三个顶点都落在本单体区间内才算，
   // 直接用整个网格的 index.count 会把整片街区都算进去。
@@ -104,7 +133,8 @@ export function measureSegments(geometry: BufferGeometry | undefined, segments: 
   const index = geometry!.index;
   if (index) {
     const mask = new Uint8Array(pos.count);
-    for (const seg of segments) {
+    for (let s = 0; s < segments.length; s++) {
+      const seg = segments[s]!;
       const end = Math.min(seg.vertexOffset + seg.vertexCount, pos.count);
       mask.fill(1, seg.vertexOffset, end);
     }
@@ -116,7 +146,8 @@ export function measureSegments(geometry: BufferGeometry | undefined, segments: 
     // 非索引几何：每 3 个顶点就是一个三角面。旧实现在这里恒返回 0，
     // 而 `buildAttributes` 的 `box.triangles ?? triangles` 对 0 不会回退 ——
     // 调用方传进来的兜底值被这个 0 盖掉，UI 上永远显示「0 个三角面」。
-    for (const seg of segments) {
+    for (let s = 0; s < segments.length; s++) {
+      const seg = segments[s]!;
       const end = Math.min(seg.vertexOffset + seg.vertexCount, pos.count);
       triangles += Math.floor(Math.max(0, end - seg.vertexOffset) / 3);
     }

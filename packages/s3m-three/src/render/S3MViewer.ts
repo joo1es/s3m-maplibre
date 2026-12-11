@@ -2854,7 +2854,7 @@ export class S3MViewer {
       // 有动态覆盖物就必须继续驱动：它的 update 钩子还等着下一帧。
       // 静态覆盖物不参与，否则挂着 200 个 glb 地图就永远不空闲
       this.overlay.hasAnimated ||
-      this.stats.loading > 0 ||
+      this._hasLoadingTiles() ||
       // `stats.loading` 只涵盖「正在飞的请求」。退避重试中的瓦片两边都不在，
       // 而 `update()` 要等下一帧才会把它们重新入队 —— 宿主若按需渲染（Mapbox），
       // 这里返回 false 就再没有下一帧，调度永久停在根级粗模。
@@ -2900,6 +2900,14 @@ export class S3MViewer {
       total += entry.tileset?.pendingWork ?? 0;
     }
     return total;
+  }
+
+  /** 轻量检查是否有在途瓦片加载（避免每帧通过 `this.stats` getter 构造完整统计对象） */
+  private _hasLoadingTiles(): boolean {
+    for (const entry of this.datasets.values()) {
+      if ((entry.tileset?.stats?.loading ?? 0) > 0) return true;
+    }
+    return false;
   }
 
   get stats(): Stats {    const total: Stats = {
