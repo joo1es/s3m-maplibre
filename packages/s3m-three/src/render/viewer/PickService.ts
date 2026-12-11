@@ -147,9 +147,9 @@ export class PickService {
   }
 
   releasePickId(id: number): void {
-    // 重复释放 / 释放仍在用的 id 都会让两个网格共用一个 pickId：
-    // 拾取结果里的 objectId 就会指到别的网格上。两种情况都直接忽略。
-    if (!Number.isInteger(id) || id < 0) return;
+    // 重复释放 / 释放仍在用或越界/未分配的 id 都会让两个网格共用一个 pickId 或编码溢出：
+    // 拾取结果里的 objectId 就会指到别的网格上。全部直接忽略。
+    if (!Number.isInteger(id) || id < 0 || id >= this._pickSeq || id > MAX_PICK_ID) return;
     if (this.pickables.has(id)) return;
     if (this._freePickIdSet.has(id)) return;
     this._freePickIdSet.add(id);
@@ -827,6 +827,7 @@ export class PickService {
           }
 
           corner.applyMatrix4(mesh.matrixWorld);
+          this.host.toCanonicalScene(corner, mesh);
           const [lng, lat] = this._enuToLngLat(corner.x, corner.y);
           if (lng < minLng) minLng = lng;
           if (lng > maxLng) maxLng = lng;

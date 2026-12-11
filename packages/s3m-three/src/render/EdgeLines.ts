@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import {
   GLSL_BATCH_PATH_UNIFORMS,
   GLSL_SAMPLE_BATCH,
+  GLSL_BATCH_ROW_SAMPLERS,
   glslBatchPathTransform,
   createBatchPathUniforms,
 } from './StyleMaterial.js';
@@ -112,6 +113,7 @@ const VERT = /* glsl */ `
   uniform vec3 uTranslation;
   ${GLSL_BATCH_PATH_UNIFORMS}
   ${GLSL_SAMPLE_BATCH}
+  ${GLSL_BATCH_ROW_SAMPLERS}
 
   void main() {
     // 外推画法：整段沿「边法线」挪出去 uOffset 米，必须在旋转 / 拔高之前做
@@ -123,6 +125,7 @@ const VERT = /* glsl */ `
     vec3 s3mPivot = vec3( 0.0 );
     ${glslBatchPathTransform({
       batchVar: 'aBatchId',
+      row0Fn: 's3mSampleBatchRow0',
       onHidden: 'gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 ); return;',
       headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
     })}

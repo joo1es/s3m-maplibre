@@ -9,7 +9,7 @@
 import { planDegradations } from '../core/degradations.js';
 import type { UnsupportedPolicy } from '../core/degradations.js';
 import { authFetch, type AuthenticateFn } from '../core/AuthFetch.js';
-import { unpackBlockTextures } from '../core/S3MBlockParser.js';
+import { rebuildBlockTextureState, unpackBlockTextures } from '../core/S3MBlockParser.js';
 import type { S3MBlockAtlasImage, S3MBlockGroupSet, S3MBlockTile } from '../core/S3MBlockParser.js';
 import type { Anchor, ParsedTile, Stats, StyleUniforms } from '../core/types.js';
 import type { TileGeometryData } from '../core/TileGeometry.js';
@@ -122,7 +122,9 @@ function rootVolumeOf(
       const radius = 0.5 * Math.hypot(sx, sy, sz);
       if (Number.isFinite(radius) && radius > 0) {
         const c = bb.center;
-        return { center: { x: c.x, y: c.y, z: c.z }, radius };
+        if (Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) {
+          return { center: { x: c.x, y: c.y, z: c.z }, radius };
+        }
       }
     }
   }
@@ -130,7 +132,9 @@ function rootVolumeOf(
   const bs = e.boundingSphere ?? e.boundingBox;
   if (bs?.center && typeof bs.radius === 'number' && Number.isFinite(bs.radius) && bs.radius > 0) {
     const c = bs.center;
-    return { center: { x: c.x, y: c.y, z: c.z }, radius: bs.radius };
+    if (Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) {
+      return { center: { x: c.x, y: c.y, z: c.z }, radius: bs.radius };
+    }
   }
   return null;
 }
@@ -295,6 +299,8 @@ export class S3MTileset {
   private readonly _retryAt = new Map<string, number>();
   /** 子瓦片 URL → 父瓦片 URL，用于淘汰后补洞 */
   private readonly _parentOf = new Map<string, string>();
+  /** 非根瓦片 URL → 所属根瓦片 URL，用于避免已细分根被淘汰后在子瓦仍驻留时无限重下 */
+  private readonly _rootOf = new Map<string, string>();
   private _frame = 0;
   /** 格式类永久错误只向上报一次，避免整棵瓦片树刷同样的日志 */
   private _permanentReported = false;
@@ -426,6 +432,7 @@ export class S3MTileset {
       textureCache: this.textureCache,
       stats: this.stats,
       parentOf: this._parentOf,
+      fallbackNodes: this.fallbackNodes,
       onTileRemoved: (node) => {
         // 淘汰还在提交闸门里排队的节点时同步摘除，避免死节点连同 DataTexture 缓冲滞留在 _heldCommits
         const heldIdx = self._heldCommits.indexOf(node);
@@ -477,8 +484,10 @@ export class S3MTileset {
   async init(): Promise<this> {
     this.configUrl = toAbsolute(this.configUrl);
     const res = await authFetch(this.configUrl, this.authenticate, 'config');
+    if (this._disposed) return this;
     if (!res.ok) throw new Error(`配置读取失败 ${res.status} ${this.configUrl}`);
     const text = await res.text();
+    if (this._disposed) return this;
     const parsed = parseConfigText(text);
     this._spatialRef = readSpatialReference(parsed);
 
@@ -548,7 +557,10 @@ export class S3MTileset {
 
     // 水面特效要在首棵树落地**之前**就位：材质是在 build 里一次性建好的，
     // 晚到一步，最先加载的那批瓦片就永远是旧的常量色。
-    if (this._loadWaterEffect) await this._initWaterEffect();
+    if (this._loadWaterEffect) {
+      await this._initWaterEffect();
+      if (this._disposed) return this;
+    }
 
     // S3M 1.x（SuperMapCache，.s3m）容器：早点说清楚，别等几十块瓦片全失败才看出来。
     // 位置与范围是按配置反算出来的，所以视角会正确落到模型上，只是这种容器还没接解码。
@@ -625,7 +637,11 @@ export class S3MTileset {
   private _enqueue(url: string | null, parentUrl?: string): boolean {
     if (!url) return false;
     if (this._disposed) return false;
-    if (parentUrl) this._parentOf.set(url, parentUrl);
+    if (parentUrl) {
+      this._parentOf.set(url, parentUrl);
+      const rootUrl = this._rootUrlSet.has(parentUrl) ? parentUrl : this._rootOf.get(parentUrl);
+      if (rootUrl) this._rootOf.set(url, rootUrl);
+    }
     if (this.nodes.has(url) || this.pending.has(url) || this.failed.has(url)) return false;
     if (this._queueSet.has(url)) return false;
     // 失败退避期间不重入队，等 update() 下一轮再来
@@ -953,6 +969,13 @@ export class S3MTileset {
         if (this.atlasLod) {
           await this._fillExternalAtlases(tile, baseUrl);
           if (this._disposed) return;
+        } else {
+          // 从 _groupCache 重载时上一轮 build 后已 unpackBlockTextures 清空 tile.textures，需重建
+          const blockTile = tile as S3MBlockTile;
+          const tp = blockTile.texturePackage;
+          if (tp && Object.keys(blockTile.textures ?? {}).length === 0 && Object.values(tp).some((t) => !!t.data)) {
+            rebuildBlockTextureState(blockTile);
+          }
         }
         // 块图集解码 + 拼装是主线程最大的单笔开销（实测整场 2.7s），让一次再继续
         await this._slicer.breathe();
@@ -989,6 +1012,8 @@ export class S3MTileset {
       if (this._disposed) {
         // 销毁之后建出来的东西没人接手：自己释放掉，别留成显存垃圾
         disposeSubtree(group);
+        for (const tex of this.textureCache.values()) tex.dispose?.();
+        this.textureCache.clear();
         return;
       }
       const texKeys = (buildRes as any).textureKeys ?? (group.userData?.textureKeys as string[] | undefined) ?? Object.keys(tile.textures ?? {});
@@ -1066,6 +1091,7 @@ export class S3MTileset {
 
       this._commitOrHold(node);
     } catch (e) {
+      if (this._disposed) return;
       // 格式层面的永久错误（例如 S3M 1.x 容器）重试一万次也不会变好，
       // 直接判失败，免得反复重下一整块瓦片还拖慢首屏
       const permanent = (e as { permanent?: boolean } | null)?.permanent === true;
@@ -1133,6 +1159,15 @@ export class S3MTileset {
       this._pumpRoots(isVisible);
     }
     const changed = this._visibility.update(camEnu, fovRad, screenHeight, isVisible, options);
+    // 清理已过退避期且本帧未被可见性调度重新入队的废弃重试记录，避免 pendingWork 永久 > 0 导致 waitForIdle 挂起
+    if (this._retryAt.size > 0) {
+      const now = performance.now();
+      for (const [u, retryAt] of this._retryAt) {
+        if (now >= retryAt && !this.pending.has(u) && !this._queueSet.has(u)) {
+          this._retryAt.delete(u);
+        }
+      }
+    }
     // ★ 回收必须放在可见性判定**之后**。
     //
     // 放在前面（也就是 `_pumpRoots` 里）会先按「距离够了」把子瓦卸掉，紧接着同一帧的
@@ -1172,9 +1207,22 @@ export class S3MTileset {
   private _pumpRoots(isVisible?: TileVisibilityTest): void {
     if (this._rootCandidates.length === 0) return;
     const keep: RootCandidate[] = [];
+    let activeRoots: Set<string> | null = null;
+    if (this._rootOf.size > 0 && this.nodes.size > 0) {
+      activeRoots = new Set<string>();
+      for (const nodeUrl of this.nodes.keys()) {
+        const r = this._rootOf.get(nodeUrl);
+        if (r) activeRoots.add(r);
+      }
+    }
 
     for (let i = 0; i < this._rootCandidates.length; i++) {
       const c = this._rootCandidates[i]!;
+      // 该根的后代仍在 nodes 中驻留时，不要重新下载根瓦片，避免与预算淘汰形成无限抖动
+      if (activeRoots?.has(c.url)) {
+        keep.push(c);
+        continue;
+      }
       // 视锥外的留到池里：转身之前不请求，这是唯一该省的部分
       if (isVisible && !isVisible(c.center, c.radius)) {
         keep.push(c);
@@ -1267,7 +1315,18 @@ export class S3MTileset {
       }
     }
 
-    for (let i = 0; i < victims.length; i++) this._evictTileNode(victims[i]!);
+    // 只有当被回收节点下存在「不进 victims 的存活子瓦（例如仍在显示）」时才走 evictAndRelink 改挂祖先；
+    // 整棵远端子树一并回收时直接走 _evictTileNode，完整保留根/祖先的 childUrls，保证再次拉近能正常细化。
+    const victimSet = new Set<string>();
+    for (let i = 0; i < victims.length; i++) victimSet.add(victims[i]!.url);
+    for (let i = 0; i < victims.length; i++) {
+      const v = victims[i]!;
+      const hasSurvivingChild =
+        (v.childUrls?.some((u) => u !== v.url && this.nodes.has(u) && !victimSet.has(u)) ?? false) ||
+        (!!v.childUrl && v.childUrl !== v.url && this.nodes.has(v.childUrl) && !victimSet.has(v.childUrl));
+      if (hasSurvivingChild) this._budget.evictAndRelink(v);
+      else this._evictTileNode(v);
+    }
     victims.length = 0;
   }
 
@@ -1306,6 +1365,7 @@ export class S3MTileset {
     this._rootCandidates.length = 0;
     this._retryAt.clear();
     this._retryCount.clear();
+    this._rootOf.clear();
     this._source.dispose();
     for (const node of this.nodes.values()) disposeSubtree(node.group);
     for (const tex of this.textureCache.values()) tex.dispose?.();

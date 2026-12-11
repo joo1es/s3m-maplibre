@@ -25,6 +25,7 @@ import {
   DUMMY_BATCH_TEX,
   GLSL_BATCH_PATH_UNIFORMS,
   GLSL_SAMPLE_BATCH,
+  GLSL_BATCH_ROW_SAMPLERS,
   glslBatchPathTransform,
   createBatchPathUniforms,
   createSelectionUniforms,
@@ -48,6 +49,7 @@ export const PICK_VERT = /* glsl */ `
   ${glslSelectionUniforms('uSelElevation')}
   varying float vBatch;
   ${GLSL_SAMPLE_BATCH}
+  ${GLSL_BATCH_ROW_SAMPLERS}
 
   void main() {
     float s3mBatch;
@@ -68,6 +70,7 @@ export const PICK_VERT = /* glsl */ `
     bool hidden = false;
     ${glslBatchPathTransform({
       batchVar: 's3mBatch',
+      row0Fn: 's3mSampleBatchRow0',
       rotVar: 'rot',
       pivotVar: 'pivot',
       offsetVar: 'offset',

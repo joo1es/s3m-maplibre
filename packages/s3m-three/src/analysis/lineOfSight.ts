@@ -68,6 +68,9 @@ export function lineOfSight(
   opts: LineOfSightOptions = {}
 ): LineOfSightResult {
   const total = distance3D(from, to);
+  if (!Number.isFinite(total)) {
+    return { visible: false, distance: NaN, blockedDistance: null, blockedPoint: null, visibleRatio: 0 };
+  }
   if (total <= 1e-6) {
     return { visible: true, distance: 0, blockedDistance: null, blockedPoint: null, visibleRatio: 1 };
   }
@@ -78,8 +81,10 @@ export function lineOfSight(
     (to[2] - from[2]) / total,
   ];
 
-  const startOffset = Math.max(0, opts.originOffset ?? 0.05);
-  const endOffset = Math.max(0, opts.targetOffset ?? 0.05);
+  const rawStart = opts.originOffset ?? 0.05;
+  const rawEnd = opts.targetOffset ?? 0.05;
+  const startOffset = Number.isFinite(rawStart) ? Math.max(0, rawStart) : 0.05;
+  const endOffset = Number.isFinite(rawEnd) ? Math.max(0, rawEnd) : 0.05;
   // 两端各缩一点，缩的总量不超过总长的一半（留至少一半的可见区）。
   // 关键：缩的时候**两个偏移必须等比缩**，不能只缩总量、起点仍按原值外推 ——
   // 短视线（total < startOffset + endOffset）下，起点会越过中点、`limit` 又是

@@ -669,12 +669,36 @@ export async function buildTileObjects(
   if (options.assembled && options.bakeMercator && options.tileAnchor) {
     for (const prim of options.assembled.primitives) {
       if (!prim.attributes.aMercatorOffset && prim.attributes.position) {
+        const stride = prim.attributes.position.components ?? 3;
+        const rawPos = prim.attributes.position.array;
+        const m = prim.matrix;
+        const isId =
+          !m ||
+          (m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
+            m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
+            m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+            m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1);
+        let posForBake: ArrayLike<number> = rawPos;
+        let bakeStride = stride;
+        if (m && !isId) {
+          const transformed = new Float32Array(prim.vertexCount * 3);
+          for (let i = 0; i < prim.vertexCount; i++) {
+            const x = rawPos[i * stride]!, y = rawPos[i * stride + 1]!, z = rawPos[i * stride + 2]!;
+            transformed[i * 3] = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+            transformed[i * 3 + 1] = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+            transformed[i * 3 + 2] = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+          }
+          posForBake = transformed;
+          bakeStride = 3;
+        }
+        const sc = prim.bounds?.sphereCenter;
+        const center = options.tileCenter ?? (sc ? { x: sc[0], y: sc[1], z: sc[2] } : { x: 0, y: 0, z: 0 });
         const offsets = bakeMercatorOffsets(
-          prim.attributes.position.array,
+          posForBake,
           prim.vertexCount,
           options.tileAnchor,
-          options.tileCenter ?? { x: 0, y: 0, z: 0 }
-
+          center,
+          bakeStride
         );
         prim.attributes.aMercatorOffset = {
           array: offsets,

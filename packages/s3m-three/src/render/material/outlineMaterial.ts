@@ -6,6 +6,7 @@ import type { StyleUniforms } from '../../core/types.js';
 import {
   GLSL_BATCH_PATH_UNIFORMS,
   GLSL_SAMPLE_BATCH,
+  GLSL_BATCH_ROW_SAMPLERS,
   createBatchPathUniforms,
   createSelectionUniforms,
   glslBatchPathTransform,
@@ -20,6 +21,7 @@ const OUTLINE_VERT = /* glsl */ `
   ${GLSL_BATCH_PATH_UNIFORMS}
   varying float vSel;
   ${GLSL_SAMPLE_BATCH}
+  ${GLSL_BATCH_ROW_SAMPLERS}
 
   void main() {
     vSel = ${glslSelectionFactor('aBatchId')};
@@ -28,6 +30,7 @@ const OUTLINE_VERT = /* glsl */ `
     vec3 s3mPivot = vec3( 0.0 );
     ${glslBatchPathTransform({
       batchVar: 'aBatchId',
+      row0Fn: 's3mSampleBatchRow0',
       onHidden: 'vSel = 0.0;',
       headingMat3: 'mat3( c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0 )',
     })}

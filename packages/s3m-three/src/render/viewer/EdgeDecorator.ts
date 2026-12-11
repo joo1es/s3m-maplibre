@@ -380,7 +380,13 @@ export class EdgeDecorator {
       // 代数变了（换画法 / 关闭 / 整体释放）或棱线已经关掉：这一趟作废
       if (epoch !== this._edgeEpoch || !this._enabled) return;
       const t0 = performance.now();
-      while (i < pending.length && performance.now() - t0 < 8) this._ensureEdgeDecoration(pending[i++]);
+      while (i < pending.length && performance.now() - t0 < 8) {
+        const m = pending[i++]!;
+        // 分帧等待期间瓦片可能已被淘汰或卸载：跳过已淘汰/摘除的死网格，避免泄漏孤儿几何/材质
+        const ud = m.userData as { pickId?: number; s3mEvicted?: boolean } | undefined;
+        if (ud?.s3mEvicted || (ud?.pickId != null && !this.host.pickables.has(ud.pickId))) continue;
+        this._ensureEdgeDecoration(m);
+      }
       if (i < pending.length) setTimeout(step, 0);
       else this.host.requestRepaint();
     };
@@ -439,7 +445,7 @@ export class EdgeDecorator {
     lines.frustumCulled = false;
     lines.raycast = () => {};
 
-    this.clearCreases();
+    this._disposeCreases();
     if (epoch !== this._creaseEpoch) {
       // 等待期间又来了一次请求：这次的成果直接丢掉，别挡住新请求的落地
       geo.dispose();
@@ -451,8 +457,13 @@ export class EdgeDecorator {
     this.host.requestRepaint();
   }
 
-  /** 移除并释放预制棱线缓存 */
+  /** 移除并释放预制棱线缓存（同时递增 epoch 作废在途 loadCreases） */
   clearCreases(): void {
+    this._creaseEpoch++;
+    this._disposeCreases();
+  }
+
+  private _disposeCreases(): void {
     if (!this._creaseLines) return;
     this.host.scene?.remove(this._creaseLines);
     this._creaseLines.geometry.dispose();
@@ -650,14 +661,18 @@ export class EdgeDecorator {
       this._hullStyleUniforms,
       true
     );
+    // 逐网格一份材质（非全局单例），瓦片淘汰时允许随网格一并释放
+    (mat.userData as Record<string, unknown>).s3mShared = false;
     // 整块几何都要外扩：选中侧靠 uSelBatch 只扩一栋，全局必须置 whole
     mat.uniforms.uSelWhole.value = 1;
     mat.uniforms.uSelBatch.value = -1;
     const styled = styledMaterialOf(mesh);
     if (styled?.userData?.uBatchTex) {
-      mat.uniforms.uBatchTex.value = styled.userData.uBatchTex.value as THREE.Texture;
-      mat.uniforms.uBatchTexWidth.value = styled.userData.uBatchTexWidth.value as number;
-      mat.uniforms.uBatchTexActive.value = styled.userData.uBatchTexActive.value as number;
+      // 按引用绑定 batch 纹理包装，使全局外扩壳实时跟随 FeatureStyleManager 抬升/平移/隐藏
+      mat.uniforms.uBatchTex = styled.userData.uBatchTex;
+      if (styled.userData.uBatchTex2) mat.uniforms.uBatchTex2 = styled.userData.uBatchTex2;
+      mat.uniforms.uBatchTexWidth = styled.userData.uBatchTexWidth;
+      mat.uniforms.uBatchTexActive = styled.userData.uBatchTexActive;
     }
 
     const hull = new THREE.Mesh(mesh.geometry, mat);

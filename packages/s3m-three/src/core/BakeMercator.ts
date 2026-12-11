@@ -92,6 +92,9 @@ export function bakeMercatorOffsets(
   // `positions` 长度必须够：不够时 `positions[idx]` 是 undefined，
   // 后面 `undefined - x` 会把整段偏移写成 NaN（顶点全部飞到 NaN 位置）。
   if (vertexCount <= 0) return new Float32Array(0);
+  if (!Number.isInteger(stride) || stride < 3) {
+    throw new Error(`[s3m] bakeMercatorOffsets: 非法 stride=${stride}（必须为 >= 3 的整数）`);
+  }
   const need = (vertexCount - 1) * stride + 3;
   if (positions.length < need) {
     throw new Error(

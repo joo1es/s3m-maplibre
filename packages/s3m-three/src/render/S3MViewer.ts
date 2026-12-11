@@ -286,7 +286,13 @@ export class S3MViewer {
   }
   set sceneAnchor(val: SceneAnchorLike | null) {
     this._datasetManager.sceneAnchor = val;
+    if (val) {
+      for (const entry of this.datasets.values()) {
+        this._datasetManager.layoutDataset(entry, this.geo);
+      }
+    }
     this._placement.reapply();
+    this._heights.refreshAll();
   }
 
   /** 拾取表 / pickId 池 / 射线求交（见 viewer/PickService.ts） */
@@ -779,6 +785,7 @@ export class S3MViewer {
     this._pipelineGen++;
     // 在途的 waitForIdle 随卸载一起结清，避免调用方 Promise 永久挂起
     this._idleWaiter.disposeAll();
+    this._settleModeTransition?.();
     this._settlePipelineTransition?.();
     this._settleModeTransition = null;
     this._settlePipelineTransition = null;
@@ -1315,9 +1322,10 @@ export class S3MViewer {
    */
   setMode(mode: StyleMode, opts: { duration?: number; dim?: number } = {}): Promise<void> {
     if (this.style.mode === mode) {
-      // 目标与当前一致也要作废/结清在途过渡：否则旧的 onComplete 仍会再次 apply。
+      // 目标与当前一致也要作废/结清在途过渡：否则旧的 onComplete 仍会再次 apply，或旧 Promise 永久挂起。
       this._modeGen++;
-        this._settleModeTransition = null;
+      this._settleModeTransition?.();
+      this._settleModeTransition = null;
       if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
       return Promise.resolve();
     }
@@ -1608,6 +1616,7 @@ export class S3MViewer {
           this._picks.pickables.delete(ud.pickId);
           this._releasePickId(ud.pickId);
           ud.pickId = undefined;
+          (ud as Record<string, unknown>).s3mEvicted = true;
         }
         // 集合类登记也要摘：只删场景节点的话，点云 / 泼溅 / 原生棱线会永久留在
         // 集合里继续被排序、被样式刷新（指向已释放的几何）
@@ -1618,6 +1627,8 @@ export class S3MViewer {
         }
         this._unindexMeshSmids(mesh);
         this._heights.remove(mesh);
+        this._edges.removeEdges(mesh);
+        this.picker?.releasePickMaterial(mesh);
         mesh.geometry?.dispose?.();
         const styled = styledMaterialOf(mesh);
         if (styled) styled.dispose();
@@ -1625,11 +1636,17 @@ export class S3MViewer {
         this._featureStyleManager.disposeMesh(mesh);
       });
     });
-    // 兜底：不在场景树上的残留 pickId 也要还池（以前只 delete 不归还，池子越用越小）
+    // 兜底：不在场景树上的残留 pickId 也要还池并清理辅助登记
     for (const [pickId, p] of this._picks.pickables) {
       if (p.datasetId !== id) continue;
       this._picks.pickables.delete(pickId);
       this._releasePickId(pickId);
+      this._unindexMeshSmids(p.mesh);
+      this._heights.remove(p.mesh);
+      this._edges.removeEdges(p.mesh);
+      this.picker?.releasePickMaterial(p.mesh);
+      if (isPointCloudObject(p.mesh)) this._pointClouds.delete(p.mesh as unknown as THREE.Points);
+      if ((p.mesh.userData as MeshUserData).isGaussianSplat) this._splatMeshes.delete(p.mesh);
     }
     // 移除数据集会重算场景锚点（剩下的数据集位置整体变），已放置的瓦片与高度索引
     // 都得跟着重来；不重摆的话剩余数据集停在旧锚点上，整块错位。
@@ -2078,7 +2095,9 @@ export class S3MViewer {
     const sEast = anchor.meterInMercatorEast ?? anchor.meterInMercator;
     const sNorth = anchor.meterInMercatorNorth ?? anchor.meterInMercator;
     const w = worldFromLngLat(this.geo, p.lng, p.lat, p.altitude);
-    return [(w.x - anchor.x) / sEast, -(w.y - anchor.y) / sNorth, p.altitude - (anchor.altitude ?? 0)];
+    let dx = w.x - anchor.x;
+    if ((!this.geo || sEast < 1e-4) && Math.abs(dx) > 0.5) dx -= Math.round(dx);
+    return [dx / sEast, -(w.y - anchor.y) / sNorth, p.altitude - (anchor.altitude ?? 0)];
   }
 
   /** 场景 ENU 米制坐标 → 经纬度 + 绝对高程（`lngLatToPoint` 的逆） */
@@ -2972,7 +2991,11 @@ export class S3MViewer {
     if (!this.scene && this._datasetQueue.length > 0) return false;
     if (this._interacting || this._cameraMoving || this._prewarming) return false;
     for (const entry of this.datasets.values()) {
-      if (!entry.visible || !entry.tileset) continue;
+      if (!entry.visible) continue;
+      if (!entry.tileset) {
+        if (!entry.error) return false;
+        continue;
+      }
       if (!entry.anchor && !entry.error) return false;
       if ((entry.tileset.pendingWork ?? 0) > 0) return false;
       const s = entry.tileset.stats;

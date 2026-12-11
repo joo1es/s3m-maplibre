@@ -476,8 +476,10 @@ export class DatasetManager {
     // 竖向必须与 `_enuMatrix` 用的是同一个系数，否则 offset 的 z 与场景 z 换算不成反比
     const sUp = this.sceneAnchor.meterInMercatorUp ?? sEast;
     const a = worldFromLngLat(geo, entry.anchor.lon, entry.anchor.lat, entry.anchor.height ?? 0);
+    let dx = a.x - this.sceneAnchor.x;
+    if ((!geo || sEast < 1e-4) && Math.abs(dx) > 0.5) dx -= Math.round(dx);
     entry.offset = [
-      (a.x - this.sceneAnchor.x) / sEast,
+      dx / sEast,
       -(a.y - this.sceneAnchor.y) / sNorth,
       (a.z - this.sceneAnchor.z) / sUp + (entry.heightOffset ?? 0),
     ];

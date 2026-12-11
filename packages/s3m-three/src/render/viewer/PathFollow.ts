@@ -124,7 +124,7 @@ export class PathFollow {
         onComplete: () => {
           // ⚠️ `duration <= 0` 时调度器会**同步**回调 onComplete，这里再调 run()
           // 就是无限同步递归（爆栈）。时长为 0 的循环没有意义，直接当单次完成。
-          if (opts.loop && duration > 0) run();
+          if (opts.loop && duration > 0 && this.host.animator.has(key)) run();
           else opts.onComplete?.();
         },
       });

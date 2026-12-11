@@ -47,8 +47,10 @@ export function planeFromPointNormal(normal: Vec3, point: Vec3): PlaneLike {
 
 /** 点是否在保留侧（含边界）；用于调试与单测 */
 export function isPointKept(planes: readonly PlaneLike[], p: Vec3): boolean {
+  if (!Number.isFinite(p[0]) || !Number.isFinite(p[1]) || !Number.isFinite(p[2])) return false;
   for (const pl of planes) {
-    if (dot(pl.normal, p) + pl.constant < 0) return false;
+    const d = dot(pl.normal, p) + pl.constant;
+    if (!Number.isFinite(d) || d < 0) return false;
   }
   return true;
 }
@@ -98,6 +100,9 @@ export function planeClipping(opt: Omit<ClipPlaneOptions, 'type'>): PlaneLike[] 
 }
 
 export function boxClipping(opt: Omit<ClipBoxOptions, 'type'>): PlaneLike[] {
+  for (let i = 0; i < 3; i++) {
+    if (!Number.isFinite(opt.a[i]) || !Number.isFinite(opt.b[i])) return [];
+  }
   const min = [0, 1, 2].map((i) => Math.min(opt.a[i]!, opt.b[i]!));
   const max = [0, 1, 2].map((i) => Math.max(opt.a[i]!, opt.b[i]!));
   // 六个面，法线一律朝盒内 —— 六个半空间求交就是「盒内」

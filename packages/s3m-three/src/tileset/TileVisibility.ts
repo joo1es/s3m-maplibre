@@ -744,9 +744,13 @@ export class TileVisibility {
     this._nextFallback.clear();
     this._nextCrossFade.clear();
     this._nodeDepths.clear();
+    this._culledOnly.clear();
 
-    const traverse = (url: string, depth: number) => {
-      if (visited.has(url)) return;
+    const traverse = (url: string, depth: number, parentCulled = false) => {
+      if (visited.has(url)) {
+        if (parentCulled || !this._culledOnly.has(url)) return;
+        this._culledOnly.delete(url);
+      }
       visited.add(url);
       this._nodeDepths.set(url, depth);
 
@@ -755,9 +759,10 @@ export class TileVisibility {
 
       const childUrls = getNodeChildUrls(node);
 
-      // 视锥外：不进 primary/fallback，收尾循环会把整棵子树隐藏（子包围球在父之内）
-      if (this._culled(node)) {
-        for (let i = 0; i < childUrls.length; i++) traverse(childUrls[i]!, depth + 1);
+      // 视锥外：不进 primary/fallback，记成非结论性裁剪，允许另一条可见父分支重新接管共享子瓦
+      if (parentCulled || this._culled(node)) {
+        this._culledOnly.add(url);
+        for (let i = 0; i < childUrls.length; i++) traverse(childUrls[i]!, depth + 1, true);
         return;
       }
 

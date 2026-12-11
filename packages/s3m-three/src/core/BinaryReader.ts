@@ -121,7 +121,7 @@ export class BinaryReader {
    * 对齐量夹在段尾：流末尾本来就可能不满 4 字节，补齐越界不是错误。
    */
   align4(rel = 0): void {
-    const m = (this.offset - rel) % 4;
+    const m = (((this.offset - rel) % 4) + 4) % 4;
     if (m !== 0) this.offset = Math.min(this.view.byteLength, this.offset + (4 - m));
   }
 

@@ -106,12 +106,16 @@ export function resolveCameraEnu(p: ResolveCameraEnuInput): [number, number, num
   if (
     !c ||
     typeof c.lng !== 'number' ||
+    !Number.isFinite(c.lng) ||
     typeof c.lat !== 'number' ||
+    !Number.isFinite(c.lat) ||
     typeof ccd !== 'number' ||
     !Number.isFinite(ccd) ||
     typeof ws !== 'number' ||
     !Number.isFinite(ws) ||
     ws <= 0 ||
+    (t?.pitch !== undefined && !Number.isFinite(t.pitch)) ||
+    (t?.bearing !== undefined && !Number.isFinite(t.bearing)) ||
     !Number.isFinite(p.sEast) ||
     p.sEast === 0 ||
     !Number.isFinite(p.sNorth) ||

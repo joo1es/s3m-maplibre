@@ -81,7 +81,7 @@ export function skylineFromDepth(args: SkylineArgs): SkylineResult {
       hasGeometry: new Uint8Array(0),
     };
   }
-  const skyDepth = args.skyDepth ?? 0.9999;
+  const skyDepth = Number.isFinite(args.skyDepth) ? args.skyDepth! : 0.9999;
   const step = Math.max(1, Math.floor(args.step ?? 1));
   const cols = Math.ceil(w / step);
   // 只扫描确实有完整 4 字节像素的行/列

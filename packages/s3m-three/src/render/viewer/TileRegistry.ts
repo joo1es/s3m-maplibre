@@ -247,20 +247,23 @@ export class TileRegistry {
 
     const key = `tile.${++this._fadeSeq}.fade`;
     (mesh.userData as MeshUserData).tileFadeKey = key;
+    const currentFade = (): { value: number } | undefined => styledMaterialOf(mesh)?.userData.uTileFade;
     this.host.animator.register(key, {
       dim: 1,
       read: (out) => {
-        out[0] = uFade.value;
+        out[0] = currentFade()?.value ?? 1;
       },
       write: (v) => {
-        uFade.value = v[0];
+        const u = currentFade();
+        if (u) u.value = v[0];
       },
     });
     this.host.animator.to(key, 1, {
       duration,
       easing: 'easeOutQuad',
       onComplete: () => {
-        uFade.value = 1;
+        const u = currentFade();
+        if (u) u.value = 1;
         (mesh.userData as MeshUserData).tileFadeKey = undefined;
         this.host.animator.unregister(key);
         this.host.requestRepaint();
@@ -302,6 +305,7 @@ export class TileRegistry {
         if (this.host.releasePickId) this.host.releasePickId(obj.userData.pickId);
         else this.host.picks.releasePickId(obj.userData.pickId);
         obj.userData.pickId = undefined;
+        obj.userData.s3mEvicted = true;
       }
       // 拾取材质归网格所有，跟着网格一起走（放在 pickId 之后：它按 userData 找人）
       this.host.releasePickMaterial?.(obj);
