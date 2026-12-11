@@ -122,29 +122,48 @@ function layoutScaleOf(layoutPx: number, rectPx: number): number {
   return Math.abs(k - 1) < 0.01 ? 1 : k;
 }
 
-/** canvas 自身或任一祖先是否带 transform / perspective —— 只看自己不够，变换在父级 */
-function hasTransform(node: Element | null): boolean {
+/**
+ * 计算 canvas 及祖先链的 transform 签名字符串；无任何 transform 时返回空串 `''`。
+ * 复用此签名缓存四点探针与单应逆矩阵，避免 hover / 连续拾取时每次创建 4 个 DOM 节点并触发 4 次同步布局重排。
+ */
+function transformSignature(node: Element | null): string {
   const win = node?.ownerDocument?.defaultView;
-  if (!win?.getComputedStyle) return false;
+  if (!win?.getComputedStyle) return '';
+  let sig = '';
   let el: Element | null = node;
   // 深度设个上限，避免异常 DOM 上死循环
   for (let i = 0; el && i < 64; i++) {
     const cs = win.getComputedStyle(el);
-    if (!cs) return false;
-    if (cs.transform && cs.transform !== 'none') return true;
-    if (cs.perspective && cs.perspective !== 'none') return true;
-    // 独立的 rotate / scale / translate 属性（不写进 transform 也生效）
-    if (cs.rotate && cs.rotate !== 'none') return true;
-    if (cs.scale && cs.scale !== 'none') return true;
-    if (cs.translate && cs.translate !== 'none') return true;
+    if (!cs) break;
+    const t = cs.transform && cs.transform !== 'none' ? cs.transform : '';
+    const p = cs.perspective && cs.perspective !== 'none' ? cs.perspective : '';
+    const r = cs.rotate && cs.rotate !== 'none' ? cs.rotate : '';
+    const s = cs.scale && cs.scale !== 'none' ? cs.scale : '';
+    const tr = cs.translate && cs.translate !== 'none' ? cs.translate : '';
+    if (t || p || r || s || tr) {
+      sig += `${i}:${t}|${p}|${r}|${s}|${tr};`;
+    }
     // Shadow DOM：parentElement 到 shadow 边界就断了，改从根节点 host 继续
     // 往上爬，否则 canvas 在 shadow root 里时外层容器的 transform 会被漏判
     const root = el.getRootNode?.();
     const host = root && root !== el.ownerDocument ? (root as ShadowRoot).host : null;
     el = el.parentElement ?? host ?? null;
   }
-  return false;
+  return sig;
 }
+
+interface CachedQuadInverse {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  w: number;
+  h: number;
+  sig: string;
+  inv: ((x: number, y: number) => Point2) | null;
+}
+
+const _quadCache = new WeakMap<HTMLCanvasElement, CachedQuadInverse>();
 
 /** 在 host 里摆 4 个 0×0 探针，读出它们被变换到屏幕上的位置 */
 function probeQuad(host: Element, doc: Document, w: number, h: number, bx: number, by: number): Quad | null {
@@ -255,12 +274,38 @@ export function canvasPointFromClient(
   // 非有限坐标走探针是纯浪费（结果注定不合法），直接跳到标量路径，
   // 由调用方对 NaN 结果自行兜底
   const finiteInput = Number.isFinite(clientX) && Number.isFinite(clientY);
-  if (finiteInput && hasTransform(canvas)) {
-    const quad = measureQuad(canvas, w, h, rect);
-    if (quad) {
-      const inv = quadInverse(w, h, quad);
-      const p = inv?.(clientX, clientY);
-      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p;
+  if (finiteInput) {
+    const sig = transformSignature(canvas);
+    if (sig) {
+      let cached = _quadCache.get(canvas);
+      if (
+        !cached ||
+        cached.sig !== sig ||
+        cached.left !== rect.left ||
+        cached.top !== rect.top ||
+        cached.width !== rect.width ||
+        cached.height !== rect.height ||
+        cached.w !== w ||
+        cached.h !== h
+      ) {
+        const quad = measureQuad(canvas, w, h, rect);
+        const inv = quad ? quadInverse(w, h, quad) : null;
+        cached = {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          w,
+          h,
+          sig,
+          inv,
+        };
+        _quadCache.set(canvas, cached);
+      }
+      if (cached.inv) {
+        const p = cached.inv(clientX, clientY);
+        if (Number.isFinite(p.x) && Number.isFinite(p.y)) return p;
+      }
     }
   }
 

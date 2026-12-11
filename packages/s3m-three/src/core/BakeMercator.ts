@@ -27,6 +27,10 @@
 import {
   enuToLngLat as geoEnuToLngLat,
   mercatorFromLngLat,
+  MERCATOR_R,
+  WGS84_A,
+  WGS84_E2,
+  wrapLon,
 } from '../render/GeoAdapter.js';
 
 /** 超过此半径（米）的瓦片在未指定参数时自动开启墨卡托烘焙（25 km） */
@@ -97,9 +101,31 @@ export function bakeMercatorOffsets(
 
   const out = target && target.length >= vertexCount * 3 ? target : new Float32Array(vertexCount * 3);
 
-  const centerAlt = (tileAnchor.height ?? 0) + (tileCenter.z ?? 0);
+  const anchorLon = tileAnchor.lon;
+  const anchorLat = tileAnchor.lat;
+  const anchorHeight = tileAnchor.height ?? 0;
+
+  const centerAlt = anchorHeight + (tileCenter.z ?? 0);
   const [centerLon, centerLat] = enuToLngLat(tileAnchor, tileCenter.x, tileCenter.y);
   const cMerc = mercatorFromLngLat(centerLon, clampMercatorLat(centerLat), centerAlt);
+  const cx = cMerc.x;
+  const cy = cMerc.y;
+  const cz = cMerc.z;
+
+  // 提纯循环不变量并标量内联 enuToLngLat + mercatorFromLngLat(x, y, z)，
+  // 消除每顶点 [lon, lat] + 9 字段对象分配与 4 次冗余曲率半径计算
+  const DEG2RAD = Math.PI / 180;
+  const RAD2DEG = 180 / Math.PI;
+  const INV_360 = 1 / 360;
+  const QUART_INV_PI = 0.25 / Math.PI;
+  const INV_2PI_R = 1 / (2 * Math.PI * MERCATOR_R);
+  const A_ONE_MINUS_E2 = WGS84_A * (1 - WGS84_E2);
+  const MAX_LAT_RAD = MERCATOR_MAX_LAT * DEG2RAD;
+
+  const lat0 = anchorLat * DEG2RAD;
+  const sin0 = Math.sin(lat0);
+  const w0 = 1 - WGS84_E2 * sin0 * sin0;
+  const invM0 = (w0 * Math.sqrt(w0)) / A_ONE_MINUS_E2;
 
   for (let i = 0; i < vertexCount; i++) {
     const idx = i * stride;
@@ -107,13 +133,39 @@ export function bakeMercatorOffsets(
     const vy = positions[idx + 1];
     const vz = positions[idx + 2] ?? 0;
 
-    const vAlt = (tileAnchor.height ?? 0) + vz;
-    const [vLon, vLat] = enuToLngLat(tileAnchor, vx, vy);
-    const vMerc = mercatorFromLngLat(vLon, clampMercatorLat(vLat), vAlt);
+    // 1. enuToLngLat（WGS84 椭球中点迭代）
+    const latMid = lat0 + vy * invM0 * 0.5;
+    const sinMid = Math.sin(latMid);
+    const wMid = 1 - WGS84_E2 * sinMid * sinMid;
+    const M_mid = A_ONE_MINUS_E2 / (wMid * Math.sqrt(wMid));
+    const latRad = lat0 + vy / M_mid;
 
-    out[i * 3 + 0] = vMerc.x - cMerc.x;
-    out[i * 3 + 1] = vMerc.y - cMerc.y;
-    out[i * 3 + 2] = vMerc.z - cMerc.z;
+    const sinLat = Math.sin(latRad);
+    const cosLat = Math.cos(latRad);
+    const N_lat = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+    const dLon = Math.abs(cosLat) < 1e-12 ? 0 : vx / (N_lat * cosLat);
+    let lon = anchorLon + dLon * RAD2DEG;
+    if (lon < -180 || lon > 180) lon = wrapLon(lon);
+
+    // 2. clampMercatorLat + mercatorFromLngLat (x, y, z)
+    let clampedRad: number;
+    if (!Number.isFinite(latRad)) clampedRad = 0;
+    else if (latRad > MAX_LAT_RAD) clampedRad = MAX_LAT_RAD;
+    else if (latRad < -MAX_LAT_RAD) clampedRad = -MAX_LAT_RAD;
+    else clampedRad = latRad;
+
+    const sinClamped = clampedRad === latRad ? sinLat : Math.sin(clampedRad);
+    const cosClamped = clampedRad === latRad ? cosLat : Math.cos(clampedRad);
+    const safeCos = Math.max(Math.abs(cosClamped), 1e-12);
+
+    const mx = (180 + lon) * INV_360;
+    const my = 0.5 - Math.log((1 + sinClamped) / (1 - sinClamped)) * QUART_INV_PI;
+    const mz = (anchorHeight + vz) * (INV_2PI_R / safeCos);
+
+    const o = i * 3;
+    out[o] = mx - cx;
+    out[o + 1] = my - cy;
+    out[o + 2] = mz - cz;
   }
 
   return out;

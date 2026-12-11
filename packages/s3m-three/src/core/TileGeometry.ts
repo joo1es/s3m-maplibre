@@ -168,11 +168,15 @@ function computeVertexNormals(
     const nx = e1y * e2z - e1z * e2y;
     const ny = e1z * e2x - e1x * e2z;
     const nz = e1x * e2y - e1y * e2x;
-    for (const v of [a, b, c]) {
-      normals[v * 3] += nx;
-      normals[v * 3 + 1] += ny;
-      normals[v * 3 + 2] += nz;
-    }
+    normals[a * 3] += nx;
+    normals[a * 3 + 1] += ny;
+    normals[a * 3 + 2] += nz;
+    normals[b * 3] += nx;
+    normals[b * 3 + 1] += ny;
+    normals[b * 3 + 2] += nz;
+    normals[c * 3] += nx;
+    normals[c * 3 + 1] += ny;
+    normals[c * 3 + 2] += nz;
   };
   if (index) {
     for (let i = 0; i + 2 < index.length; i += 3) {
@@ -217,29 +221,33 @@ export function computeBounds(position: ArrayLike<number>, vertexCount: number, 
       sphereRadius: 0,
     };
   }
-  const min = [Infinity, Infinity, Infinity];
-  const max = [-Infinity, -Infinity, -Infinity];
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
   for (let i = 0; i < vertexCount; i++) {
-    for (let c = 0; c < 3; c++) {
-      const v = position[i * stride + c];
-      if (v < min[c]) min[c] = v;
-      if (v > max[c]) max[c] = v;
-    }
+    const o = i * stride;
+    const x = position[o];
+    const y = position[o + 1];
+    const z = position[o + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
   }
-  const center: [number, number, number] = [
-    (min[0] + max[0]) / 2,
-    (min[1] + max[1]) / 2,
-    (min[2] + max[2]) / 2,
-  ];
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
   let radius = 0;
   for (let i = 0; i < vertexCount; i++) {
-    const dx = position[i * stride] - center[0];
-    const dy = position[i * stride + 1] - center[1];
-    const dz = position[i * stride + 2] - center[2];
+    const o = i * stride;
+    const dx = position[o] - cx;
+    const dy = position[o + 1] - cy;
+    const dz = position[o + 2] - cz;
     const d = dx * dx + dy * dy + dz * dz;
     if (d > radius) radius = d;
   }
-  return { boxMin: min as [number, number, number], boxMax: max as [number, number, number], sphereCenter: center, sphereRadius: Math.sqrt(radius) };
+  return { boxMin: [minX, minY, minZ], boxMax: [maxX, maxY, maxZ], sphereCenter: [cx, cy, cz], sphereRadius: Math.sqrt(radius) };
 }
 
 /* ------------------------------------------------------------------ 组装产物 */
@@ -687,6 +695,58 @@ function primitiveOf(
  * @param quantum 顶点坐标量化步长（米）。1 mm 足以合并「同一条边」的重复，
  *                又不会误伤真正相邻的两个面。
  */
+/** 整数三元组字典序比较：a < b 返回负，a > b 返回正，相等返回 0 */
+function cmpI3(ax: number, ay: number, az: number, bx: number, by: number, bz: number): number {
+  if (ax !== bx) return ax - bx;
+  if (ay !== by) return ay - by;
+  return az - bz;
+}
+
+/** 回退路径：超大坐标（量化值超 int32）或极罕见非有限坐标时沿用字符串哈希 */
+function dropCoincidentTrianglesFallback(
+  index: Uint16Array | Uint32Array,
+  positions: ArrayLike<number>,
+  batchIds: ArrayLike<number> | null,
+  inv: number,
+  triCount: number
+): { index: Uint16Array | Uint32Array; dropped: number } {
+  const keyOf = (v: number): string =>
+    `${Math.round(positions[v * 3] * inv)},${Math.round(positions[v * 3 + 1] * inv)},${Math.round(positions[v * 3 + 2] * inv)}`;
+  const seen = new Set<string>();
+  const out = new (index instanceof Uint32Array ? Uint32Array : Uint16Array)(index.length);
+  let w = 0;
+  let dropped = 0;
+  for (let t = 0; t < triCount; t++) {
+    const a = index[t * 3];
+    const b = index[t * 3 + 1];
+    const c = index[t * 3 + 2];
+    const ka = keyOf(a);
+    const kb = keyOf(b);
+    const kc = keyOf(c);
+    let k1 = ka, k2 = kb, k3 = kc;
+    if (kb <= ka && kb <= kc) {
+      k1 = kb; k2 = kc; k3 = ka;
+    } else if (kc <= ka && kc <= kb) {
+      k1 = kc; k2 = ka; k3 = kb;
+    }
+    const key = `${k1}|${k2}|${k3}${batchIds ? `#${batchIds[a]}` : ''}`;
+    if (seen.has(key)) {
+      dropped++;
+      continue;
+    }
+    seen.add(key);
+    out[w++] = a;
+    out[w++] = b;
+    out[w++] = c;
+  }
+  if (dropped === 0) return { index, dropped: 0 };
+  return { index: out.slice(0, w) as Uint16Array | Uint32Array, dropped };
+}
+
+/** 复用缓冲：避免每瓦片重复向堆申请大数组 */
+let _dedupQPos = new Int32Array(0);
+let _dedupBuckets = new Int32Array(0);
+
 export function dropCoincidentTriangles(
   index: Uint16Array | Uint32Array,
   positions: ArrayLike<number>,
@@ -700,46 +760,118 @@ export function dropCoincidentTriangles(
   if (!(quantum > 0) || !Number.isFinite(quantum)) return { index, dropped: 0 };
 
   const inv = 1 / quantum;
-  const keyOf = (v: number): string =>
-    `${Math.round(positions[v * 3] * inv)},${Math.round(positions[v * 3 + 1] * inv)},${Math.round(positions[v * 3 + 2] * inv)}`;
+  const vertCount = Math.floor(positions.length / 3);
+  // 编码 `(keptIdx << 2) | rot` 需要 keptIdx < 2^29，且所有量化坐标需落在 int32 范围内
+  if (triCount > 0x1fffffff || vertCount === 0) {
+    return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount);
+  }
 
-  const seen = new Set<string>();
+  const qLen = vertCount * 3;
+  if (_dedupQPos.length < qLen) {
+    _dedupQPos = new Int32Array(qLen);
+  }
+  const qPos = _dedupQPos;
+  const INT32_SAFE = 2147483640;
+  for (let i = 0; i < qLen; i++) {
+    const q = Math.round(positions[i] * inv);
+    if (!(q >= -INT32_SAFE && q <= INT32_SAFE)) {
+      return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount);
+    }
+    qPos[i] = q;
+  }
+
+  // 开放寻址哈希表：容量取 >= triCount * 2 的 2 的幂，负载因子 <= 0.5
+  let cap = 64;
+  const minCap = triCount * 2;
+  while (cap < minCap) cap <<= 1;
+  if (_dedupBuckets.length < cap) {
+    _dedupBuckets = new Int32Array(cap);
+  }
+  const buckets = _dedupBuckets;
+  buckets.fill(-1, 0, cap);
+  const mask = cap - 1;
+
   const out = new (index instanceof Uint32Array ? Uint32Array : Uint16Array)(index.length);
   let w = 0;
+  let kept = 0;
   let dropped = 0;
+  const hasBatch = batchIds !== null;
+
   for (let t = 0; t < triCount; t++) {
-    const a = index[t * 3];
-    const b = index[t * 3 + 1];
-    const c = index[t * 3 + 2];
-    const ka = keyOf(a);
-    const kb = keyOf(b);
-    const kc = keyOf(c);
-    // 把字典序最小的顶点转到首位，**保持绕向**：
-    // 绕向相同的两份才是「同一个面画了两遍」；正反两份是有意做的双面片，
-    // 它们共面且绕向相反，深度相等时后者覆盖前者、着色一致，不会出摩尔纹。
-    let k1 = ka;
-    let k2 = kb;
-    let k3 = kc;
-    if (kb <= ka && kb <= kc) {
-      k1 = kb;
-      k2 = kc;
-      k3 = ka;
-    } else if (kc <= ka && kc <= kb) {
-      k1 = kc;
-      k2 = ka;
-      k3 = kb;
+    const base = t * 3;
+    const a = index[base];
+    const b = index[base + 1];
+    const c = index[base + 2];
+    if (a >= vertCount || b >= vertCount || c >= vertCount) {
+      return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount);
     }
-    // 顶点键之间必须带分隔符：`"1,0,1" + "23,0,1" + "5,0,0"` 与
-    // `"1,0,12" + "3,0,1" + "5,0,0"` 直接拼出来一模一样，后者会被当成重复面删掉。
-    const key = `${k1}|${k2}|${k3}${batchIds ? `#${batchIds[a]}` : ''}`;
-    if (seen.has(key)) {
+    const ao = a * 3, bo = b * 3, co = c * 3;
+    const ax = qPos[ao], ay = qPos[ao + 1], az = qPos[ao + 2];
+    const bx = qPos[bo], by = qPos[bo + 1], bz = qPos[bo + 2];
+    const cx = qPos[co], cy = qPos[co + 1], cz = qPos[co + 2];
+
+    // 把数值序最小的顶点转到首位，保持绕向（与原字符串字典序旋转同构）
+    let x1 = ax, y1 = ay, z1 = az;
+    let x2 = bx, y2 = by, z2 = bz;
+    let x3 = cx, y3 = cy, z3 = cz;
+    let rot = 0;
+    if (cmpI3(bx, by, bz, ax, ay, az) <= 0 && cmpI3(bx, by, bz, cx, cy, cz) <= 0) {
+      x1 = bx; y1 = by; z1 = bz;
+      x2 = cx; y2 = cy; z2 = cz;
+      x3 = ax; y3 = ay; z3 = az;
+      rot = 1;
+    } else if (cmpI3(cx, cy, cz, ax, ay, az) <= 0 && cmpI3(cx, cy, cz, bx, by, bz) <= 0) {
+      x1 = cx; y1 = cy; z1 = cz;
+      x2 = ax; y2 = ay; z2 = az;
+      x3 = bx; y3 = by; z3 = bz;
+      rot = 2;
+    }
+
+    const bid = hasBatch ? batchIds[a] : 0;
+    // 32 位整型混合哈希（全整数位运算，无字符串分配）
+    let h = Math.imul(x1, 73856093) ^ Math.imul(y1, 19349663) ^ Math.imul(z1, 83492791);
+    h = Math.imul(h ^ x2, 0x9e3779b1) ^ Math.imul(y2, 0x85ebca6b) ^ Math.imul(z2, 0xc2b2ae35);
+    h = Math.imul(h ^ x3, 0x27d4eb2f) ^ Math.imul(y3, 0x165667b1) ^ Math.imul(z3, 0x9e3779b9);
+    if (hasBatch) h = Math.imul(h ^ (bid | 0), 0x85ebca6b);
+    h ^= h >>> 16;
+
+    let slot = h & mask;
+    let dup = false;
+    while (true) {
+      const entry = buckets[slot];
+      if (entry === -1) {
+        buckets[slot] = (kept << 2) | rot;
+        break;
+      }
+      const prevTri = entry >>> 2;
+      const prevBase = prevTri * 3;
+      const p0 = out[prevBase];
+      if (!hasBatch || batchIds[p0] === bid) {
+        const prevRot = entry & 3;
+        const pa = prevRot === 0 ? p0 : prevRot === 1 ? out[prevBase + 1] : out[prevBase + 2];
+        const pb = prevRot === 0 ? out[prevBase + 1] : prevRot === 1 ? out[prevBase + 2] : p0;
+        const pc = prevRot === 0 ? out[prevBase + 2] : prevRot === 1 ? p0 : out[prevBase + 1];
+        const pao = pa * 3, pbo = pb * 3, pco = pc * 3;
+        if (
+          qPos[pao] === x1 && qPos[pao + 1] === y1 && qPos[pao + 2] === z1 &&
+          qPos[pbo] === x2 && qPos[pbo + 1] === y2 && qPos[pbo + 2] === z2 &&
+          qPos[pco] === x3 && qPos[pco + 1] === y3 && qPos[pco + 2] === z3
+        ) {
+          dup = true;
+          break;
+        }
+      }
+      slot = (slot + 1) & mask;
+    }
+
+    if (dup) {
       dropped++;
       continue;
     }
-    seen.add(key);
     out[w++] = a;
     out[w++] = b;
     out[w++] = c;
+    kept++;
   }
   if (dropped === 0) return { index, dropped: 0 };
   return { index: out.slice(0, w) as Uint16Array | Uint32Array, dropped };

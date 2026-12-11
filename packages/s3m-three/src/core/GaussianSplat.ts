@@ -37,6 +37,14 @@ const SCALE_LOG_BIAS = 10;
 /** rotation 的 u8 归一化：0 → -1，255 → 1 */
 const ROT_U8_SCALE = 127.5;
 
+/** 256 项查找表：u8 只有 256 种取值，避免每点 3 次 Math.exp / 除法 */
+const SCALE_LUT = new Float32Array(256);
+const ROT_U8_LUT = new Float64Array(256);
+for (let b = 0; b < 256; b++) {
+  SCALE_LUT[b] = Math.exp(b / SCALE_LOG_DIV - SCALE_LOG_BIAS);
+  ROT_U8_LUT[b] = b / ROT_U8_SCALE - 1;
+}
+
 export interface SplatData {
   /** 3N（米，场景 ENU 坐标） */
   positions: Float32Array;
@@ -63,9 +71,10 @@ export function decodeScale(bytes: Uint8Array, stride: number, offset: number, c
     // 一片 NaN 半径的泼溅会让整片点云在着色器里被剔除掉（看起来像「整块消失」）。
     // 与 readF32Stream 同口径：越界按 0 兜底，宁可少画几片。
     if (o < 0 || o > last) continue;
-    out[i * 3] = Math.exp(bytes[o]! / SCALE_LOG_DIV - SCALE_LOG_BIAS);
-    out[i * 3 + 1] = Math.exp(bytes[o + 1]! / SCALE_LOG_DIV - SCALE_LOG_BIAS);
-    out[i * 3 + 2] = Math.exp(bytes[o + 2]! / SCALE_LOG_DIV - SCALE_LOG_BIAS);
+    const dst = i * 3;
+    out[dst] = SCALE_LUT[bytes[o]!]!;
+    out[dst + 1] = SCALE_LUT[bytes[o + 1]!]!;
+    out[dst + 2] = SCALE_LUT[bytes[o + 2]!]!;
   }
   return out;
 }
@@ -87,9 +96,9 @@ export function decodeRotation(bytes: Uint8Array, stride: number, offset: number
       out[i * 4 + 3] = 1;
       continue;
     }
-    const x = bytes[o]! / ROT_U8_SCALE - 1;
-    const y = bytes[o + 1]! / ROT_U8_SCALE - 1;
-    const z = bytes[o + 2]! / ROT_U8_SCALE - 1;
+    const x = ROT_U8_LUT[bytes[o]!]!;
+    const y = ROT_U8_LUT[bytes[o + 1]!]!;
+    const z = ROT_U8_LUT[bytes[o + 2]!]!;
     const sumSq = x * x + y * y + z * z;
     // 残差要在归一化**之前**算：它就是「编码分支猜错没有」的判据
     const w = Math.sqrt(Math.max(0, 1 - sumSq));

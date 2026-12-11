@@ -20,6 +20,7 @@ import {
   createBatchPathUniforms,
 } from './StyleMaterial.js';
 import { positionQuantKey } from './MergeVertices.js';
+import { Int32SpatialMap } from './SpatialHash.js';
 export { positionQuantKey };
 
 /** 所有等宽线材质共享的分辨率 uniform（每帧更新一次即可） */
@@ -355,6 +356,37 @@ export function buildThickLineGeometry(
  * 只能拿端点坐标回来查。key 的量化方式必须和 `mergeVerticesByPosition` 完全一致，
  * 否则焊过的顶点会对不上。返回 null 表示这个几何没有单体化信息。
  */
+/**
+ * 高速无字符串版「量化位置 → batchId」查找表（供 EdgeDecorator 回填棱线 batchId，消除双倍字符串分配）。
+ */
+export function buildPositionBatchLookup(
+  geometry: THREE.BufferGeometry,
+  tolerance: number
+): Int32SpatialMap | null {
+  const pos = geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+  const bid = geometry.getAttribute('aBatchId') as THREE.BufferAttribute | undefined;
+  if (!pos || !bid || pos.count === 0 || pos.count !== bid.count) return null;
+
+  const inv = 1 / Math.max(tolerance, 1e-9);
+  const count = pos.count;
+  const map = new Int32SpatialMap(inv, count);
+  const posDirect = !(pos as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && pos.itemSize >= 3;
+  const bidDirect = !(bid as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && bid.itemSize >= 1;
+  const posArr = posDirect ? (pos.array as ArrayLike<number>) : null;
+  const bidArr = bidDirect ? (bid.array as ArrayLike<number>) : null;
+  const pStride = pos.itemSize;
+  const bStride = bid.itemSize;
+
+  for (let i = 0; i < count; i++) {
+    const x = posArr ? posArr[i * pStride]! : pos.getX(i);
+    const y = posArr ? posArr[i * pStride + 1]! : pos.getY(i);
+    const z = posArr ? posArr[i * pStride + 2]! : pos.getZ(i);
+    const b = bidArr ? bidArr[i * bStride]! : bid.getX(i);
+    map.setIfAbsent(x, y, z, b);
+  }
+  return map.size > 0 ? map : null;
+}
+
 export function buildPositionBatchMap(
   geometry: THREE.BufferGeometry,
   tolerance: number
@@ -412,27 +444,37 @@ export function buildFeatureEdgeSegments(
   const px = new Float32Array(total);
   const py = new Float32Array(total);
   const pz = new Float32Array(total);
-  for (let i = 0; i < total; i++) {
-    px[i] = position.getX(i);
-    py[i] = position.getY(i);
-    pz[i] = position.getZ(i);
+  const isDirect = !(position as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && position.itemSize >= 3;
+  if (isDirect) {
+    const arr = position.array as ArrayLike<number>;
+    const stride = position.itemSize;
+    for (let i = 0; i < total; i++) {
+      const o = i * stride;
+      px[i] = arr[o]!;
+      py[i] = arr[o + 1]!;
+      pz[i] = arr[o + 2]!;
+    }
+  } else {
+    for (let i = 0; i < total; i++) {
+      px[i] = position.getX(i);
+      py[i] = position.getY(i);
+      pz[i] = position.getZ(i);
+    }
   }
 
   // 顶点归一化：canon[i] → canonical id，rep[id] → 用于取坐标的代表顶点
   let canon: Uint32Array | null = null;
   let rep: Uint32Array | null = null;
   if (!geometry.index) {
-    const lookup = new Map<string, number>();
+    const lookup = new Int32SpatialMap(QUANT, total);
     canon = new Uint32Array(total);
     rep = new Uint32Array(total);
     let n = 0;
     for (let i = 0; i < total; i++) {
-      const k = positionQuantKey(px[i], py[i], pz[i], QUANT);
-      let id = lookup.get(k);
-      if (id === undefined) {
-        id = n++;
-        lookup.set(k, id);
+      const id = lookup.getOrSet(px[i]!, py[i]!, pz[i]!, n);
+      if (id === n) {
         rep[id] = i;
+        n++;
       }
       canon[i] = id;
     }

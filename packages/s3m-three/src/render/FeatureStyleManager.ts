@@ -269,7 +269,14 @@ export class FeatureStyleManager {
       texture2?: THREE.DataTexture;
       data2?: Float32Array;
       width: number;
+      hasActive2?: boolean;
+      hasFade2?: boolean;
     }
+  >();
+  /** 缓存每份 pickInfo 的解析摘要（maxBatch + 展开列表），按 keyCount 校验防止原地增删键时脏读 */
+  private readonly _pickInfoCache = new WeakMap<
+    object,
+    { keyCount: number; maxBatch: number; entries: Array<{ smid: number; batchId: number; segments?: Array<{ vertexOffset: number; vertexCount: number }> }> }
   >();
   private readonly _markedMeshes = new Set<THREE.Mesh>();
   private _dirtyAll = false;
@@ -687,12 +694,31 @@ export class FeatureStyleManager {
     return { data, texture };
   }
 
-  private _ensureBatchRecord(mesh: THREE.Mesh, mat: StyledMaterial, pickInfo: Record<string, unknown>) {
-    let maxBatch = 0;
-    for (const p of Object.values(pickInfo)) {
-      const id = pickEntryId(p as any);
-      if (id > maxBatch) maxBatch = id;
+  private _getPickInfoSummary(pickInfo: Record<string, unknown>) {
+    const keys = Object.keys(pickInfo);
+    let cached = this._pickInfoCache.get(pickInfo);
+    if (!cached || cached.keyCount !== keys.length) {
+      let maxBatch = 0;
+      const entries: Array<{ smid: number; batchId: number; segments?: Array<{ vertexOffset: number; vertexCount: number }> }> = [];
+      for (let i = 0; i < keys.length; i++) {
+        const smidStr = keys[i]!;
+        const raw = pickInfo[smidStr];
+        const bId = pickEntryId(raw as any);
+        if (bId > maxBatch) maxBatch = bId;
+        entries.push({
+          smid: Number(smidStr),
+          batchId: bId,
+          segments: (raw as { segments?: Array<{ vertexOffset: number; vertexCount: number }> } | null)?.segments,
+        });
+      }
+      cached = { keyCount: keys.length, maxBatch, entries };
+      this._pickInfoCache.set(pickInfo, cached);
     }
+    return cached;
+  }
+
+  private _ensureBatchRecord(mesh: THREE.Mesh, mat: StyledMaterial, pickInfo: Record<string, unknown>) {
+    const { maxBatch } = this._getPickInfoSummary(pickInfo);
     const width = Math.max(maxBatch + 1, 1);
     let record = this._meshBatchTextures.get(mesh);
     if (!record || record.width < width) {
@@ -746,10 +772,44 @@ export class FeatureStyleManager {
     const batches = new Map<number, BatchEntry>();
     const filter = this.filter;
     const ud = mesh.userData as any;
+    const { entries } = this._getPickInfoSummary(pickInfo);
 
-    for (const [smidStr, entry] of Object.entries(pickInfo)) {
-      const smid = Number(smidStr);
-      const bId = pickEntryId(entry as any);
+    // 预建 Set 替代每 SMID 的线性数组扫描（O(M×K) → O(M + K)）
+    const includeSet = filter?.include?.length ? new Set(filter.include) : null;
+    const excludeSet = filter?.exclude?.length ? new Set(filter.exclude) : null;
+
+    // 当存在 filter.predicate 时，一次性统计每个 SMID 区间对应的三角面数（O(T) 代替 O(M×T)），
+    // 保证传递给 predicate 的 attrs.triangles 与逐个 measureSegments 完全一致
+    let triCountsByEntry: Int32Array | null = null;
+    const hasPredicate = Boolean(filter?.predicate);
+    if (hasPredicate && mesh.geometry?.index) {
+      const posAttr = mesh.geometry.getAttribute('position');
+      if (posAttr && posAttr.count > 0) {
+        const vertOwner = new Int32Array(posAttr.count).fill(-1);
+        for (let idx = 0; idx < entries.length; idx++) {
+          const segs = entries[idx]!.segments;
+          if (!segs?.length) continue;
+          for (let s = 0; s < segs.length; s++) {
+            const seg = segs[s]!;
+            const end = Math.min(seg.vertexOffset + seg.vertexCount, posAttr.count);
+            vertOwner.fill(idx, seg.vertexOffset, end);
+          }
+        }
+        triCountsByEntry = new Int32Array(entries.length);
+        const arr = mesh.geometry.index.array as ArrayLike<number>;
+        for (let i = 0; i + 2 < arr.length; i += 3) {
+          const o0 = vertOwner[arr[i]!]!;
+          if (o0 >= 0 && o0 === vertOwner[arr[i + 1]!] && o0 === vertOwner[arr[i + 2]!]) {
+            triCountsByEntry[o0]!++;
+          }
+        }
+      }
+    }
+
+    const floorHeight = hasPredicate ? this._getLayerFloorHeight() : 0;
+
+    for (let ei = 0; ei < entries.length; ei++) {
+      const { smid, batchId: bId, segments } = entries[ei]!;
       if (bId < 0 || bId >= w) continue;
       let b = batches.get(bId);
       if (!b) batches.set(bId, (b = { owners: 0 }));
@@ -757,12 +817,15 @@ export class FeatureStyleManager {
 
       let hidden = false;
       if (filter) {
-        if (filter.include?.length && !filter.include.includes(smid)) hidden = true;
-        if (filter.exclude?.length && filter.exclude.includes(smid)) hidden = true;
-        if (filter.predicate) {
-          const { segments } = resolveFeature(ud.geoRef, bId);
-          const box = measureSegments(mesh.geometry, segments);
-          const attrs = buildAttributes({ smid, box, triangles: 0, floorHeight: this._getLayerFloorHeight() });
+        if (includeSet && !includeSet.has(smid)) hidden = true;
+        if (!hidden && excludeSet && excludeSet.has(smid)) hidden = true;
+        if (!hidden && filter.predicate) {
+          const segs = segments ?? resolveFeature(ud.geoRef, bId).segments;
+          const box = measureSegments(mesh.geometry, segs, triCountsByEntry === null);
+          if (box && triCountsByEntry !== null) {
+            box.triangles = triCountsByEntry[ei]!;
+          }
+          const attrs = buildAttributes({ smid, box, triangles: 0, floorHeight });
           if (!filter.predicate({ ...attrs, smid })) hidden = true;
         }
       }
@@ -946,6 +1009,8 @@ export class FeatureStyleManager {
 
       // 烘焙目标状态到 data2
       const res2 = this._bakeStylesIntoBuffer(record.data2, record.width, pickInfo, mesh, targetStyles);
+      record.hasActive2 = res2.hasActive;
+      record.hasFade2 = res2.hasFade;
       record.texture2.needsUpdate = true;
 
       mat.userData.uBatchTex2.value = record.texture2;
@@ -973,18 +1038,20 @@ export class FeatureStyleManager {
       record.texture.needsUpdate = true;
       mat.userData.uBatchTex2.value = mat.userData.uBatchTex.value;
 
-      // 提交后必须把 prepareCrossFade 临时置位的东西全部还原：
-      // uBatchTexActive 按目标态重算，transparent 按目标态是否还有淡化单体恢复。
-      // 少了这一步，目标态没有任何单体样式时材质会永远挂在 transparent 上。
+      // 提交后还原 prepareCrossFade 临时置位的状态：若 prepareCrossFade 已缓存目标态标记，
+      // 直接复用避免把刚刚 data.set(data2) 的结果再完整重烘一遍
       const pickInfo = (mesh.userData as any).geoRef?.pickInfo;
       if (pickInfo) {
-        const { hasActive, hasFade } = this._bakeStylesIntoBuffer(
-          record.data,
-          record.width,
-          pickInfo,
-          mesh,
-          this.featureStyles
-        );
+        let hasActive: boolean;
+        let hasFade: boolean;
+        if (record.hasActive2 !== undefined && record.hasFade2 !== undefined) {
+          hasActive = record.hasActive2;
+          hasFade = record.hasFade2;
+        } else {
+          const res = this._bakeStylesIntoBuffer(record.data, record.width, pickInfo, mesh, this.featureStyles);
+          hasActive = res.hasActive;
+          hasFade = res.hasFade;
+        }
         if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = hasActive ? 1 : 0;
         if (!hasFade && mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
       } else if (mat.userData.uBatchTexActive) {

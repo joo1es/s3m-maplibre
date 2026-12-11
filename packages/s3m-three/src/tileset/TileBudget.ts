@@ -265,6 +265,49 @@ export class TileBudget {
     return total;
   }
 
+  /** 批量淘汰候选排序比较器：与 pickVictim 的优先级逐字一致（不可见优先 → lastSeen 最旧 → distance 最远） */
+  private static _cmpVictim(a: TileNode, b: TileNode): number {
+    const av = a.group.visible ? 1 : 0;
+    const bv = b.group.visible ? 1 : 0;
+    if (av !== bv) return av - bv;
+    const al = a.lastSeen ?? -1;
+    const bl = b.lastSeen ?? -1;
+    if (al !== bl) return al - bl;
+    return (b.distance ?? 0) - (a.distance ?? 0);
+  }
+
+  /** 单块节点淘汰后的父子重挂（与 evictOne 共用同一套拓扑维护逻辑） */
+  private _evictAndRelink(victim: TileNode, onEvicted?: (fp: TileFootprint) => void): void {
+    const parentUrl = victim.parentUrl ?? this.host.parentOf.get(victim.url);
+    const childUrls = getNodeChildUrls(victim);
+
+    const fp = this.evictTileNode(victim);
+    onEvicted?.(fp);
+
+    const pendingSiblings = childUrls.filter((u) => u !== victim.url && u !== parentUrl);
+    const loadedSiblings = pendingSiblings.filter((u) => this.host.nodes.has(u));
+    if (loadedSiblings.length) {
+      for (const k of loadedSiblings) {
+        const kn = this.host.nodes.get(k);
+        if (!kn) continue;
+        kn.parentUrl = parentUrl ?? undefined;
+        if (parentUrl) this.host.parentOf.set(k, parentUrl);
+        else this.host.parentOf.delete(k);
+      }
+    }
+    if (parentUrl && pendingSiblings.length) {
+      const pn = this.host.nodes.get(parentUrl);
+      if (pn) {
+        const merged = new Set<string>(pn.childUrls ?? []);
+        if (pn.childUrl) merged.add(pn.childUrl);
+        merged.delete(victim.url);
+        for (const k of pendingSiblings) merged.add(k);
+        pn.childUrls = [...merged];
+        pn.childUrl = pn.childUrls[0] ?? null;
+      }
+    }
+  }
+
   /**
    * 预算裁剪 —— 必须在可见性算完之后调用（make-before-break）：
    * 新瓦片已经落地、也已经决定由谁负责显示，这时候才把没人依赖的那块裁掉。
@@ -277,20 +320,22 @@ export class TileBudget {
    * 不再每轮重扫全表。
    */
   trimBudget(): boolean {
-    let removed = false;
-    let guard = 0;
-    // 在途的也算进"预期驻留数"：不然一批瓦片同时落地时会先把画面撑爆再疯狂裁
-    const overTiles = () => this.host.nodes.size + this.host.pending.size > this.host.maxTiles();
-    const iterationCap = this.host.nodes.size + this.host.maxTiles() + 16;
-
+    const maxTiles = this.host.maxTiles();
     const triangleCap = this.host.maxTriangles();
     const memoryCap = this.host.maxMemory();
     const checkTriangles = Number.isFinite(triangleCap);
     const checkMemory = Number.isFinite(memoryCap);
 
-    // 有限上限下进循环前只算一次，之后按淘汰 footprint 增量扣（#30）；均未开时一次全表统计都不做
     let triangles = checkTriangles ? this.residentTriangles() : 0;
     let memory = checkMemory ? this.residentMemory() : 0;
+
+    const isOver = (): boolean =>
+      this.host.nodes.size + this.host.pending.size > maxTiles ||
+      (checkTriangles && triangles > triangleCap) ||
+      (checkMemory && memory > memoryCap);
+
+    if (!isOver()) return false;
+
     const onEvicted = checkTriangles || checkMemory
       ? (fp: TileFootprint): void => {
           triangles -= fp.triangles;
@@ -298,15 +343,97 @@ export class TileBudget {
         }
       : undefined;
 
-    while (
-      (overTiles() ||
-        (checkTriangles && triangles > triangleCap) ||
-        (checkMemory && memory > memoryCap)) &&
-      guard++ <= iterationCap
-    ) {
-      if (!this.evictOne(this.host.nodes.size + this.host.pending.size > this.host.hardCap(), onEvicted)) break;
-      removed = true;
+    let removed = false;
+    let guard = 0;
+    const iterationCap = this.host.nodes.size + maxTiles + 16;
+    const hardCap = this.host.hardCap();
+    const isIncremental = this.host.lodTransition() === 'incremental';
+
+    // 批量快速路径：当没有超出 hardCap 且需要淘汰多块不可见叶子时，一次 O(N log N) 扫描排序，
+    // 消除 K 次全表 O(N) pickVictim 的 O(K×N) 二次开销。
+    // 只有遇到会改变父子拓扑的 refined 节点，或接近 hardCap 边界时，才走单步重扫。
+    while (isOver() && guard <= iterationCap) {
+      const allowUncovered = this.host.nodes.size + this.host.pending.size > hardCap;
+
+      // 第一优先级：先淘汰所有当前安全的 refined 节点（有已加载子瓦的父瓦）
+      let didRefined = false;
+      const refined = this.pickVictim(true, allowUncovered);
+      if (refined) {
+        this._evictAndRelink(refined, onEvicted);
+        removed = true;
+        guard++;
+        didRefined = true;
+        continue;
+      }
+
+      // 第二优先级：收集所有安全叶子候选并按完全相同的比较器排序，连续批量淘汰
+      const leaves: TileNode[] = [];
+      for (const node of this.host.nodes.values()) {
+        const childUrls = getNodeChildUrls(node);
+        let hasLoadedChild = false;
+        for (let i = 0; i < childUrls.length; i++) {
+          const u = childUrls[i]!;
+          if (u !== node.url && this.host.nodes.has(u)) {
+            hasLoadedChild = true;
+            break;
+          }
+        }
+        if (hasLoadedChild) continue;
+        if (!allowUncovered && node.group.visible) {
+          if (isIncremental) continue;
+          // 与 pickVictim 口径一致：脏数据（childUrl 指回自己）在此处 covered 为 true，不能卡死淘汰
+          let covered = childUrls.length > 0;
+          if (covered) {
+            for (let i = 0; i < childUrls.length; i++) {
+              const c = this.host.nodes.get(childUrls[i]!);
+              if (!c || !c.group.visible) {
+                covered = false;
+                break;
+              }
+            }
+          }
+          if (!covered) continue;
+        }
+        leaves.push(node);
+      }
+
+      if (leaves.length === 0) break;
+      leaves.sort(TileBudget._cmpVictim);
+
+      let evictedAny = false;
+      for (let i = 0; i < leaves.length && isOver() && guard <= iterationCap; i++) {
+        // 如果从 allowUncovered=true 降到了 hardCap 以内，必须重新按 allowUncovered=false 筛选
+        const nowAllowUncovered = this.host.nodes.size + this.host.pending.size > hardCap;
+        if (nowAllowUncovered !== allowUncovered) break;
+
+        const leaf = leaves[i]!;
+        if (!this.host.nodes.has(leaf.url)) continue;
+
+        const pUrl = leaf.parentUrl ?? this.host.parentOf.get(leaf.url);
+        this._evictAndRelink(leaf, onEvicted);
+        removed = true;
+        evictedAny = true;
+        guard++;
+
+        // 若该叶子是父节点最后一个已加载子瓦，父节点从 refined 降级成叶子，需重扫纳入候选
+        if (pUrl && this.host.nodes.has(pUrl)) {
+          const pn = this.host.nodes.get(pUrl)!;
+          const pChildren = getNodeChildUrls(pn);
+          let stillHasChild = false;
+          for (let j = 0; j < pChildren.length; j++) {
+            const cu = pChildren[j]!;
+            if (cu !== pn.url && this.host.nodes.has(cu)) {
+              stillHasChild = true;
+              break;
+            }
+          }
+          if (!stillHasChild) break;
+        }
+      }
+
+      if (!evictedAny && !didRefined) break;
     }
+
     return removed;
   }
 

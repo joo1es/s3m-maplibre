@@ -32,11 +32,10 @@ import {
 } from '../StyleMaterial.js';
 import {
   buildFeatureEdgeSegments,
-  buildPositionBatchMap,
+  buildPositionBatchLookup,
   buildThickLineGeometry,
   createLineSharedUniforms,
   createThickLineMaterial,
-  positionQuantKey,
   type LineSharedUniforms,
   type ThickLineMaterial,
   type ThickLineStyleUniforms,
@@ -603,15 +602,14 @@ export class EdgeDecorator {
     //    EdgesGeometry 只输出坐标不输出顶点号，只能拿端点坐标去查「位置 → batchId」表。
     //    没有这张表，单体一动棱线就留在原地——这正是「棱线跟随」的关键一环。
     const TOL = 0.005;
-    const batchMap = buildPositionBatchMap(mesh.geometry, TOL);
+    const batchLookup = buildPositionBatchLookup(mesh.geometry, TOL);
     let batchIds: Float32Array | undefined;
-    if (batchMap) {
+    if (batchLookup) {
       const segCount = segments.length / 6;
       batchIds = new Float32Array(segCount);
       for (let i = 0; i < segCount; i++) {
         const s = i * 6;
-        batchIds[i] =
-          batchMap.get(positionQuantKey(segments[s], segments[s + 1], segments[s + 2], 1 / TOL)) ?? -1;
+        batchIds[i] = batchLookup.get(segments[s]!, segments[s + 1]!, segments[s + 2]!) ?? -1;
       }
     }
 

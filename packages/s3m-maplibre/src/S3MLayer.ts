@@ -562,6 +562,8 @@ export class S3MLayer extends HostRenderer {
     return canvas.width / canvas.height;
   }
 
+  private readonly _mvpScratch = new Matrix4();
+
   render(gl: WebGLRenderingContext | WebGL2RenderingContext, arg: unknown, ...rest: unknown[]): void {
     const map = this.map;
     const anchor = this.viewer.sceneAnchor;
@@ -576,7 +578,7 @@ export class S3MLayer extends HostRenderer {
     const matrix = this._extractMatrix(arg);
     if (!matrix) return;
 
-    let mvpMat = new Matrix4().fromArray(matrix as number[]);
+    let mvpMat = this._mvpScratch.fromArray(matrix as number[]);
 
     // 宿主输入参数归一化：
     // - MapLibre 5.x / 6.x：第 2 参为 input 对象；
@@ -635,10 +637,13 @@ export class S3MLayer extends HostRenderer {
         anchor,
         sEast,
         sNorth,
-        worldFromLngLat:
-          this.viewer.geo && typeof this.viewer.geo.worldFromLngLat === 'function'
-            ? (lng, lat, alt) => this.viewer.geo!.worldFromLngLat!(lng, lat, alt)
-            : undefined,
+        worldFromLngLat: this.viewer.geo
+          ? typeof this.viewer.geo.worldPointFromLngLat === 'function'
+            ? (lng, lat, alt) => this.viewer.geo!.worldPointFromLngLat!(lng, lat, alt)
+            : typeof this.viewer.geo.worldFromLngLat === 'function'
+              ? (lng, lat, alt) => this.viewer.geo!.worldFromLngLat!(lng, lat, alt)
+              : undefined
+          : undefined,
       }) ?? [0, 0, 0];
 
     // 矩阵拼接（近缩放 / 正交混合 / 相机 ENU 反推）是 MapLibre 专属，留在上面；

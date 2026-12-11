@@ -100,6 +100,9 @@ export function createMapLibreGeoAdapter(map: MapLike | null): GeoAdapter | null
   const helper = extractWorldCoordinateHelper(map);
   if (!helper) return null;
   return {
+    worldPointFromLngLat(lng: number, lat: number, altitude = 0) {
+      return helper.worldFromLngLat(lng, lat, altitude);
+    },
     worldFromLngLat(lng: number, lat: number, altitude = 0) {
       const coord = helper.worldFromLngLat(lng, lat, altitude);
       // 极点钳制：±90° 时 cos 为 0，dLon1m 变 Infinity，差分点直接非法。
