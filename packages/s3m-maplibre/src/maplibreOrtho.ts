@@ -249,15 +249,20 @@ export function enableMapLibreOrtho(
       }
       return;
     }
-    const state = (t as any).__s3mOrtho as { enabled: boolean; orig: () => void } | undefined;
+    const state = (t as any).__s3mOrtho as { enabled: boolean; origFn: () => void; refs: number } | undefined;
     if (state) {
       state.enabled = enabled;
+      if (countedTransform !== t) {
+        state.refs++;
+        countedTransform = t;
+      }
       return;
     }
-    const orig = t._calcMatrices.bind(t);
-    (t as any).__s3mOrtho = { enabled, orig };
+    const origFn = t._calcMatrices;
+    (t as any).__s3mOrtho = { enabled, origFn, refs: 1 };
+    countedTransform = t;
     t._calcMatrices = function (this: AnyTransform) {
-      orig();
+      origFn.call(this);
       // 运行中切到 globe（setProjection 之后同一个 transform 也可能被复用）：
       // 这时候再套正交会把球面卷曲算进平面矩阵，整幅地图搓成一片
       const on = (this as any).__s3mOrtho?.enabled && !isGlobe(this);
@@ -277,6 +282,7 @@ export function enableMapLibreOrtho(
     };
   };
 
+  let countedTransform: AnyTransform | null = null;
   install();
 
   return {
@@ -303,9 +309,16 @@ export function enableMapLibreOrtho(
     },
     dispose: () => {
       const t = getTransform();
-      const state = t && (t as any).__s3mOrtho;
-      if (t && state) {
-        t._calcMatrices = state.orig;
+      if (!t || countedTransform !== t) {
+        countedTransform = null;
+        return;
+      }
+      countedTransform = null;
+      const state = (t as any).__s3mOrtho as { enabled: boolean; origFn: () => void; refs: number } | undefined;
+      if (state) {
+        state.refs = Math.max(0, state.refs - 1);
+        if (state.refs > 0) return;
+        t._calcMatrices = state.origFn;
         delete (t as any).__s3mOrtho;
         // 卸掉之后同样要重算：否则地图保留着最后一次正交的矩阵，
         // 静止画面上就是「关了正交但看起来还是正交」。

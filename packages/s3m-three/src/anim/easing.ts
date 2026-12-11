@@ -141,7 +141,7 @@ const SUBDIVISION_MAX_ITERATIONS = 12;
  * 牛顿迭代解 `x(t) = progress`，斜率过小时退化为二分，最后取 `y(t)`。
  */
 export function cubicBezier(x1: number, y1: number, x2: number, y2: number): EasingFn {
-  if (x1 === y1 && x2 === y2) return (t) => t;
+  if (x1 === y1 && x2 === y2) return (t) => (!Number.isFinite(t) || t <= 0 ? 0 : t >= 1 ? 1 : t);
   const ax = 1 - 3 * x2 + 3 * x1, bx = 3 * x2 - 6 * x1, cx = 3 * x1;
   const ay = 1 - 3 * y2 + 3 * y1, by = 3 * y2 - 6 * y1, cy = 3 * y1;
   const xAt = (t: number) => ((ax * t + bx) * t + cx) * t;
@@ -168,7 +168,7 @@ export function cubicBezier(x1: number, y1: number, x2: number, y2: number): Eas
     return t;
   };
 
-  return (t: number): number => (t <= 0 ? 0 : t >= 1 ? 1 : ((ay * (t = solveT(t)) + by) * t + cy) * t);
+  return (t: number): number => (!Number.isFinite(t) || t <= 0 ? 0 : t >= 1 ? 1 : ((ay * (t = solveT(t)) + by) * t + cy) * t);
 }
 
 /* ------------------------------------------------------------------ 离散 */
@@ -178,5 +178,8 @@ export function steps(count: number, position: 'start' | 'end' = 'end'): EasingF
   // Math.max(1, Math.floor(NaN)) = NaN，之后每次调用都返回 NaN。
   const n = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
   const bump = position === 'start' ? 1 : 0;
-  return (t: number): number => Math.min(1, (Math.floor(Math.min(1, Math.max(0, t)) * n) + bump) / n);
+  return (t: number): number => {
+    const clamped = Number.isFinite(t) ? Math.min(1, Math.max(0, t)) : 0;
+    return Math.min(1, (Math.floor(clamped * n) + bump) / n);
+  };
 }

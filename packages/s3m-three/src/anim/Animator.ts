@@ -419,14 +419,15 @@ export class Animator {
     }
 
     if (!track) {
-      // 新建 track = 动画真正启动，必须把空闲的帧循环踢起来，否则第一帧等不来
-      this.onActive?.();
+      // 先从共享 _buf 拷贝目标值，再触发 onActive()：防止 onActive 回调同步重入 animator.to() 覆写 _buf
       const created = isSpring ? new SpringTrack(key, channel) : new TweenTrack(key, channel);
       created.to.set(to.subarray(0, channel.dim));
       created.onComplete = opts.onComplete;
       created.start(now, opts);
       this._tracks.set(key, created);
       this._orderDirty = true;
+      // 新建 track = 动画真正启动，必须把空闲的帧循环踢起来，否则第一帧等不来
+      this.onActive?.();
       return;
     }
 

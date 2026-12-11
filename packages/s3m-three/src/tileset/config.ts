@@ -245,7 +245,7 @@ export function resolveAnchor(config: Record<string, unknown>): Anchor {
   const centerLon = b ? (b.left + b.right) / 2 : undefined;
   const centerLat = b ? (b.bottom + b.top) / 2 : undefined;
   // ENU 原点在椭球面上，position.z 就是它的高度；用 heightRange.min 会引入垂直偏移
-  const z = p?.z ?? 0;
+  const z = typeof p?.z === 'number' && Number.isFinite(p.z) ? p.z : 0;
 
   if (!okP) return { lon: centerLon ?? 0, lat: centerLat ?? 0, height: 0 };
 

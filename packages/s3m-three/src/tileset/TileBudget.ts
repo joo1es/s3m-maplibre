@@ -28,6 +28,8 @@ export interface TileBudgetHost {
   readonly stats: Stats;
   /** 子瓦 URL → 父瓦 URL */
   readonly parentOf: Map<string, string>;
+  /** 当前担任回退/互补淡出职责的瓦片 URL（不可被安全淘汰踢出洞） */
+  readonly fallbackNodes?: ReadonlySet<string>;
   /** 淘汰回调：调用方负责把场景对象与拾取表清掉 */
   onTileRemoved(node: TileNode): void;
   /** 瓦片数软上限（`S3MTileset.maxTiles`，公开可改） */
@@ -111,16 +113,9 @@ export class TileBudget {
 
   /** 记录瓦片引用的纹理 key，并递增其引用计数 */
   registerTileTextures(url: string, textureKeys: string[]): void {
-    // 同一个 url 重新登记（LOD 重载 / 换高清图后重拼）时，先把上一次的计数减回去：
-    // 直接覆盖 map 会让旧键的引用数永远悬着，共享纹理再也回收不掉。
+    // 同一个 url 重新登记（LOD 重载 / 换高清图后重拼）时，先递增新键再递减旧键：
+    // 既避免仍被本瓦片引用的共享纹理被误 dispose，又能在旧键归零时同步释放 GPU 纹理。
     const prev = this._tileTextureKeys.get(url);
-    if (prev) {
-      for (const key of prev) {
-        const n = (this._textureRefs.get(key) ?? 0) - 1;
-        if (n > 0) this._textureRefs.set(key, n);
-        else this._textureRefs.delete(key);
-      }
-    }
     this._tileTextureKeys.set(url, textureKeys);
     const node = this.host.nodes.get(url);
     if (node) {
@@ -128,6 +123,23 @@ export class TileBudget {
     }
     for (const key of textureKeys) {
       this._textureRefs.set(key, (this._textureRefs.get(key) ?? 0) + 1);
+    }
+    if (prev) {
+      for (const key of prev) {
+        const cur = this._textureRefs.get(key);
+        if (cur === undefined) continue;
+        const n = cur - 1;
+        if (n > 0) {
+          this._textureRefs.set(key, n);
+        } else {
+          this._textureRefs.delete(key);
+          const tex = this.host.textureCache.get(key);
+          if (tex) {
+            tex.dispose?.();
+            this.host.textureCache.delete(key);
+          }
+        }
+      }
     }
   }
 
@@ -216,7 +228,9 @@ export class TileBudget {
         else this.host.parentOf.delete(k);
       }
     }
-    if (parentUrl && pendingSiblings.length) {
+    // 只有当被淘汰节点存在「仍然留驻在 nodes 里」的已加载子瓦时（中间层淘汰），才把子瓦改挂到父级；
+    // 淘汰叶子节点时绝不能把叶子的未加载/404 childUrls 写进父级，否则再次拉近会永久跳过该层或卡死在 404。
+    if (parentUrl && loadedSiblings.length && pendingSiblings.length) {
       const pn = this.host.nodes.get(parentUrl);
       if (pn) {
         const merged = new Set<string>(pn.childUrls ?? []);
@@ -276,8 +290,8 @@ export class TileBudget {
     return (b.distance ?? 0) - (a.distance ?? 0);
   }
 
-  /** 单块节点淘汰后的父子重挂（与 evictOne 共用同一套拓扑维护逻辑） */
-  private _evictAndRelink(victim: TileNode, onEvicted?: (fp: TileFootprint) => void): void {
+  /** 单块节点淘汰后的父子重挂（与 evictOne / _reclaimFarSubtiles 共用同一套拓扑维护逻辑） */
+  evictAndRelink(victim: TileNode, onEvicted?: (fp: TileFootprint) => void): void {
     const parentUrl = victim.parentUrl ?? this.host.parentOf.get(victim.url);
     const childUrls = getNodeChildUrls(victim);
 
@@ -295,7 +309,9 @@ export class TileBudget {
         else this.host.parentOf.delete(k);
       }
     }
-    if (parentUrl && pendingSiblings.length) {
+    // 只有当被淘汰节点存在「仍然留驻在 nodes 里」的已加载子瓦时（中间层淘汰），才把子瓦改挂到父级；
+    // 淘汰叶子节点时绝不能把叶子的未加载/404 childUrls 写进父级，否则再次拉近会永久跳过该层或卡死在 404。
+    if (parentUrl && loadedSiblings.length && pendingSiblings.length) {
       const pn = this.host.nodes.get(parentUrl);
       if (pn) {
         const merged = new Set<string>(pn.childUrls ?? []);
@@ -359,7 +375,7 @@ export class TileBudget {
       let didRefined = false;
       const refined = this.pickVictim(true, allowUncovered);
       if (refined) {
-        this._evictAndRelink(refined, onEvicted);
+        this.evictAndRelink(refined, onEvicted);
         removed = true;
         guard++;
         didRefined = true;
@@ -380,7 +396,7 @@ export class TileBudget {
         }
         if (hasLoadedChild) continue;
         if (!allowUncovered && node.group.visible) {
-          if (isIncremental) continue;
+          if (isIncremental || this.host.fallbackNodes?.has(node.url)) continue;
           // 与 pickVictim 口径一致：脏数据（childUrl 指回自己）在此处 covered 为 true，不能卡死淘汰
           let covered = childUrls.length > 0;
           if (covered) {
@@ -410,7 +426,7 @@ export class TileBudget {
         if (!this.host.nodes.has(leaf.url)) continue;
 
         const pUrl = leaf.parentUrl ?? this.host.parentOf.get(leaf.url);
-        this._evictAndRelink(leaf, onEvicted);
+        this.evictAndRelink(leaf, onEvicted);
         removed = true;
         evictedAny = true;
         guard++;
@@ -456,7 +472,7 @@ export class TileBudget {
       if (refined !== allowRefined) continue;
       // 正在显示且没有可见子瓦接手 → 踢了就是洞
       if (!allowUncovered && node.group.visible) {
-        if (this.host.lodTransition() === 'incremental') {
+        if (this.host.lodTransition() === 'incremental' || this.host.fallbackNodes?.has(node.url)) {
           continue;
         }
         // 「已覆盖」必须是**全部**子瓦都在显示，不能是 some：

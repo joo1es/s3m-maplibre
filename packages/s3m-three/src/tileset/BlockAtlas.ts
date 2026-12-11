@@ -239,7 +239,7 @@ export class BlockAtlas {
     for (const { tex, plan } of plans.values()) {
       addItem(tex as never);
       for (const n of plan.names) {
-        const recs = this.host.leafRequestCache.get(n);
+        const recs = this.getLeafRecords(n);
         if (!recs) continue;
         for (const r of recs) addItem(r);
       }
@@ -251,7 +251,7 @@ export class BlockAtlas {
     for (const [id, { tex, plan }] of plans) {
       const sprites = new Map<string, LeafSprite>();
       for (const n of plan.names) {
-        const recs = this.host.leafRequestCache.get(n);
+        const recs = this.getLeafRecords(n);
         if (!recs) continue;
         for (const r of recs) sprites.set(r.id, { source: n, image: r });
       }
@@ -345,12 +345,12 @@ export class BlockAtlas {
       };
 
       // 候选只可能是普通请求名的第一条记录；Tex pack 段是子精灵，不是整图（与旧实现一致）。
-      let candidate = this.host.externalAtlasCache.get(id);
+      let candidate = this.getExternalAtlas(id);
       if (candidate === null) continue; // 已判定不可用
       if (candidate === undefined) {
         candidate = null;
         for (const n of plan.plain) {
-          const recs = this.host.leafRequestCache.get(n);
+          const recs = this.getLeafRecords(n);
           // ★ 按名字挑，不能盲取 `recs[0]`：一个 .texblock 里常常装多条记录
           //   （Tile_6_000000 实测 16 条），第一条未必是这张图集。实测 3D-CBD-2 的
           //   子瓦就是这样：元信息要 1536x1024，取第一条拿到 384x256（0.25 倍），
@@ -364,10 +364,10 @@ export class BlockAtlas {
             break;
           }
         }
-        // 记录还没到手（.texblock 这轮失败、正在冷却重试）就**不能写 null**：
-        // null 是「确认没有可用整图」的永久结论，一次 5xx 会让这张图集在整个会话里
-        // 再也不升级（一直糊着），而且没人会再试。
-        if (!candidate && plan.plain.some((n) => this._leafCooldown.has(n))) continue;
+        // 记录还没到手（正在冷却重试，或刚拉回就被小容量 LRU 挤出）就不能写永久 null
+        if (!candidate && plan.plain.some((n) => this._leafCooldown.has(n) || !this.host.leafRequestCache.has(n))) {
+          continue;
+        }
         this.putExternalAtlas(id, candidate);
       }
       if (candidate) {

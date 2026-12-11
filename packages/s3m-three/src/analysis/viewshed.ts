@@ -81,7 +81,7 @@ export function computeViewshed(
       const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
       const idx = iy * grid + ix;
 
-      if (dist > radius || dist < 1e-6) {
+      if (!Number.isFinite(dist) || dist > radius || dist < 1e-6) {
         raster[idx] = -1;
         continue;
       }

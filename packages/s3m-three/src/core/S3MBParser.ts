@@ -483,7 +483,7 @@ export async function parseSkeletons(
 function parseTextures(r: BinaryReader): Record<string, S3MTexture> {
   const streamSize = r.u32();
   const start = r.offset;
-  const end = start + streamSize;
+  const end = Math.min(r.view.byteLength, start + streamSize);
 
   const count = r.u32();
   const textures: Record<string, S3MTexture> = {};
@@ -491,6 +491,10 @@ function parseTextures(r: BinaryReader): Record<string, S3MTexture> {
   const dropped: string[] = [];
 
   for (let i = 0; i < count; i++) {
+    if (r.offset + 4 > end) {
+      dropped.push(`…记录头被流尾截断（第 ${i}/${count} 条）`);
+      break;
+    }
     const code = r.string();
     r.align4(start);
 

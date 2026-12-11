@@ -304,9 +304,13 @@ export class StyleController {
   onStyleChannelWrote(key: string): void {
     if (key === 'opacity') {
       this.applyOpacity();
+      this.host.sel.syncStyle();
       return;
     }
     this.applyStyleUniforms();
+    if (key === 'selectElevation' || key === 'selectColor' || key === 'selectOpacity') {
+      this.host.sel.syncStyle();
+    }
     if (
       key === 'edgeColor' ||
       key === 'edgeWidth' ||
@@ -448,9 +452,10 @@ export class StyleController {
         if (isPointCloudObject(p.mesh)) continue;
         const m = styledMaterialOf(p.mesh);
         if (!m) continue;
-        // 有单体淡化 / 正在淡入的材质，transparent 由各自的流程管，这里不要抢
-        if (m.userData.uBatchTexActive?.value) continue;
-        if ((m.userData.uTileFade?.value ?? 1) < 1) continue;
+        // 关全局半透明时，有单体淡化的材质保留透明开关；但开全局半透明时必须放行，
+        // 否则仅改色/抬升的单体（uBatchTexActive=1）会永久卡在 transparent=false
+        if (!transparent && m.userData.uBatchTexActive?.value) continue;
+        if (!transparent && (m.userData.uTileFade?.value ?? 1) < 1) continue;
         // 数据集自己覆盖过透明度的，混合开关归数据集 —— 这里改了会让它 alpha 失效
         if (m.userData.s3mDatasetOpacity !== undefined) continue;
         // 材质自身可能是 blend / 顶点 alpha 透明（s3mOpts.transparent），
@@ -565,6 +570,8 @@ export class StyleController {
       'uBatchTexWidth',
       'uBatchTexActive',
       'uTileFade',
+      'uTilePivot',
+      'uInvTileScale',
     ] as const;
     for (const p of this.host.picks.pickables.values()) {
       const mesh = p.mesh;
@@ -586,7 +593,13 @@ export class StyleController {
       for (const key of PRESERVED) {
         const src = old.userData[key] as { value: unknown } | undefined;
         const dst = fresh.userData[key] as { value: unknown } | undefined;
-        if (src && dst) dst.value = src.value;
+        if (src && dst) {
+          if (src.value instanceof THREE.Vector3 && dst.value instanceof THREE.Vector3) {
+            dst.value.copy(src.value);
+          } else {
+            dst.value = src.value;
+          }
+        }
       }
       // 数据集样式的标记是普通值，不是 { value }，单独搬
       const dsOpacity = (old.userData as { s3mDatasetOpacity?: number }).s3mDatasetOpacity;
@@ -595,6 +608,10 @@ export class StyleController {
         (fresh.userData as { s3mDatasetOpacity?: number }).s3mDatasetOpacity = dsOpacity;
         // 混合开关也要跟着回来：新材质是按 opts.transparent 建的，数据集半透明会被丢
         restoreBaseBlendState(fresh, dsOpacity < 0.999, this.host.style.depthWrite !== false);
+      } else if (old.transparent || this.host.opacityTransparent()) {
+        // 图层级半透明或单体淡化开启的 transparent 状态在重建后一并保留
+        fresh.transparent = old.transparent;
+        fresh.depthWrite = old.depthWrite;
       }
       if (dsShading !== undefined) {
         (fresh.userData as { s3mDatasetShading?: 'flat' | 'smooth' }).s3mDatasetShading = dsShading;
@@ -602,6 +619,19 @@ export class StyleController {
         if (u) u.value = dsShading !== 'smooth' ? 1 : 0;
       }
       mesh.material = fresh;
+      // 重建生成了新的 batch uniform 包装对象，同步重绑逐网格棱线与外扩壳的引用，
+      // 否则后续 setFeatureStyle 移动/隐藏建筑时，棱线/轮廓会滞留在旧状态
+      const ud = mesh.userData as { edges?: THREE.Mesh | null; edgeHull?: THREE.Mesh | null };
+      const rebind = (deco: THREE.Mesh | null | undefined): void => {
+        const dm = deco?.material as THREE.ShaderMaterial | undefined;
+        if (!dm?.uniforms || !fresh.userData.uBatchTex) return;
+        if ('uBatchTex' in dm.uniforms) dm.uniforms.uBatchTex = fresh.userData.uBatchTex;
+        if ('uBatchTex2' in dm.uniforms) dm.uniforms.uBatchTex2 = fresh.userData.uBatchTex2;
+        if ('uBatchTexWidth' in dm.uniforms) dm.uniforms.uBatchTexWidth = fresh.userData.uBatchTexWidth;
+        if ('uBatchTexActive' in dm.uniforms) dm.uniforms.uBatchTexActive = fresh.userData.uBatchTexActive;
+      };
+      rebind(ud.edges);
+      rebind(ud.edgeHull);
       old.dispose();
     }
   }

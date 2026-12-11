@@ -102,7 +102,8 @@ export function unprojectNdc(
   const y = m[1]! * ndcX + m[5]! * ndcY + m[9]! * z + m[13]!;
   const zz = m[2]! * ndcX + m[6]! * ndcY + m[10]! * z + m[14]!;
   const w = m[3]! * ndcX + m[7]! * ndcY + m[11]! * z + m[15]!;
-  const iw = Math.abs(w) > 1e-12 ? 1 / w : 1;
+  if (!Number.isFinite(w) || Math.abs(w) <= 1e-12) return [NaN, NaN, NaN];
+  const iw = 1 / w;
   return [x * iw, y * iw, zz * iw];
 }
 

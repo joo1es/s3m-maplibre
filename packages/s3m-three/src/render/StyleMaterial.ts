@@ -37,6 +37,7 @@ export {
   createSharedUniforms,
   GLSL_BATCH_PATH_UNIFORMS,
   GLSL_SAMPLE_BATCH,
+  GLSL_BATCH_ROW_SAMPLERS,
   FEATURE_HIDDEN_SENTINEL,
   glslBatchPathTransform,
   createBatchPathUniforms,

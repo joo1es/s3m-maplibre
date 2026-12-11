@@ -88,15 +88,16 @@ function halveRgba(
   const row = w * 4;
   for (let y = 0; y < nh; y++) {
     const r0 = y * 2 * row;
-    const r1 = r0 + row;
+    const r1 = y * 2 + 1 < h ? r0 + row : r0;
     let o = y * nw * 4;
     for (let x = 0; x < nw; x++) {
+      const x1Off = x * 2 + 1 < w ? 4 : 0;
       const i0 = r0 + x * 8;
       const i1 = r1 + x * 8;
-      out[o++] = (src[i0] + src[i0 + 4] + src[i1] + src[i1 + 4]) >> 2;
-      out[o++] = (src[i0 + 1] + src[i0 + 5] + src[i1 + 1] + src[i1 + 5]) >> 2;
-      out[o++] = (src[i0 + 2] + src[i0 + 6] + src[i1 + 2] + src[i1 + 6]) >> 2;
-      out[o++] = (src[i0 + 3] + src[i0 + 7] + src[i1 + 3] + src[i1 + 7]) >> 2;
+      out[o++] = (src[i0] + src[i0 + x1Off] + src[i1] + src[i1 + x1Off]) >> 2;
+      out[o++] = (src[i0 + 1] + src[i0 + x1Off + 1] + src[i1 + 1] + src[i1 + x1Off + 1]) >> 2;
+      out[o++] = (src[i0 + 2] + src[i0 + x1Off + 2] + src[i1 + 2] + src[i1 + x1Off + 2]) >> 2;
+      out[o++] = (src[i0 + 3] + src[i0 + x1Off + 3] + src[i1 + 3] + src[i1 + x1Off + 3]) >> 2;
     }
   }
   return { rgba: out, width: nw, height: nh };

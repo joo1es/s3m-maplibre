@@ -31,7 +31,13 @@ export class HeightIndex {
     const min = this._box.min.z;
     const max = this._box.max.z;
     if (!Number.isFinite(min) || !Number.isFinite(max)) return;
+    const prev = this._meshHeight.get(mesh);
     this._meshHeight.set(mesh, { min, max });
+    // 已存在且旧值卡在边界、新值向内收缩时必须重算，否则后续 remove 会跳过边界重算导致范围永久卡死
+    if (prev && ((prev.min === this._min && min > prev.min) || (prev.max === this._max && max < prev.max))) {
+      this._recompute();
+      return;
+    }
     if (min < this._min) this._min = min;
     if (max > this._max) this._max = max;
     this._push();

@@ -174,7 +174,7 @@ export function packAtlases(tp: Record<string, AtlasLike>): PackedAtlases | null
         height: shelf.height,
         data,
         offsets: shelf.offsets,
-        compressType: firstTex.compressType || 14,
+        compressType: firstTex.compressType || (firstKind === 'dxt1' ? 0 : 14),
         pixelFormat: dxtPixelFormatOf(firstKind),
       };
     }

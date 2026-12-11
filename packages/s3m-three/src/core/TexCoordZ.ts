@@ -145,7 +145,7 @@ export function texMipLevel(
   const dMin = Math.min(dotX, dotY);
   const off = clamp((dMax - dMin) / Math.max(dMax + dMin, 1e-8), 0, 1);
   const d = dMax * (1 - off) + dMin * off;
-  return clamp(0.5 * Math.log2(Math.max(d, 1e-8)), 0, maxMip - MIP_LIMIT_BIAS);
+  return clamp(0.5 * Math.log2(Math.max(d, 1e-8)), 0, Math.max(0, maxMip - MIP_LIMIT_BIAS));
 }
 
 /**

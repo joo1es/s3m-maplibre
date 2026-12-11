@@ -77,12 +77,13 @@ export function hasOffThreadAtlasDecode(): boolean {
  * 已经是 RGBA 的条目会被跳过（解码本来就是零成本）。
  */
 export async function predecodeAtlases(items: AtlasDecodeItem[]): Promise<number> {
-  const fn = _offThread;
-  if (!fn || items.length === 0) return 0;
-
-  // 本次调用**真正拿到引用**的缓冲。release 只扣这些 —— 见 releasePredecodedAtlases。
+  // 即使走早退（无离线程解码器 / 空数组），也登记空 granted 集合：
+  // 调用方的 finally 会把同一个 items 传给 releasePredecodedAtlases，有空集合就会跳过扣减，
+  // 避免误扣并发瓦片的引用（同时保留调用方传新建数组字面量 [item] 释放的兼容路径）。
   const granted = new Set<Uint8Array>();
   _granted.set(items, granted);
+  const fn = _offThread;
+  if (!fn || items.length === 0) return 0;
 
   // 只送真正需要解块的（DXT 族），RGBA 原样不送；按源缓冲对象去重
   const seen = new Set<Uint8Array>();

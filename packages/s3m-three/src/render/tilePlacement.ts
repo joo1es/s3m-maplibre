@@ -112,8 +112,13 @@ export function computeTilePlacement(input: TilePlacementInput): TilePlacement |
   if (!Number.isFinite(sTileEast) || sTileEast <= 0 || !Number.isFinite(sTileNorth) || sTileNorth <= 0) return null;
 
   // 3) 精确的场景 ENU 位置（与 `_enuMatrix` 互逆），再扣掉父级的偏移
+  // 跨 ±180° 日界线时 Web Mercator [0, 1) 的 x 会跳变 ±1，折叠到 [-0.5, 0.5] 取最短弧
+  let dxMerc = tMerc.x - sceneAnchor.x;
+  if ((!geo || sSceneEast < 1e-4) && Math.abs(dxMerc) > 0.5) {
+    dxMerc -= Math.round(dxMerc);
+  }
   const position: [number, number, number] = [
-    (tMerc.x - sceneAnchor.x) / sSceneEast - datasetOffset[0],
+    dxMerc / sSceneEast - datasetOffset[0],
     -(tMerc.y - sceneAnchor.y) / sSceneNorth - datasetOffset[1],
     (tMerc.z - sceneAnchor.z) / sSceneUp - datasetOffset[2],
   ];

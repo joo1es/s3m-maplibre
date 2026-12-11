@@ -78,7 +78,10 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
     return { array: new Ctor(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)), components, normalized };
   }
 
-  const count = Math.floor(data.byteLength / actualStride);
+  const count =
+    data.byteLength >= actualOffset + itemBytes
+      ? Math.floor((data.byteLength - actualOffset - itemBytes) / actualStride) + 1
+      : 0;
   const out = new Ctor(count * components);
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   for (let i = 0; i < count; i++) {
@@ -115,17 +118,23 @@ function colorData(attr: VertexAttribute | null, vertexCount: number): Float32Ar
     out.fill(1);
     return out;
   }
-  const src = attr.data;
   const comp = attr.components ?? 4;
   const scale = attr.dtype === 'u8' ? 1 / 255 : 1;
+  // 非 u8 或含步长/偏移的交错属性先走 deinterleave 按真实 dtype 解包，避免把 f32 原始字节当 RGB
+  const needsDeinterleave =
+    attr.dtype !== 'u8' ||
+    (attr.stride != null && attr.stride !== 0 && attr.stride !== comp) ||
+    (attr.offsetInBytes != null && attr.offsetInBytes !== 0);
+  const src: ArrayLike<number> = needsDeinterleave ? deinterleave(attr).array : attr.data;
+  const fallbackVal = attr.dtype === 'u8' ? 255 : 1;
   // 只有 RGB 的旧数据补 alpha = 1，避免留下 0（那会整片全透明）
   const hasAlpha = comp >= 4;
   for (let i = 0; i < vertexCount; i++) {
     const o = i * comp;
-    out[i * 4] = (src[o] ?? 255) * scale;
-    out[i * 4 + 1] = (src[o + 1] ?? 255) * scale;
-    out[i * 4 + 2] = (src[o + 2] ?? 255) * scale;
-    out[i * 4 + 3] = hasAlpha ? (src[o + 3] ?? 255) * scale : 1;
+    out[i * 4] = (src[o] ?? fallbackVal) * scale;
+    out[i * 4 + 1] = (src[o + 1] ?? fallbackVal) * scale;
+    out[i * 4 + 2] = (src[o + 2] ?? fallbackVal) * scale;
+    out[i * 4 + 3] = hasAlpha ? (src[o + 3] ?? fallbackVal) * scale : 1;
   }
   return out;
 }
@@ -464,6 +473,16 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
         // 第 4 分量（w）不是空间轴，原样带过去
         for (let k = 3; k < posComps; k++) posOut[o + k] = posArr[i * srcComps + k] ?? 0;
       }
+    } else if ((attrs.position.components ?? 3) !== posComps) {
+      // 混合 3/4 分量且单位矩阵时按 srcComps 步长拷贝前 posComps 分量，避免把 w0 拷进 x1
+      const posArr = attrs.position.array;
+      const srcComps = attrs.position.components ?? 3;
+      const posOut = mergedPos.array as Float32Array;
+      for (let i = 0; i < vCount; i++) {
+        const s = i * srcComps;
+        const o = (vertexOffset + i) * posComps;
+        for (let k = 0; k < posComps; k++) posOut[o + k] = posArr[s + k] ?? 0;
+      }
     } else {
       copyAttrBlock(mergedPos, attrs.position, vertexOffset, vCount);
     }
@@ -659,9 +678,10 @@ function primitiveOf(
   const vertexCount = geo.vertexPackage.verticesCount || 0;
   const index = preIndex !== undefined ? preIndex : indexData(pack);
   const attrs: PrimitiveAttributes = { ...asm.attrs };
+  const posStride = attrs.position.components ?? 3;
   // 数据没带法线的三角网格：必须按索引后的连续顶点算，否则法线朝向错乱甚至 NaN 死黑面
   if (!isLinePrimitive(pack.primitiveType) && pack.primitiveType !== POINT_PRIMITIVE_TYPE && !attrs.normal) {
-    attrs.normal = plainF32(computeVertexNormals(attrs.position.array, index, vertexCount), 3);
+    attrs.normal = plainF32(computeVertexNormals(attrs.position.array, index, vertexCount, posStride), 3);
   }
   return {
     skeletonName,
@@ -673,7 +693,7 @@ function primitiveOf(
     indexCount: pack.indexCount || 0,
     attributes: attrs,
     index,
-    bounds: computeBounds(attrs.position.array, vertexCount),
+    bounds: computeBounds(attrs.position.array, vertexCount, posStride),
   };
 }
 

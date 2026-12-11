@@ -106,7 +106,8 @@ export function enuToLngLat(
   const dLatApprox = north / M0;
   const latMid = lat0 + dLatApprox * 0.5;
   const M_mid = meridianRadius(latMid);
-  const latRad = lat0 + north / M_mid;
+  const HALF_PI = Math.PI * 0.5;
+  const latRad = Math.max(-HALF_PI, Math.min(HALF_PI, lat0 + north / M_mid));
 
   const N_lat = primeVerticalRadius(latRad);
   const cosLat = Math.cos(latRad);

@@ -75,7 +75,9 @@ export function s3m1ChildUrl(tileUrl: string, child: string | null | undefined):
   const name = child.replace(/\.(osgb|s3mb|s3m)$/i, '.s3m');
   // 根瓦地址：  <前缀>/datas/<数据源>/<瓦片目录>/<文件名>.s3m
   // 子瓦地址：  <前缀>/datas/<数据源>/data/path/<瓦片目录>/<子瓦名>.s3m
-  const parts = tileUrl.split('/');
+  const cut = tileUrl.search(/[?#]/);
+  const cleanUrl = cut < 0 ? tileUrl : tileUrl.slice(0, cut);
+  const parts = cleanUrl.split('/');
   const file = parts.pop() ?? '';
   const dir = parts.pop() ?? '';
   const datasIdx = parts.lastIndexOf('datas');
