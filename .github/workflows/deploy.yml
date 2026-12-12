@@ -42,9 +42,10 @@ jobs:
 
       - name: Prepare site directory
         run: |
-          mkdir -p _site
+          mkdir -p _site _site/packages/s3m-three _site/packages/s3m-maplibre
           cp -r demo _site/demo
-          cp -r packages _site/packages
+          cp -r packages/s3m-three/dist _site/packages/s3m-three/dist
+          cp -r packages/s3m-maplibre/dist _site/packages/s3m-maplibre/dist
           cp -r docs _site/docs
           # smart-city/ 是独立 vite 项目：单独构建成静态页再拷进 _site。
           # 配置里 base: './' + worker 用 import.meta.url，放 Pages 子路径不会 404。

@@ -21,6 +21,7 @@
 import * as THREE from 'three';
 import { normalizePassSize } from '../postPass.js';
 import type { Vec3 } from '../../analysis/measure.js';
+import { runWithAuxSceneMaterials, type AuxPassOptions } from './auxScenePass.js';
 
 export interface DepthCaptureContext {
   renderer: () => THREE.WebGLRenderer | null;
@@ -38,16 +39,80 @@ function attachProxy(scene: THREE.Scene, include?: readonly THREE.Object3D[]): (
   };
 }
 
-/** 统一接管/恢复离屏深度渲染上下文（resetState + 清屏白 + overrideMaterial + 代理几何） */
+/** 按渲染器实例缓存复用的分析离屏 RT 与静态基础材质，避免连续查询反复分配/重编译着色器 */
+interface DepthPassResources {
+  skylineRt: THREE.WebGLRenderTarget | null;
+  skylineMat: THREE.MeshDepthMaterial;
+  radialRt: THREE.WebGLRenderTarget | null;
+  radialMat: THREE.ShaderMaterial;
+}
+
+const _passResources = new WeakMap<THREE.WebGLRenderer, DepthPassResources>();
+
+function getPassResources(r: THREE.WebGLRenderer): DepthPassResources {
+  let res = _passResources.get(r);
+  if (!res) {
+    res = {
+      skylineRt: null,
+      skylineMat: new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking }),
+      radialRt: null,
+      radialMat: new THREE.ShaderMaterial({
+        uniforms: {
+          uOrigin: { value: new THREE.Vector3() },
+          uMaxDist: { value: 1 },
+        },
+        clipping: true,
+        vertexShader: /* glsl */ `
+          #include <clipping_planes_pars_vertex>
+          varying vec3 vWorld;
+          void main() {
+            vec4 world = modelMatrix * vec4( position, 1.0 );
+            vWorld = world.xyz;
+            vec4 mvPosition = viewMatrix * world;
+            #include <clipping_planes_vertex>
+            gl_Position = projectionMatrix * mvPosition;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          #include <common>
+          #include <packing>
+          #include <clipping_planes_pars_fragment>
+          uniform vec3 uOrigin;
+          uniform float uMaxDist;
+          varying vec3 vWorld;
+          void main() {
+            #include <clipping_planes_fragment>
+            float d = clamp( length( vWorld - uOrigin ) / uMaxDist, 0.0, 1.0 );
+            gl_FragColor = packDepthToRGBA( d );
+          }
+        `,
+      }),
+    };
+    _passResources.set(r, res);
+  }
+  return res;
+}
+
+function ensurePooledTarget(
+  slot: THREE.WebGLRenderTarget | null,
+  w: number,
+  h: number
+): THREE.WebGLRenderTarget {
+  if (slot && slot.width === w && slot.height === h) return slot;
+  slot?.dispose();
+  return makeTarget(w, h);
+}
+
+/** 统一接管/恢复离屏深度渲染上下文（resetState + 清屏白 + 状态同步材质/粗筛 + 代理几何） */
 function withDepthPass<T>(
   r: THREE.WebGLRenderer,
   scene: THREE.Scene,
   rt: THREE.WebGLRenderTarget,
   mat: THREE.Material,
+  auxOptions: AuxPassOptions,
   include: readonly THREE.Object3D[] | undefined,
   fn: () => T
 ): T {
-  const prevOverride = scene.overrideMaterial;
   const target = r.getRenderTarget();
   const toneMapping = r.toneMapping;
   const colorSpace = r.outputColorSpace;
@@ -65,11 +130,9 @@ function withDepthPass<T>(
     r.outputColorSpace = THREE.LinearSRGBColorSpace;
     r.autoClear = true;
     r.setClearColor(0xffffff, 1); // 白 = 背景/远平面（与 packDepthToRGBA(1) 一致）
-    scene.overrideMaterial = mat;
-    return fn();
+    return runWithAuxSceneMaterials(scene, mat, auxOptions, fn);
   } finally {
     detach();
-    scene.overrideMaterial = prevOverride;
     // 出口再 resetState 一次：fn() 里可能已经绕过 three 直接调过 GL，
     // three 的状态缓存与真实 GL 不一致时，下一趟宿主绘制会深度测试失效
     r.resetState();
@@ -79,8 +142,6 @@ function withDepthPass<T>(
     r.outputColorSpace = colorSpace;
     r.autoClear = autoClear;
     r.setClearColor(clearColor, clearAlpha);
-    mat.dispose();
-    rt.dispose();
   }
 }
 
@@ -137,9 +198,9 @@ export function captureSkylineDepth(
   if (!size) return null;
   const w = size.width;
   const h = size.height;
-  const rt = makeTarget(w, h);
-  const depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-  const rgba = withDepthPass(r, scene, rt, depthMat, include, () => {
+  const pool = getPassResources(r);
+  const rt = (pool.skylineRt = ensurePooledTarget(pool.skylineRt, w, h));
+  const rgba = withDepthPass(r, scene, rt, pool.skylineMat, { mode: 'depth' }, include, () => {
     r.clear();
     camera.updateMatrixWorld();
     r.render(scene, camera);
@@ -222,39 +283,25 @@ export function captureRadialCube(
   // 会造出 far <= near 的奇异相机（投影矩阵全 0 / Inf），整张深度图报废。
   const far = Number.isFinite(maxDist) && maxDist > 1 ? maxDist : 1;
   const near = Math.min(0.1, far * 0.01);
-  const rt = makeTarget(s, s);
-  const mat = new THREE.ShaderMaterial({
-    uniforms: {
-      uOrigin: { value: new THREE.Vector3(origin[0], origin[1], origin[2]) },
-      uMaxDist: { value: far },
-    },
-    vertexShader: /* glsl */ `
-      varying vec3 vWorld;
-      void main() {
-        vec4 world = modelMatrix * vec4( position, 1.0 );
-        vWorld = world.xyz;
-        gl_Position = projectionMatrix * viewMatrix * world;
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      #include <common>
-      #include <packing>
-      uniform vec3 uOrigin;
-      uniform float uMaxDist;
-      varying vec3 vWorld;
-      void main() {
-        float d = clamp( length( vWorld - uOrigin ) / uMaxDist, 0.0, 1.0 );
-        gl_FragColor = packDepthToRGBA( d );
-      }
-    `,
-  });
+  const pool = getPassResources(r);
+  const rt = (pool.radialRt = ensurePooledTarget(pool.radialRt, s, s));
+  const mat = pool.radialMat;
+  (mat.uniforms.uOrigin.value as THREE.Vector3).set(origin[0], origin[1], origin[2]);
+  mat.uniforms.uMaxDist.value = far;
 
   const cameras = buildCubeCameras(origin, near, far);
-  return withDepthPass(r, scene, rt, mat, include, () =>
-    cameras.map((cam) => {
-      r.clear();
-      r.render(scene, cam);
-      return readFlipped(r, rt, s, s);
-    })
+  return withDepthPass(
+    r,
+    scene,
+    rt,
+    mat,
+    { mode: 'radial', radial: { origin, maxDist: far } },
+    include,
+    () =>
+      cameras.map((cam) => {
+        r.clear();
+        r.render(scene, cam);
+        return readFlipped(r, rt, s, s);
+      })
   );
 }

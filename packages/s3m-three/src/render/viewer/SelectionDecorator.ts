@@ -138,14 +138,25 @@ export class SelectionDecorator {
       // 棱线 / 外扩轮廓都是按「面」设计的，点云画不出来也不该画
       const decoMeshes = [...targetMeshes].filter((m) => !isPointCloud(m));
       if (decoMeshes.length) {
-        if ((this.host.style.outlineStyle ?? 'edges') === 'edges') {
-          this.addSelectionEdges(result, decoMeshes);
-        } else {
-          this.addSelectionHull(result, decoMeshes);
-        }
+        this._decorateMeshes(result, decoMeshes);
       }
     }
     this.host.requestRepaint();
+  }
+
+  /** 给一组目标网格挂载选中轮廓（edges 抽不出折边时逐批回退 hull） */
+  private _decorateMeshes(result: PickResult, meshes: readonly THREE.Mesh[]): void {
+    if ((this.host.style.outlineStyle ?? 'edges') === 'edges') {
+      const before = this._selectionEdgeMeshes.length;
+      this.addSelectionEdges(result, meshes);
+      // 若本次新增 0 条折边且前面已由 addSelectionEdges 内部回退过则不重复；
+      // 当已有其它网格挂过折边（before > 0）而当前这批新网格抽不出折边时，单独给这批回退 hull
+      if (before > 0 && this._selectionEdgeMeshes.length === before) {
+        this.addSelectionHull(result, meshes);
+      }
+    } else {
+      this.addSelectionHull(result, meshes);
+    }
   }
 
   /**
@@ -281,6 +292,28 @@ export class SelectionDecorator {
     return elev;
   }
 
+  /** 瓦片网格被淘汰时精确清理挂在它名下的选中装饰，避免留存孤儿引用与材质泄漏 */
+  removeMeshDecorations(mesh: THREE.Object3D): void {
+    if (this._outlineMeshes.length > 0) {
+      this._outlineMeshes = this._outlineMeshes.filter((outline) => {
+        if (outline.parent !== mesh) return true;
+        outline.parent.remove(outline);
+        return false;
+      });
+    }
+    if (this._selectionEdgeMeshes.length > 0) {
+      this._selectionEdgeMeshes = this._selectionEdgeMeshes.filter((edges) => {
+        if (edges.parent !== mesh) return true;
+        edges.parent.remove(edges);
+        edges.geometry.dispose();
+        const mat = edges.material;
+        if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
+        else (mat as THREE.Material | undefined)?.dispose?.();
+        return false;
+      });
+    }
+  }
+
   clearDecoration(): void {
     for (const outline of this._outlineMeshes) {
       outline.parent?.remove(outline);
@@ -355,7 +388,16 @@ export class SelectionDecorator {
     mat.userData.uSelBatch.value = batchId;
     mat.userData.uSelWhole.value = batchId < 0 ? 1 : 0;
     if (!this.selectedMeshes.includes(mesh)) this.selectedMeshes.push(mesh);
-    if (isPointCloud(mesh)) this.host.applyPointCloudStyle(mesh as unknown as THREE.Points, true);
+    if (isPointCloud(mesh)) {
+      this.host.applyPointCloudStyle(mesh as unknown as THREE.Points, true);
+    } else if (this.host.style.outline) {
+      const alreadyDecorated =
+        this._selectionEdgeMeshes.some((e) => e.parent === mesh) ||
+        this._outlineMeshes.some((o) => o.parent === mesh);
+      if (!alreadyDecorated) {
+        this._decorateMeshes({ ...sel, batchId, mesh }, [mesh]);
+      }
+    }
     this.host.uniforms.uSelMix.value = 1;
     this.host.uniforms.uDim.value = this.host.style.dimOthers ? 1 : 0;
   }

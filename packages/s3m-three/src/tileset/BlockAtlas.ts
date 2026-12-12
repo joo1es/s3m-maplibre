@@ -54,6 +54,8 @@ export interface BlockAtlasHost {
   readonly atlasUpgraded: Set<string>;
   /** 拿到高清版但判定不通过 → 原因 */
   readonly atlasUpgradeSkipped: Map<string, string>;
+  /** 数据集级取消信号（dispose 时中止在途 .texblock 请求） */
+  signal?(): AbortSignal | undefined;
 }
 
 /** `.texblock` 的失败是不是「服务端明确说没有」 */
@@ -442,7 +444,8 @@ export class BlockAtlas {
   private async _fetchTexblockSegments(baseUrl: string, rel: string): Promise<{ url: string; segments: S3MBlockAtlasImage[][] }> {
     const url = resolveUrl(dirOf(baseUrl), rel);
     if (!url) throw new Error('无法拼出 URL');
-    const res = await authFetch(url, this.host.authenticate, 'texblock');
+    const sig = this.host.signal?.();
+    const res = await authFetch(url, this.host.authenticate, 'texblock', sig ? { signal: sig } : undefined);
     if (!res.ok) {
       // 带上状态码：404 / 410 是「服务端明确说没有这个文件」，可以判永久；
       // 其余（5xx / 429 / 断网）是瞬时故障，只进冷却窗口，别写永久结论。
@@ -465,6 +468,7 @@ export class BlockAtlas {
       }
       names.forEach((n, i) => this.putLeafRecords(n, segments[i]!));
     } catch (e) {
+      if (this.host.signal?.()?.aborted) return;
       console.warn('[s3m] leaf pack 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
       // 冷却而不是写 null：见 `_leafCooldown` 的注释
       const permanent = isPermanentTexblockError(e);
@@ -484,6 +488,7 @@ export class BlockAtlas {
       const { segments } = await this._fetchTexblockSegments(baseUrl, rel);
       this.putLeafRecords(stem, segments.flat());
     } catch (e) {
+      if (this.host.signal?.()?.aborted) return;
       console.warn('[s3m] leaf texblock 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
       // 404/410 才写永久结论；其余只进冷却（见 `_leafCooldown` 的注释）
       if (!this.host.leafRequestCache.has(stem)) {

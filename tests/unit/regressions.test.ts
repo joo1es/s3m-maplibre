@@ -2730,3 +2730,217 @@ describe('54. ABGR 纹理要同时处理 alpha 前缀与 R/B 反序', () => {
     expect([...out.rgba!.slice(0, 8)]).toEqual([40, 30, 20, 10, 80, 70, 60, 50]);
   });
 });
+
+/* -------- 55. 实例化叶子瓦片剔除球纠偏与父级细化期子瓦防抖回收（comModel） */
+
+describe('55. 实例化叶子瓦片剔除球纠偏与细化期防抖回收（comModel）', () => {
+  test('默认不生效与边界归一：单 pageLod 包围球已覆盖实际几何或空组时不挂 cullSphere', async () => {
+    const singleOkTile = {
+      version: 1,
+      compressedType: 0,
+      options: 0,
+      groupNode: {
+        pageLods: [
+          {
+            rangeMode: 1,
+            rangeValue: 50,
+            boundingSphere: { center: { x: 10, y: 20, z: 5 }, radius: 15 },
+            childTile: '',
+            geodes: [],
+          },
+        ],
+      },
+      geoPackage: {},
+      textures: {},
+      materials: { materials: [] },
+      pickInfo: null,
+      bytesRead: 0,
+      bytesTotal: 0,
+    };
+
+    const g1 = new THREE.Group();
+    const geo = new THREE.BoxGeometry(4, 4, 4);
+    geo.computeBoundingBox();
+    const m1 = new THREE.Mesh(geo, new THREE.MeshBasicMaterial());
+    m1.position.set(10, 20, 5);
+    g1.add(m1);
+
+    const ts1 = new S3MTileset({
+      configUrl: 'http://example.com/config',
+      useWorker: false,
+      buildTile: async () => ({ group: g1, stats: { meshes: 1, vertices: 24, triangles: 12, textures: 0, instanced: 0, edgeLines: 0, skipped: [] }, objects: [m1] }),
+    }) as any;
+    ts1._source = {
+      load: async () => ({ tile: singleOkTile, groupNames: [], baseUrl: 'http://example.com/ok.s3mb', isBlock: false }),
+      builder: async () => ts1._options?.buildTile ?? (async () => ({ group: g1, stats: {} })),
+      dispose: () => {},
+    };
+    await ts1._load('http://example.com/ok.s3mb');
+    expect(ts1.nodes.get('http://example.com/ok.s3mb')?.cullSphere).toBeUndefined();
+    ts1.dispose();
+
+    // 空 group / 0 实例退化对象不产生 NaN/Infinity cullSphere
+    const emptyGroup = new THREE.Group();
+    const zeroInst = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial(), 0);
+    emptyGroup.add(zeroInst);
+    const ts2 = new S3MTileset({
+      configUrl: 'http://example.com/config',
+      useWorker: false,
+    }) as any;
+    ts2._source = {
+      load: async () => ({ tile: singleOkTile, groupNames: [], baseUrl: 'http://example.com/empty.s3mb', isBlock: false }),
+      builder: async () => async () => ({ group: emptyGroup, stats: {} }),
+      dispose: () => {},
+    };
+    await ts2._load('http://example.com/empty.s3mb');
+    expect(ts2.nodes.get('http://example.com/empty.s3mb')?.cullSphere).toBeUndefined();
+    ts2.dispose();
+  });
+
+  test('comModel 真实样例近景（20~30m 对准构件群）：实例化叶子瓦片不被原点 1m 假包围球误裁导致整场空屏', async () => {
+    const demoDir = join(import.meta.dir, '../../demo');
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const rel = String(input).replace(/^https?:\/\/[^/]+\//, '');
+      const p = join(demoDir, rel);
+      try {
+        const buf = readFileSync(p);
+        return new Response(buf, {
+          status: 200,
+          headers: { 'content-type': p.endsWith('.scp') ? 'application/json' : 'application/octet-stream' },
+        });
+      } catch {
+        return new Response('not found', { status: 404 });
+      }
+    }) as typeof fetch;
+
+    const viewer = new S3MViewer({ maxTiles: 128, maxConcurrent: 6, useWorker: false });
+    viewer.scene = new THREE.Scene();
+    viewer.camera = new THREE.Camera();
+    viewer.camera.matrixAutoUpdate = false;
+    viewer.canvas = { width: 1440, height: 900, clientWidth: 1440, clientHeight: 900 } as unknown as HTMLCanvasElement;
+    viewer.renderer = {
+      getContext: () => ({ isContextLost: () => false }),
+      setViewport: () => {},
+      resetState: () => {},
+      render: () => {},
+    } as unknown as THREE.WebGLRenderer;
+
+    const entry = await viewer.addDataset({
+      id: 'comModel',
+      configUrl: 'http://localhost/data/comModel/comModel.scp',
+    });
+    const anchor = viewer.sceneAnchor!;
+    const s = anchor.meterInMercator;
+    const enuMat = new THREE.Matrix4().set(s, 0, 0, anchor.x, 0, -s, 0, anchor.y, 0, 0, s, anchor.z, 0, 0, 0, 1);
+
+    // 模拟官方 instance.html 同款近景（距西南角构件群 (-31, -20, 4) 28m）
+    const target: [number, number, number] = [-31, -20, 4];
+    const distM = 28;
+    const pitch = (58 * Math.PI) / 180;
+    const bearing = (-25 * Math.PI) / 180;
+    const camEnu: [number, number, number] = [
+      target[0] - Math.sin(bearing) * Math.sin(pitch) * distM,
+      target[1] - Math.cos(bearing) * Math.sin(pitch) * distM,
+      target[2] + Math.cos(pitch) * distM,
+    ];
+    const persp = new THREE.PerspectiveCamera(36.87, 1440 / 900, 0.5, 500);
+    persp.up.set(0, 0, 1);
+    persp.position.set(camEnu[0], camEnu[1], camEnu[2]);
+    persp.lookAt(target[0], target[1], target[2]);
+    persp.updateMatrixWorld(true);
+    persp.updateProjectionMatrix();
+    const mvpEnu = new THREE.Matrix4().multiplyMatrices(persp.projectionMatrix, persp.matrixWorldInverse);
+    const mvp = new THREE.Matrix4().multiplyMatrices(mvpEnu, enuMat.clone().invert());
+
+    for (let i = 0; i < 8; i++) {
+      viewer.renderFrame({ mvp: mvp.elements, cameraEnu: camEnu, fovRad: (36.87 * Math.PI) / 180, canvasHeight: 900 });
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const ts = entry.tileset!;
+    const leaf = [...ts.nodes.values()].find((n) => n.url.endsWith('_0000_0000.s3mb'));
+    expect(leaf).toBeDefined();
+    expect(leaf!.cullSphere).toBeDefined();
+    expect(leaf!.cullSphere!.radius).toBeGreaterThan(12);
+    expect(leaf!.group.visible).toBe(true);
+    viewer.dispose();
+  });
+
+  test('_reclaimFarSubtiles 在父节点 needRefine === true 时不驱逐子瓦（杜绝运动暂缓期每帧重下死循环）', () => {
+    const ts = new S3MTileset({ configUrl: 'http://example.com/config.json', lodRangeScale: 1 });
+    const rootUrl = 'http://example.com/root.s3mb';
+    const midUrl = 'http://example.com/mid.s3mb';
+    const childUrl = 'http://example.com/child.s3mb';
+
+    const root = {
+      url: rootUrl,
+      tile: {} as never,
+      group: Object.assign(new THREE.Group(), { visible: false }),
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius: 13.5 },
+      rangeMode: 1,
+      rangeValue: 13.5,
+      childUrl: midUrl,
+      childUrls: [midUrl],
+      state: 'ready' as const,
+      stats: { meshes: 1, vertices: 3, triangles: 1, memory: 1 },
+    };
+    const mid = {
+      url: midUrl,
+      parentUrl: rootUrl,
+      tile: {} as never,
+      group: Object.assign(new THREE.Group(), { visible: true }),
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius: 9.8 },
+      rangeMode: 1,
+      rangeValue: 39.0,
+      childUrl: childUrl,
+      childUrls: [childUrl],
+      state: 'ready' as const,
+      stats: { meshes: 1, vertices: 3, triangles: 1, memory: 1 },
+    };
+    // child 刚下载完暂留在 _heldCommits（committed = false, group.visible = false），
+    // 其自身 rangeValue = 108.5（是继续细化下一层的阈值，比 mid 加载它的阈值 39 大近 3 倍）
+    const child = {
+      url: childUrl,
+      parentUrl: midUrl,
+      committed: false,
+      tile: {} as never,
+      group: Object.assign(new THREE.Group(), { visible: false }),
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius: 13.6 },
+      rangeMode: 1,
+      rangeValue: 108.5,
+      childUrl: null,
+      childUrls: [] as string[],
+      state: 'ready' as const,
+      stats: { meshes: 1, vertices: 3, triangles: 1, memory: 1 },
+    };
+
+    ts.rootUrls.push(rootUrl);
+    (ts as any)._rootUrlSet.add(rootUrl);
+    ts.nodes.set(rootUrl, root as never);
+    ts.nodes.set(midUrl, mid as never);
+    ts.nodes.set(childUrl, child as never);
+    (ts as any)._parentOf.set(midUrl, rootUrl);
+    (ts as any)._parentOf.set(childUrl, midUrl);
+
+    // 距离 360m（screenHeight=800 → screenFactor≈1931）：
+    //   mid:   pix = 1931 * 9.8 / 360 ≈ 52.6 > 39.0 → mid.needRefine === true（父节点明确需要 child）
+    //   child: pix = 1931 * 13.6 / 360 ≈ 72.9 <= 108.5 * 0.8 = 86.8（旧逻辑误判 tooFar 立刻踢掉 child）
+    ts.update([0, 0, 360], Math.PI / 4, 800);
+    expect((mid as any).needRefine).toBe(true);
+    expect(ts.nodes.has(childUrl)).toBe(true);
+
+    // 拉远到 2000m：mid.needRefine 归 false → child 立刻回收；root 因 8% 迟滞仍 needRefine=true → mid 保留不抖动
+    ts.update([0, 0, 2000], Math.PI / 4, 800);
+    expect(ts.nodes.has(childUrl)).toBe(false);
+    expect((root as any).needRefine).toBe(true);
+    expect(ts.nodes.has(midUrl)).toBe(true);
+
+    // 继续拉远到 2500m 越过 root 迟滞带：root.needRefine 归 false 后 mid 一并正常回收
+    ts.update([0, 0, 2500], Math.PI / 4, 800);
+    expect((root as any).needRefine).toBe(false);
+    expect(ts.nodes.has(midUrl)).toBe(false);
+    expect(ts.nodes.has(rootUrl)).toBe(true);
+    ts.dispose();
+  });
+});
+

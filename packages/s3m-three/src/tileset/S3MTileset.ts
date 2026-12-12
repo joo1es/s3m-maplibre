@@ -237,6 +237,215 @@ function sanitizePageLodSpheres(tile: ParsedTile): void {
   }
 }
 
+type LocalSphere = { center: { x: number; y: number; z: number }; radius: number };
+
+const _aabbOut = [0, 0, 0, 0, 0, 0];
+
+/** 列主序 4×4 仿射矩阵变换 AABB（Arvo 公式，零临时对象分配） */
+function transformAabb4(
+  m: ArrayLike<number>,
+  offset: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number
+): void {
+  for (let axis = 0; axis < 3; axis++) {
+    let lo = m[offset + 12 + axis]!;
+    let hi = lo;
+    const c0 = m[offset + axis]!;
+    const a0 = c0 * minX;
+    const b0 = c0 * maxX;
+    lo += a0 < b0 ? a0 : b0;
+    hi += a0 < b0 ? b0 : a0;
+    const c1 = m[offset + 4 + axis]!;
+    const a1 = c1 * minY;
+    const b1 = c1 * maxY;
+    lo += a1 < b1 ? a1 : b1;
+    hi += a1 < b1 ? b1 : a1;
+    const c2 = m[offset + 8 + axis]!;
+    const a2 = c2 * minZ;
+    const b2 = c2 * maxZ;
+    lo += a2 < b2 ? a2 : b2;
+    hi += a2 < b2 ? b2 : a2;
+    _aabbOut[axis] = lo;
+    _aabbOut[3 + axis] = hi;
+  }
+}
+
+function isIdentityMat16(m: ArrayLike<number> | null | undefined): boolean {
+  if (!m || m.length < 16) return true;
+  return (
+    m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
+    m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
+    m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+    m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1
+  );
+}
+
+/**
+ * 纯标量计算已构建瓦片 `group` 在瓦片局部 ENU 下的真实几何包围球（不引入 three 值依赖）。
+ *
+ * 覆盖普通网格（含 geode 局部矩阵）、InstancedMesh（逐实例 `instanceMatrix` 展开）与 3DGS 泼溅球；
+ * 跳过装饰性原生棱线包。空组或无有限包围盒时返回 `null`。
+ */
+function computeGroupLocalSphere(group: unknown): LocalSphere | null {
+  const children = (group as { children?: unknown[] } | null | undefined)?.children;
+  if (!children?.length) return null;
+
+  let gMinX = Infinity;
+  let gMinY = Infinity;
+  let gMinZ = Infinity;
+  let gMaxX = -Infinity;
+  let gMaxY = -Infinity;
+  let gMaxZ = -Infinity;
+
+  const expand = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): void => {
+    if (
+      !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+      !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1)
+    ) {
+      return;
+    }
+    if (x0 < gMinX) gMinX = x0;
+    if (y0 < gMinY) gMinY = y0;
+    if (z0 < gMinZ) gMinZ = z0;
+    if (x1 > gMaxX) gMaxX = x1;
+    if (y1 > gMaxY) gMaxY = y1;
+    if (z1 > gMaxZ) gMaxZ = z1;
+  };
+
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i] as {
+      userData?: { isEdgeLines?: boolean; isGaussianSplat?: boolean };
+      isInstancedMesh?: boolean;
+      count?: number;
+      instanceMatrix?: { array?: ArrayLike<number> };
+      updateMatrix?: () => void;
+      matrix?: { elements?: ArrayLike<number> };
+      geometry?: {
+        boundingBox?: {
+          min: { x: number; y: number; z: number };
+          max: { x: number; y: number; z: number };
+        } | null;
+        boundingSphere?: LocalSphere | null;
+      };
+    } | null;
+    if (!child || child.userData?.isEdgeLines) continue;
+    child.updateMatrix?.();
+    const om = child.matrix?.elements;
+    const hasOm = !!om && om.length >= 16 && !isIdentityMat16(om);
+
+    if (child.userData?.isGaussianSplat && child.geometry?.boundingSphere) {
+      const s = child.geometry.boundingSphere;
+      if (s.radius > 0 && Number.isFinite(s.radius)) {
+        const x0 = s.center.x - s.radius;
+        const y0 = s.center.y - s.radius;
+        const z0 = s.center.z - s.radius;
+        const x1 = s.center.x + s.radius;
+        const y1 = s.center.y + s.radius;
+        const z1 = s.center.z + s.radius;
+        if (hasOm) {
+          transformAabb4(om!, 0, x0, y0, z0, x1, y1, z1);
+          expand(_aabbOut[0]!, _aabbOut[1]!, _aabbOut[2]!, _aabbOut[3]!, _aabbOut[4]!, _aabbOut[5]!);
+        } else {
+          expand(x0, y0, z0, x1, y1, z1);
+        }
+      }
+      continue;
+    }
+
+    const bb = child.geometry?.boundingBox;
+    if (!bb) continue;
+    const { min, max } = bb;
+    if (min.x > max.x || min.y > max.y || min.z > max.z) continue;
+
+    if (child.isInstancedMesh) {
+      const instCount = child.count ?? 0;
+      const instArr = child.instanceMatrix?.array;
+      if (instCount <= 0 || !instArr) continue;
+      const n = Math.min(instCount, Math.floor(instArr.length / 16));
+      if (n <= 0) continue;
+      let iMinX = Infinity;
+      let iMinY = Infinity;
+      let iMinZ = Infinity;
+      let iMaxX = -Infinity;
+      let iMaxY = -Infinity;
+      let iMaxZ = -Infinity;
+      for (let k = 0; k < n; k++) {
+        transformAabb4(instArr, k * 16, min.x, min.y, min.z, max.x, max.y, max.z);
+        if (_aabbOut[0]! < iMinX) iMinX = _aabbOut[0]!;
+        if (_aabbOut[1]! < iMinY) iMinY = _aabbOut[1]!;
+        if (_aabbOut[2]! < iMinZ) iMinZ = _aabbOut[2]!;
+        if (_aabbOut[3]! > iMaxX) iMaxX = _aabbOut[3]!;
+        if (_aabbOut[4]! > iMaxY) iMaxY = _aabbOut[4]!;
+        if (_aabbOut[5]! > iMaxZ) iMaxZ = _aabbOut[5]!;
+      }
+      if (iMinX <= iMaxX) {
+        if (hasOm) {
+          transformAabb4(om!, 0, iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ);
+          expand(_aabbOut[0]!, _aabbOut[1]!, _aabbOut[2]!, _aabbOut[3]!, _aabbOut[4]!, _aabbOut[5]!);
+        } else {
+          expand(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ);
+        }
+      }
+      continue;
+    }
+
+    if (hasOm) {
+      transformAabb4(om!, 0, min.x, min.y, min.z, max.x, max.y, max.z);
+      expand(_aabbOut[0]!, _aabbOut[1]!, _aabbOut[2]!, _aabbOut[3]!, _aabbOut[4]!, _aabbOut[5]!);
+    } else {
+      expand(min.x, min.y, min.z, max.x, max.y, max.z);
+    }
+  }
+
+  if (!(gMinX <= gMaxX && gMinY <= gMaxY && gMinZ <= gMaxZ)) return null;
+  const cx = (gMinX + gMaxX) * 0.5;
+  const cy = (gMinY + gMaxY) * 0.5;
+  const cz = (gMinZ + gMaxZ) * 0.5;
+  const radius = 0.5 * Math.hypot(gMaxX - gMinX, gMaxY - gMinY, gMaxZ - gMinZ);
+  if (!(radius > 0 && Number.isFinite(radius))) return null;
+  return { center: { x: cx, y: cy, z: cz }, radius };
+}
+
+/**
+ * 计算视锥剔除包围球：
+ * - 当瓦片声明的包围球（单 pageLod 或多 pageLod 联合球）已包住实建几何时，保持原值（单 pageLod 仍为 null，不额外挂字段）；
+ * - 当导出器写下未乘实例矩阵/geode 矩阵的原型局部球（如 `comModel` 叶子瓦片声明球在 `(0,0,0)` `r≈1m`，
+ *   实建 106 个实例化构件却在 `(-31,-20,4)` `r≈13.5m`）时，自动扩成包住声明球与实建几何的联合球，避免近景对准建筑时被视锥误裁。
+ */
+function resolveTileCullSphere(
+  pageLodUnion: LocalSphere | null,
+  lodSphere: LocalSphere | null | undefined,
+  group: unknown
+): LocalSphere | null {
+  const base = pageLodUnion ?? lodSphere ?? null;
+  if (!base || !(base.radius > 0)) return pageLodUnion;
+  const geom = computeGroupLocalSphere(group);
+  if (!geom) return pageLodUnion;
+
+  const dx = geom.center.x - base.center.x;
+  const dy = geom.center.y - base.center.y;
+  const dz = geom.center.z - base.center.z;
+  const d = Math.hypot(dx, dy, dz);
+  if (d + geom.radius <= base.radius * 1.05 + 0.5) return pageLodUnion;
+  if (d + base.radius <= geom.radius) return geom;
+
+  const newR = (base.radius + d + geom.radius) * 0.5;
+  const t = d > 0 ? (newR - base.radius) / d : 0;
+  return {
+    center: {
+      x: base.center.x + dx * t,
+      y: base.center.y + dy * t,
+      z: base.center.z + dz * t,
+    },
+    radius: newR,
+  };
+}
+
 export class S3MTileset {
   configUrl: string;
   config: Record<string, unknown> | null = null;
@@ -401,6 +610,11 @@ export class S3MTileset {
   private _queue: string[] = [];
   /** 与 _queue 同步的去重集合，让入队与根池检查从 O(Q) 降为 O(1) */
   private readonly _queueSet = new Set<string>();
+  /** 排队 URL → 屏幕空间误差优先级分数（越大越优先出队；每帧随相机位置动态刷新） */
+  private readonly _queuePriority = new Map<string, number>();
+  /** 数据集级与逐瓦片在途请求的取消控制器（dispose 或远端回收时立即释放连接） */
+  private readonly _abortController = new AbortController();
+  private readonly _tileAborts = new Map<string, AbortController>();
   /** _reclaimFarSubtiles 复用容器，避免每帧重复分配 Set/Array */
   private readonly _farScratch = new Set<string>();
   private readonly _victimsScratch: TileNode[] = [];
@@ -502,6 +716,7 @@ export class S3MTileset {
       leafRequestCache: this.leafRequestCache,
       atlasUpgraded: this.atlasUpgraded,
       atlasUpgradeSkipped: this.atlasUpgradeSkipped,
+      signal: () => self._abortController.signal,
     });
 
     this._budget = new TileBudget({
@@ -541,7 +756,7 @@ export class S3MTileset {
       renderOrder: () => self.renderOrder,
       beginFrame: () => ++self._frame,
       frame: () => self._frame,
-      enqueue: (url, parentUrl) => self._enqueue(url, parentUrl),
+      enqueue: (url, parentUrl, priority) => self._enqueue(url, parentUrl, priority),
       trimBudget: () => self._budget.trimBudget(),
     });
 
@@ -561,7 +776,9 @@ export class S3MTileset {
 
   async init(): Promise<this> {
     this.configUrl = toAbsolute(this.configUrl);
-    const res = await authFetch(this.configUrl, this.authenticate, 'config');
+    const res = await authFetch(this.configUrl, this.authenticate, 'config', {
+      signal: this._abortController.signal,
+    });
     if (this._disposed) return this;
     if (!res.ok) throw new Error(`配置读取失败 ${res.status} ${this.configUrl}`);
     const text = await res.text();
@@ -705,7 +922,9 @@ export class S3MTileset {
     if (!url) return;
 
     try {
-      const res = await authFetch(url, this.authenticate, 'config');
+      const res = await authFetch(url, this.authenticate, 'config', {
+        signal: this._abortController.signal,
+      });
       if (!res.ok) {
         console.warn(`[s3m] 水面特效读取失败 ${res.status} ${url}，水面按内置材质渲染`);
         return;
@@ -721,7 +940,7 @@ export class S3MTileset {
     }
   }
 
-  private _enqueue(url: string | null, parentUrl?: string): boolean {
+  private _enqueue(url: string | null, parentUrl?: string, priority?: number): boolean {
     if (!url) return false;
     if (this._disposed) return false;
     if (parentUrl) {
@@ -730,17 +949,25 @@ export class S3MTileset {
       if (rootUrl) this._rootOf.set(url, rootUrl);
     }
     if (this.nodes.has(url) || this.pending.has(url) || this.failed.has(url)) return false;
-    if (this._queueSet.has(url)) return false;
+    const effPriority =
+      typeof priority === 'number' && Number.isFinite(priority)
+        ? priority
+        : this._rootUrlSet.has(url)
+          ? 1e6
+          : 0;
+    if (this._queueSet.has(url)) {
+      // 已在队列中等待出队：实时刷新它的屏幕误差优先级（相机移近时自动提权）
+      this._queuePriority.set(url, effPriority);
+      return false;
+    }
     // 失败退避期间不重入队，等 update() 下一轮再来
     const retryAt = this._retryAt.get(url);
     if (retryAt !== undefined && performance.now() < retryAt) return false;
-    // 不在这里淘汰！「为了塞新的先删旧的」会立刻在画面上开一个洞 —— 旧的已经没了、
-    // 新的还没下载完，而洞那块地下一帧又要靠它回补，于是「删 → 补 → 再删」就是闪烁。
-    // 改成 make-before-break：新瓦片落地并接管显示之后，再由 update() 末尾的
-    // _trimBudget() 统一裁。这里只用硬上限挡住失控的请求量。
+    // make-before-break：只用硬上限挡住失控的请求量，淘汰留到新瓦落地接管后再做
     if (this.nodes.size + this.pending.size + this._queue.length >= this._hardCap()) return false;
     this._queue.push(url);
     this._queueSet.add(url);
+    this._queuePriority.set(url, effPriority);
     this._pump();
     return true;
   }
@@ -984,12 +1211,56 @@ export class S3MTileset {
     return cap + Math.max(8, Math.ceil(cap * 0.5));
   }
 
+  /**
+   * 从等待队列取出下一个最值得加载的 URL：
+   * 1. 惰性剔除父节点仍在驻留、但最新一帧已明确置 `needRefine === false` 的过时子瓦；
+   * 2. 按屏幕空间误差优先级挑出最高分条目（同分保持入队先后 FIFO）。
+   */
+  private _dequeueNext(): string | null {
+    if (this._queue.length === 0) return null;
+
+    let pruned = false;
+    for (let i = this._queue.length - 1; i >= 0; i--) {
+      const u = this._queue[i]!;
+      if (this._rootUrlSet.has(u)) continue;
+      const pUrl = this._parentOf.get(u);
+      if (!pUrl) continue;
+      const pNode = this.nodes.get(pUrl);
+      if (pNode && pNode.needRefine === false) {
+        this._queue.splice(i, 1);
+        this._queueSet.delete(u);
+        this._queuePriority.delete(u);
+        pruned = true;
+      }
+    }
+
+    if (this._queue.length === 0) {
+      if (pruned) this._onProgress(this.stats);
+      return null;
+    }
+
+    let bestIdx = 0;
+    let bestScore = this._queuePriority.get(this._queue[0]!) ?? 0;
+    for (let i = 1; i < this._queue.length; i++) {
+      const s = this._queuePriority.get(this._queue[i]!) ?? 0;
+      if (s > bestScore) {
+        bestScore = s;
+        bestIdx = i;
+      }
+    }
+
+    const url = this._queue.splice(bestIdx, 1)[0]!;
+    this._queueSet.delete(url);
+    this._queuePriority.delete(url);
+    return url;
+  }
+
   private _pump(): void {
     if (this._disposed) return;
     const limit = this._concurrency();
     while (this._active < limit && this._queue.length) {
-      const url = this._queue.shift()!;
-      this._queueSet.delete(url);
+      const url = this._dequeueNext();
+      if (!url) break;
       this._active++;
       void this._load(url).finally(() => {
         this._active--;
@@ -1038,17 +1309,24 @@ export class S3MTileset {
     if (this.nodes.has(url) || this.pending.has(url) || this.failed.has(url)) return;
     this.pending.add(url);
     this.stats.loading++;
+    const tileCtrl = new AbortController();
+    const onMasterAbort = (): void => tileCtrl.abort();
+    if (this._abortController.signal.aborted) tileCtrl.abort();
+    else this._abortController.signal.addEventListener('abort', onMasterAbort, { once: true });
+    this._tileAborts.set(url, tileCtrl);
     try {
       // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
       // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
       await this._slicer.breathe();
-      // 销毁之后必须停手：下面每一步都会建几何 / 建纹理 / 写 nodes / 触发 _onTile，
-      // 一路跑完就等于「已销毁的数据集继续发请求，还把瓦片插回场景并泄漏 GPU 资源」。
-      if (this._disposed) return;
+      // 销毁或被远端回收主动中止后必须停手
+      if (this._disposed || tileCtrl.signal.aborted) return;
 
       // 取源与解析全在 tileset/TileSource.ts：`#N` 组引用、块缓存、Worker 降级都在那里
-      const { tile, geometry: assembled, groupNames, baseUrl, isBlock } = await this._source.load(url);
-      if (this._disposed) return;
+      let { tile, geometry: assembled, groupNames, baseUrl, isBlock } = await this._source.load(
+        url,
+        tileCtrl.signal
+      );
+      if (this._disposed || tileCtrl.signal.aborted) return;
       if (isBlock) {
         // 子瓦片的图集像素在独立 .texblock 里，必须先补齐，否则整块无贴图。
         // `atlasLod: false` 关掉的就是这一步（会省掉一串 .texblock 请求，代价是贴图停留在
@@ -1078,7 +1356,18 @@ export class S3MTileset {
         this.rootRadius = lod.boundingSphere.radius;
       }
       const shouldBake = this.shouldBakeMercator(lod?.boundingSphere?.radius);
-      // build 里要做几何解交错、合批、建纹理（实测整场 2.75s），进去之前先让一次
+      // .s3mblock 在上面刚补齐 .texblock 与 atlasRects，此前 assembled 恒为 undefined 导致几何组装全落主线程；
+      // 这里把纯数据几何组装（解交错 / 法线 / 共面去重 / 合批）交回 Worker 池执行。
+      if (isBlock && !assembled && this._useWorker) {
+        assembled = await this._source.assembleBlockGeometry(tile, {
+          batching: true,
+          bakeMercator: shouldBake,
+          tileAnchor: this.anchor,
+          tileCenter: lod?.boundingSphere?.center,
+        });
+        if (this._disposed) return;
+      }
+      // build 里要做几何包装、建纹理，进去之前先让一次
       await this._slicer.breathe();
       if (this._disposed) return;
       const build = await this._source.builder();
@@ -1137,7 +1426,11 @@ export class S3MTileset {
         bytesTotal: tile.bytesTotal,
       };
 
-      const cullSphere = unionPageLodSpheres(tile.groupNode?.pageLods);
+      const cullSphere = resolveTileCullSphere(
+        unionPageLodSpheres(tile.groupNode?.pageLods),
+        lod?.boundingSphere,
+        group
+      );
       const node: TileNode = {
         url,
         tile: slimTile,
@@ -1180,7 +1473,8 @@ export class S3MTileset {
 
       this._commitOrHold(node);
     } catch (e) {
-      if (this._disposed) return;
+      // 主动取消（dispose 或镜头大幅拉远触发的 AbortController）不算网络故障，不记重试也不报错
+      if (this._disposed || tileCtrl.signal.aborted) return;
       // 格式层面的永久错误（例如 S3M 1.x 容器）重试一万次也不会变好，
       // 直接判失败，免得反复重下一整块瓦片还拖慢首屏
       const permanent = (e as { permanent?: boolean } | null)?.permanent === true;
@@ -1216,6 +1510,8 @@ export class S3MTileset {
         this._onError(e);
       }
     } finally {
+      this._abortController.signal.removeEventListener('abort', onMasterAbort);
+      this._tileAborts.delete(url);
       this.pending.delete(url);
       this.stats.loading--;
       this._onProgress(this.stats);
@@ -1369,6 +1665,11 @@ export class S3MTileset {
       // 根层永不回收：它是最粗的表示，卸掉就是画面碎成几块，不是变糊
       if (this._rootUrlSet.has(url) || !node.sphere) continue;
       if (node.group?.visible) continue;
+      // 父节点本帧仍在请求细化（needRefine === true）且自身未被判远端时，绝不能把直接子瓦判远端：
+      // S3M 的 node.rangeValue 是「继续往下一层细化」的阈值（常比父级加载它的阈值大数倍），
+      // 用它反判自身去留会在 [父阈值, 子阈值×0.8] 区间内造成「刚加载/暂留 _heldCommits → 当帧回收 → 下帧重下」的死循环。
+      const pUrl = node.parentUrl ?? this._parentOf.get(url);
+      if (pUrl && !far.has(pUrl) && this.nodes.get(pUrl)?.needRefine === true) continue;
       // 优先复用同帧 TileVisibility.update() 已算好的 node.distance，仅在非法时现算 sqrt
       let dist = node.distance;
       if (!(typeof dist === 'number' && Number.isFinite(dist) && dist > 0)) {
@@ -1386,6 +1687,21 @@ export class S3MTileset {
     }
 
     if (!far.size) return;
+
+    // 同步中止祖先已被判为远端回收的在途子瓦请求，及时释放浏览器连接槽位
+    for (const [inUrl, ctrl] of this._tileAborts) {
+      if (this._rootUrlSet.has(inUrl)) continue;
+      let cur: string | undefined = inUrl;
+      let guard = 0;
+      while (cur && guard++ < 64) {
+        if (far.has(cur)) {
+          ctrl.abort();
+          break;
+        }
+        const link = this.nodes.get(cur);
+        cur = link?.parentUrl ?? this._parentOf.get(cur);
+      }
+    }
 
     const victims = this._victimsScratch;
     victims.length = 0;
@@ -1449,8 +1765,12 @@ export class S3MTileset {
     // 否则它会照常建几何、写 nodes、触发 `_onTile()`，`.finally()` 还会继续 `_pump()`。
     if (this._disposed) return;
     this._disposed = true;
+    this._abortController.abort();
+    for (const ctrl of this._tileAborts.values()) ctrl.abort();
+    this._tileAborts.clear();
     this._queue.length = 0;
     this._queueSet.clear();
+    this._queuePriority.clear();
     this._rootCandidates.length = 0;
     this._retryAt.clear();
     this._retryCount.clear();

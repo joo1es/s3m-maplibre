@@ -52,9 +52,82 @@ export const SPLAT_VIEWPORT = new THREE.Vector2(1000, 1000);
 /** 拾取时每个高斯至少撑开这么多像素半径（否则细高斯在 1px 采样下点不中） */
 const PICK_MIN_PIXELS = 4;
 
+/** 占位 1×1 浮点纹理（未启用 uSplatTex 时的安全默认绑定） */
+const DUMMY_SPLAT_TEX = (() => {
+  const tex = new THREE.DataTexture(new Float32Array(16), 4, 1, THREE.RGBAFormat, THREE.FloatType);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+})();
+
+/**
+ * 将单个 3DGS 图元的静态属性（center / scale / quat / color）一次性打包进 RGBA32F 数据纹理。
+ *
+ * 每行容纳 `splatsPerRow`（2 的幂，上限 1024）个高斯，每个高斯占连续 4 个 RGBA 纹素（64B，恰好对齐一条 GPU L1 纹理缓存行）：
+ *   texel +0: (cx, cy, cz, 1)
+ *   texel +1: (sx, sy, sz, 0)
+ *   texel +2: (qx, qy, qz, qw)
+ *   texel +3: (r,  g,  b,  a)
+ * 旋转相机重排时只需更新 1 个 float/实例的 `iOrder` 下标缓冲（4B/点），彻底消除每帧 56B/点的主线程随机搬运与 4 路 VBO 上传。
+ */
+export function packSplatDataTexture(
+  centers: Float32Array,
+  scales: Float32Array,
+  quats: Float32Array,
+  colors: Float32Array,
+  count: number
+): { texture: THREE.DataTexture; layout: THREE.Vector3 } {
+  let splatsPerRow = 1;
+  const target = Math.min(1024, Math.max(1, count));
+  while (splatsPerRow < target) splatsPerRow <<= 1;
+  const texWidth = splatsPerRow * 4;
+  const texHeight = Math.max(1, Math.ceil(count / splatsPerRow));
+  const data = new Float32Array(texWidth * texHeight * 4);
+
+  for (let i = 0; i < count; i++) {
+    const dst = i * 16;
+    const c3 = i * 3;
+    const q4 = i * 4;
+    data[dst] = centers[c3]!;
+    data[dst + 1] = centers[c3 + 1]!;
+    data[dst + 2] = centers[c3 + 2]!;
+    data[dst + 3] = 1;
+    data[dst + 4] = scales[c3]!;
+    data[dst + 5] = scales[c3 + 1]!;
+    data[dst + 6] = scales[c3 + 2]!;
+    data[dst + 7] = 0;
+    data[dst + 8] = quats[q4]!;
+    data[dst + 9] = quats[q4 + 1]!;
+    data[dst + 10] = quats[q4 + 2]!;
+    data[dst + 11] = quats[q4 + 3]!;
+    data[dst + 12] = colors[q4]!;
+    data[dst + 13] = colors[q4 + 1]!;
+    data[dst + 14] = colors[q4 + 2]!;
+    data[dst + 15] = colors[q4 + 3]!;
+  }
+
+  const texture = new THREE.DataTexture(data, texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
+  texture.minFilter = THREE.NearestFilter;
+  texture.magFilter = THREE.NearestFilter;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.generateMipmaps = false;
+  texture.flipY = false;
+  texture.needsUpdate = true;
+
+  return {
+    texture,
+    layout: new THREE.Vector3(splatsPerRow, 1 / texWidth, 1 / texHeight),
+  };
+}
+
 export interface SplatMaterialOptions {
   /** 不透明度整体缩放（0~1），默认 1 */
   opacity?: number;
+  /** 可选共享不透明度 uniform 引用（直接跟随图层/数据集 setOpacity） */
+  opacityUniform?: { value: number };
   /**
    * 两根轴都短于这个像素数就整片丢弃，默认 2（官方口径）。
    * 0 = 不剔除：亚像素高斯会全部绘制，密集区域立刻变成彩色噪点。
@@ -66,15 +139,23 @@ export interface SplatMaterialOptions {
    * 0 = 不封顶。
    */
   maxPixels?: number;
+  /** 静态打包的 RGBA32F 高斯属性纹理；传入后启用 USE_SPLAT_TEX + iOrder 间接寻址 */
+  splatTexture?: THREE.DataTexture | null;
+  /** (splatsPerRow, 1 / texWidth, 1 / texHeight) */
+  splatTexLayout?: THREE.Vector3;
 }
 
 export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.ShaderMaterial {
+  const useSplatTex = !!options.splatTexture;
   return new THREE.ShaderMaterial({
+    ...(useSplatTex ? { defines: { USE_SPLAT_TEX: '' } } : {}),
     uniforms: {
-      uOpacity: { value: options.opacity ?? 1 },
+      uOpacity: options.opacityUniform ?? { value: options.opacity ?? 1 },
       uViewport: { value: SPLAT_VIEWPORT },
       uCullPixels: { value: options.cullPixels ?? 2.0 },
       uMaxPixels: { value: options.maxPixels ?? SPLAT_MAX_AXIS_PIXELS },
+      uSplatTex: { value: options.splatTexture ?? DUMMY_SPLAT_TEX },
+      uSplatTexLayout: { value: options.splatTexLayout ?? new THREE.Vector3(1, 0.25, 1) },
     },
     // ShaderMaterial 必须显式打开，three 才会注入 clippingPlanes uniform（WebGLRenderer.js）
     clipping: true,
@@ -82,10 +163,16 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
       #include <clipping_planes_pars_vertex>
 
       // position 由 three 的 ShaderMaterial 前缀自动声明（vec3），这里直接取 .xy
-      attribute vec3 iCenter;
-      attribute vec4 iQuat;    // (x, y, z, w)
-      attribute vec3 iScale;   // 米
-      attribute vec4 iColor;   // RGBA，已归一化到 0~1
+      #ifdef USE_SPLAT_TEX
+        attribute float iOrder;
+        uniform sampler2D uSplatTex;
+        uniform vec3 uSplatTexLayout;
+      #else
+        attribute vec3 iCenter;
+        attribute vec4 iQuat;    // (x, y, z, w)
+        attribute vec3 iScale;   // 米
+        attribute vec4 iColor;   // RGBA，已归一化到 0~1
+      #endif
 
       uniform vec2 uViewport;
       uniform float uCullPixels;
@@ -95,7 +182,23 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
       varying vec4 vColor;
 
       void main() {
-        vec4 mvPosition = modelViewMatrix * vec4(iCenter, 1.0);
+        #ifdef USE_SPLAT_TEX
+          float sIdx = floor(iOrder + 0.5);
+          float sRow = floor(sIdx / uSplatTexLayout.x);
+          float sCol4 = (sIdx - sRow * uSplatTexLayout.x) * 4.0;
+          float sV = (sRow + 0.5) * uSplatTexLayout.z;
+          vec3 sCenter = texture2D(uSplatTex, vec2((sCol4 + 0.5) * uSplatTexLayout.y, sV)).xyz;
+          vec3 sScale = texture2D(uSplatTex, vec2((sCol4 + 1.5) * uSplatTexLayout.y, sV)).xyz;
+          vec4 q = texture2D(uSplatTex, vec2((sCol4 + 2.5) * uSplatTexLayout.y, sV));
+          vec4 sColor = texture2D(uSplatTex, vec2((sCol4 + 3.5) * uSplatTexLayout.y, sV));
+        #else
+          vec3 sCenter = iCenter;
+          vec3 sScale = iScale;
+          vec4 q = iQuat;
+          vec4 sColor = iColor;
+        #endif
+
+        vec4 mvPosition = modelViewMatrix * vec4(sCenter, 1.0);
         vec4 clip = projectionMatrix * mvPosition;
         // 中心点的视图坐标，quad 四个顶点取到同一个值：按中心整片剔除
         #include <clipping_planes_vertex>
@@ -109,7 +212,6 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         }
 
         // M = W · R · diag(s)，R 由四元数展开（列主序）
-        vec4 q = iQuat;
         float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
         float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
         float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
@@ -119,9 +221,9 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
           2.0 * (xz + wy),       2.0 * (yz - wx),       1.0 - 2.0 * (xx + yy)
         );
         mat3 M = mat3(modelViewMatrix) * R * mat3(
-          iScale.x, 0.0, 0.0,
-          0.0, iScale.y, 0.0,
-          0.0, 0.0, iScale.z
+          sScale.x, 0.0, 0.0,
+          0.0, sScale.y, 0.0,
+          0.0, 0.0, sScale.z
         );
 
         // Σ = M Mᵀ，只算对称上三角（行向量点积）
@@ -215,7 +317,7 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         gl_Position.xy += (position.x * A + position.y * B) * clip.w;
 
         vQuad = position.xy;
-        vColor = iColor;
+        vColor = sColor;
       }
     `,
     fragmentShader: /* glsl */ `

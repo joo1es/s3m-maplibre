@@ -10,7 +10,7 @@
  */
 import type { ParsedTile, S3MTexture } from '../core/types.js';
 import type { DecodedTextureData } from '../core/TextureDecode.js';
-import type { TileGeometryData } from '../core/TileGeometry.js';
+import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
 import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import type { AtlasDecodeItem, AtlasDecodeResult } from '../core/atlasDecodeCache.js';
 
@@ -24,9 +24,12 @@ export class WorkerDeadError extends Error {
 
 type OkResponse =
   | { id: number; ok: true; tile: ParsedTile; geometry?: TileGeometryData }
+  | { id: number; ok: true; geometry: TileGeometryData }
   | { id: number; ok: true; data: DecodedTextureData }
   | { id: number; ok: true; set: S3MBlockGroupSet }
-  | { id: number; ok: true; images: Array<AtlasDecodeResult | null> };
+  | { id: number; ok: true; images: Array<AtlasDecodeResult | null> }
+  | { id: number; ok: true; order: Float32Array }
+  | { id: number; ok: true; unregistered: true };
 
 type Response = OkResponse | { id: number; ok: false; message: string; permanent: boolean };
 
@@ -36,6 +39,13 @@ export class S3MWorkerClient {
   private readonly _pending = new Map<number, { resolve: (v: unknown) => void; reject: (err: unknown) => void }>();
   /** true = 已崩溃 / 已终止，后续请求直接拒绝 */
   dead = false;
+  /** true = 至少成功往返过一次（脚本已加载且运行正常），后续新抓的临时缓冲可安全走零拷贝 transfer */
+  verified = false;
+
+  /** 当前在途请求数，供 WorkerPool 按最小负载调度 */
+  get pendingCount(): number {
+    return this._pending.size;
+  }
 
   /** 创建失败返回 null（不抛），调用方据此走主线程解析 */
   static create(): S3MWorkerClient | null {
@@ -61,17 +71,31 @@ export class S3MWorkerClient {
       if (!waiter) return;
       this._pending.delete(msg.id);
       if (!msg.ok) {
+        this.verified = true;
         // 还原主线程 parseS3MB 的错误形状：permanent 标记驱动瓦片级的「永久失败」分支
         const err = new Error(msg.message);
         (err as { permanent?: boolean }).permanent = msg.permanent;
         waiter.reject(err);
       } else if ('tile' in msg) {
+        this.verified = true;
         waiter.resolve({ tile: msg.tile, geometry: msg.geometry });
+      } else if ('geometry' in msg) {
+        this.verified = true;
+        waiter.resolve(msg.geometry);
       } else if ('set' in msg) {
+        this.verified = true;
         waiter.resolve(msg.set);
       } else if ('images' in msg) {
+        this.verified = true;
         waiter.resolve(msg.images);
+      } else if ('order' in msg) {
+        this.verified = true;
+        waiter.resolve(msg.order);
+      } else if ('unregistered' in msg) {
+        this.verified = true;
+        waiter.resolve(true);
       } else {
+        this.verified = true;
         waiter.resolve(msg.data);
       }
     };
@@ -79,13 +103,17 @@ export class S3MWorkerClient {
     worker.onmessageerror = () => this._die('s3m 解析 Worker 消息无法反序列化');
   }
 
-  private _call<T>(payload: Record<string, unknown>): Promise<T> {
+  private _call<T>(payload: Record<string, unknown>, transfer?: Transferable[]): Promise<T> {
     if (this.dead) return Promise.reject(new WorkerDeadError('s3m 解析 Worker 已终止'));
     const id = ++this._seq;
     return new Promise<T>((resolve, reject) => {
       this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
       try {
-        this._worker.postMessage({ ...payload, id });
+        if (transfer && transfer.length > 0) {
+          this._worker.postMessage({ ...payload, id }, transfer);
+        } else {
+          this._worker.postMessage({ ...payload, id });
+        }
       } catch (e) {
         // `postMessage` 会**同步**抛出（DataCloneError / 已终止的 Worker）。
         // 旧实现把 `_pending` 留在表里：这条请求的 Promise 永远不 settle，
@@ -97,24 +125,52 @@ export class S3MWorkerClient {
   }
 
   /**
-   * 解析一块瓦片。buffer 会被 structured clone（不 transfer），主线程保留原 buffer 以便崩溃后降级重解。
+   * 解析一块瓦片。默认保留原 buffer 以便崩溃后降级重解；当 `transfer = true` 时零拷贝转移 buffer。
    * assemble = true 时顺带在 Worker 里做纯数据几何组装，返回 { tile, geometry } 一次带回。
    */
   parseTile(
     buffer: ArrayBuffer,
     assemble = false,
     batching = true,
-    vertexAttributeDescript?: unknown
+    vertexAttributeDescript?: unknown,
+    transfer = false
   ): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
-    return this._call({ type: 'parse', buffer, assemble, batching, vertexAttributeDescript });
+    return this._call(
+      { type: 'parse', buffer, assemble, batching, vertexAttributeDescript },
+      transfer ? [buffer] : undefined
+    );
   }
 
   /**
    * 解析一个 `.s3mblock` 容器里的全部 LOD 组（#35）。
-   * buffer 结构化克隆过去（不 transfer），回程 typed array buffer 零拷贝传回。
+   * 默认结构化克隆（兼容既有调用方复用 buffer），传 `transfer = true` 时零拷贝转移入参 buffer。
    */
-  parseBlock(buffer: ArrayBuffer): Promise<S3MBlockGroupSet> {
-    return this._call({ type: 'block', buffer });
+  parseBlock(buffer: ArrayBuffer, transfer = false): Promise<S3MBlockGroupSet> {
+    return this._call({ type: 'block', buffer }, transfer ? [buffer] : undefined);
+  }
+
+  /**
+   * 在 Worker 内执行纯数据几何组装（供 `.s3mblock` 在补齐 `.texblock` 的 `atlasRects` 后脱离主线程组装）。
+   * 只发送几何与 atlasRects 投影视图，不拷贝重型纹理/图集像素，也不 detach 主线程原 `tile.geoPackage`。
+   */
+  assembleTile(tile: ParsedTile, options?: AssembleOptions): Promise<TileGeometryData> {
+    const slim: ParsedTile = {
+      version: tile.version,
+      compressedType: tile.compressedType,
+      options: tile.options,
+      groupNode: tile.groupNode,
+      geoPackage: tile.geoPackage,
+      textures: {},
+      materials: { materials: [] },
+      pickInfo: {},
+      ...(tile.atlasRects ? { atlasRects: tile.atlasRects } : {}),
+      ...(tile.vertexAttributeDescript !== undefined
+        ? { vertexAttributeDescript: tile.vertexAttributeDescript }
+        : {}),
+      bytesRead: tile.bytesRead,
+      bytesTotal: tile.bytesTotal,
+    };
+    return this._call({ type: 'assemble', tile: slim, options });
   }
 
   /** 解码一张纹理（DXT / CRN / WEBP / RGB 系）；`maxSize` 也在 Worker 侧收口。 */
@@ -130,6 +186,34 @@ export class S3MWorkerClient {
   /** 批量解块图集（DXT 族）；返回顺序与入参一致，`null` = 这条不需要解。 */
   decodeAtlases(items: AtlasDecodeItem[]): Promise<Array<AtlasDecodeResult | null>> {
     return this._call({ type: 'atlas', items });
+  }
+
+  /**
+   * 离线计算 3DGS 深度排序下标（直接返回可写进 `iOrder` 的 `Float32Array` 零拷贝缓冲）。
+   * 首次传入 `positions` 时拷贝独立缓冲并 transfer 到该 Worker 驻留（不 detach 主线程 `iCenter`），
+   * 后续旋转传 `undefined` 仅发 ~64B 视线参数即可。
+   */
+  sortSplats(
+    meshId: number,
+    positions: Float32Array | undefined,
+    count: number,
+    r0: number,
+    r1: number,
+    r2: number,
+    r3 = 0
+  ): Promise<Float32Array> {
+    if (positions) {
+      const len = Math.min(positions.length, Math.max(0, count * 3));
+      const copy = new Float32Array(len);
+      copy.set(positions.subarray(0, len));
+      return this._call({ type: 'sortSplats', meshId, positions: copy, count, r0, r1, r2, r3 }, [copy.buffer]);
+    }
+    return this._call({ type: 'sortSplats', meshId, count, r0, r1, r2, r3 });
+  }
+
+  /** 瓦片卸载时通知 Worker 释放驻留的泼溅中心坐标 */
+  unregisterSplats(meshId: number): Promise<boolean> {
+    return this._call({ type: 'unregisterSplats', meshId });
   }
 
   dispose(): void {
@@ -150,18 +234,180 @@ export class S3MWorkerClient {
   }
 }
 
-/* ------------------------------------------------------------------ 共享单例 */
+/* ------------------------------------------------------------------ Worker 池与共享单例 */
 
 /**
- * 进程级共享的解析 Worker（解析 + 纹理解码共用一个线程，避免每个数据集 /
- * 每个渲染层各起一个 Worker 把内存和调度打爆）。懒创建，崩溃后返回 null。
+ * 轻量多 Worker 并发池（与 `S3MWorkerClient` 暴露一致的调度面）。
+ *
+ * 按「当前最小在途队列 `pendingCount`」把解析、几何组装、纹理/图集解码分发到多个线程，
+ * 消除多数据集并发加载时单 Worker 串行排队的队头阻塞。池成员按需懒扩容至 `maxWorkers`。
  */
-let sharedClient: S3MWorkerClient | null | undefined;
+export class S3MWorkerPool {
+  private readonly _workers: S3MWorkerClient[] = [];
+  private readonly _maxWorkers: number;
+  private readonly _factory: () => S3MWorkerClient | null;
+  dead = false;
+
+  constructor(
+    maxWorkers?: number,
+    factory: () => S3MWorkerClient | null = () => S3MWorkerClient.create()
+  ) {
+    const hc =
+      typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
+        ? navigator.hardwareConcurrency
+        : 4;
+    const autoSize = Math.max(2, Math.min(4, hc - 1));
+    this._maxWorkers =
+      typeof maxWorkers === 'number' && Number.isFinite(maxWorkers) && maxWorkers >= 1
+        ? Math.floor(maxWorkers)
+        : autoSize;
+    this._factory = factory;
+  }
+
+  /** 挑出当前在途任务最少的存活 Worker；现有全忙且未达上限时懒扩容一个新线程 */
+  private _acquire(): S3MWorkerClient | null {
+    if (this.dead) return null;
+    for (let i = this._workers.length - 1; i >= 0; i--) {
+      if (this._workers[i]!.dead) this._workers.splice(i, 1);
+    }
+
+    let best: S3MWorkerClient | null = null;
+    for (const w of this._workers) {
+      if (!best || w.pendingCount < best.pendingCount) {
+        best = w;
+        if (best.pendingCount === 0) return best;
+      }
+    }
+
+    if (this._workers.length < this._maxWorkers) {
+      const created = this._factory();
+      if (created && !created.dead) {
+        this._workers.push(created);
+        return created;
+      }
+      if (this._workers.length === 0) {
+        this.dead = true;
+        return null;
+      }
+    }
+
+    return best;
+  }
+
+  get verified(): boolean {
+    return this._workers.some((w) => !w.dead && w.verified);
+  }
+
+  get pendingCount(): number {
+    let sum = 0;
+    for (const w of this._workers) if (!w.dead) sum += w.pendingCount;
+    return sum;
+  }
+
+  private async _dispatch<T>(fn: (w: S3MWorkerClient) => Promise<T>): Promise<T> {
+    const worker = this._acquire();
+    if (!worker) throw new WorkerDeadError('s3m 解析 Worker 池不可用，退回主线程解析');
+    try {
+      return await fn(worker);
+    } catch (e) {
+      if (e instanceof WorkerDeadError) {
+        const alive = this._workers.some((w) => !w.dead);
+        if (!alive && this._workers.length >= this._maxWorkers) this.dead = true;
+      }
+      throw e;
+    }
+  }
+
+  parseTile(
+    buffer: ArrayBuffer,
+    assemble = false,
+    batching = true,
+    vertexAttributeDescript?: unknown,
+    transfer = false
+  ): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
+    return this._dispatch((w) =>
+      w.parseTile(buffer, assemble, batching, vertexAttributeDescript, transfer && w.verified)
+    );
+  }
+
+  parseBlock(buffer: ArrayBuffer, transfer = false): Promise<S3MBlockGroupSet> {
+    return this._dispatch((w) => w.parseBlock(buffer, transfer && w.verified));
+  }
+
+  assembleTile(tile: ParsedTile, options?: AssembleOptions): Promise<TileGeometryData> {
+    return this._dispatch((w) => w.assembleTile(tile, options));
+  }
+
+  decodeTexture(
+    tex: S3MTexture,
+    compressed = false,
+    maxSize?: number,
+    opts?: { allowCompressedFlipY?: boolean; onlyLevel0?: boolean }
+  ): Promise<DecodedTextureData> {
+    return this._dispatch((w) => w.decodeTexture(tex, compressed, maxSize, opts));
+  }
+
+  decodeAtlases(items: AtlasDecodeItem[]): Promise<Array<AtlasDecodeResult | null>> {
+    return this._dispatch((w) => w.decodeAtlases(items));
+  }
+
+  /**
+   * 为需要跨帧驻留状态的任务（如 3DGS 瓦片中心坐标）按槽位绑定固定 Worker，
+   * 既把不同瓦片均匀摊到多核并行排序，又保证同一 `meshId` 始终命中缓存过它的线程。
+   */
+  acquirePinned(slot: number): S3MWorkerClient | null {
+    if (this.dead) return null;
+    for (let i = this._workers.length - 1; i >= 0; i--) {
+      if (this._workers[i]!.dead) this._workers.splice(i, 1);
+    }
+    const targetIdx = Math.abs(slot) % this._maxWorkers;
+    while (this._workers.length <= targetIdx && this._workers.length < this._maxWorkers) {
+      const created = this._factory();
+      if (!created || created.dead) break;
+      this._workers.push(created);
+    }
+    if (this._workers.length === 0) {
+      this.dead = true;
+      return null;
+    }
+    return this._workers[Math.abs(slot) % this._workers.length] ?? null;
+  }
+
+  dispose(): void {
+    this.dead = true;
+    for (const w of this._workers) w.dispose();
+    this._workers.length = 0;
+  }
+}
+
+/**
+ * 进程级共享的解析 Worker 池（解析 + 几何组装 + 纹理解码按最小在途负载调度，
+ * 既利用多核并行，又限制总线程数上限为 2~4，避免多图层把线程打爆）。
+ */
+let sharedPool: S3MWorkerPool | null | undefined;
+
+export function getSharedS3MWorkerPool(): S3MWorkerPool | null {
+  if (sharedPool === undefined) {
+    const first = S3MWorkerClient.create();
+    if (!first) {
+      sharedPool = null;
+    } else {
+      let seeded = false;
+      sharedPool = new S3MWorkerPool(undefined, () => {
+        if (!seeded) {
+          seeded = true;
+          return first;
+        }
+        return S3MWorkerClient.create();
+      });
+    }
+  }
+  if (sharedPool && sharedPool.dead) return null;
+  return sharedPool ?? null;
+}
 
 export function getSharedS3MWorker(): S3MWorkerClient | null {
-  if (sharedClient === undefined) sharedClient = S3MWorkerClient.create();
-  if (sharedClient && sharedClient.dead) return null;
-  return sharedClient;
+  return (getSharedS3MWorkerPool() as unknown as S3MWorkerClient) ?? null;
 }
 
 async function withSharedWorker<T>(fn: (client: S3MWorkerClient) => Promise<T>): Promise<T | null> {

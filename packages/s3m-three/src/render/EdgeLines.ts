@@ -409,8 +409,8 @@ export interface EdgeVertexRange {
   vertexCount: number;
 }
 
-/** 单体棱线的线段上限，超过就放弃（宁可没有线，也不要把主线程卡住） */
-const MAX_EDGE_SEGMENTS = 60000;
+/** 棱线提取的线段上限（无字符串整型哈希下 20 万段仅需数毫秒，兼顾大合批瓦片与极端保护） */
+const MAX_EDGE_SEGMENTS = 200000;
 /** 非索引几何按位置量化去重用的小数位（0.01m 足够区分不同顶点） */
 const QUANT = 100;
 
@@ -527,9 +527,9 @@ export function buildFeatureEdgeSegments(
       return;
     }
     if (first < 0) return;
-    // 与首个共用该边的三角形比夹角
+    // 与首个共用该边的三角形比夹角（<= 与 THREE.EdgesGeometry 的 dot <= thresholdDot 口径严格一致）
     const dot = nx * normals[first * 3] + ny * normals[first * 3 + 1] + nz * normals[first * 3 + 2];
-    if (dot < cosLimit) {
+    if (dot <= cosLimit) {
       // 两面的平均法线就是这条棱「往外」的方向；两面接近反向时退回当前面法线
       let ex = normals[first * 3] + nx;
       let ey = normals[first * 3 + 1] + ny;

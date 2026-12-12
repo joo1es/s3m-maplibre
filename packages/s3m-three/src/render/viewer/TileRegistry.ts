@@ -300,7 +300,14 @@ export class TileRegistry {
       this.host.edges.unregisterNativeLine(child as THREE.LineSegments);
     }
     if (isPointCloudObject(child)) this.host.pointClouds.delete(child);
-    if (obj.userData?.isGaussianSplat) this.host.splatMeshes.delete(child);
+    if (obj.userData?.isGaussianSplat) {
+      this.host.splatMeshes.delete(child);
+      this.host.splats.disposeMesh(child);
+      if (obj.userData.splatTexture) {
+        (obj.userData.splatTexture as THREE.Texture).dispose?.();
+        obj.userData.splatTexture = undefined;
+      }
+    }
     // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
     if (obj.userData?.tileFadeKey) {
       this.host.animator.unregister(obj.userData.tileFadeKey);
@@ -316,6 +323,7 @@ export class TileRegistry {
     // 拾取材质归网格所有，跟着网格一起走（放在 pickId 之后：它按 userData 找人）
     this.host.releasePickMaterial?.(obj);
     if (obj.isMesh) {
+      this.host.sel.removeMeshDecorations?.(obj);
       if (transferSelection) {
         const wasSelected = this.host.sel.selectedMeshes.includes(obj);
         if (wasSelected) {

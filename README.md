@@ -125,7 +125,7 @@ npm install s3m-three three       # 只要渲染内核（任意 three 场景）
 
 `three` 是 peer 依赖（`>=0.155.0`）。下限取 0.155 而不是更早的版本，是因为 0.152 换掉了 `outputEncoding`（改叫 `outputColorSpace`）、0.155 又把光照默认值切成物理单位——再往前的 three 会把方向光放大约 π 倍，白模会直接过曝。`maplibre-gl` 不是依赖——图层只是一个符合 `CustomLayerInterface` 的普通对象，MapLibre / Mapbox 都能挂；不用地图时直接用 `s3m-three` 的 `S3MViewer`（见「纯 three.js 使用」）。
 
-类型随包发布（各包 `dist/index.d.ts`，由源码直接生成）。three 自身不带类型，需要另装 `@types/three`。
+类型随包发布（各包 `dist/index.d.ts`，由源码直接生成）。three 自身不带类型，需要另装 `@types/three`。若在 Node、Web Worker 或无 WebGL 环境中只需纯解析、空间计算或补间曲线，可直接按无 `three` 依赖的子路径导入：`s3m-three/core`（含 `parseS3MB` 与 `setDracoDecoderLoader` / `setCrunchDecoderLoader` 自定义 Wasm 注入）、`s3m-three/analysis`、`s3m-three/anim`。
 
 ---
 
@@ -617,7 +617,8 @@ const layer = new S3MLayer({
 |---|---|
 | 45 万三角面 / 20 瓦片 / 1440×900 | 85~90 fps |
 | 拾取单次 | < 1 ms（与面数无关） |
-| 棱线构建 | 8ms 一帧切片，20 网格约 1.9s 总计，不阻塞交互 |
+| 棱线构建 | 数值哈希提取 + 8ms 帧切片调度，单网格最高 20 万线段，全程不阻塞交互 |
+| 瓦片解析与组装 | 2~4 线程 Worker 池并发解析 + `.s3mblock` 离线几何组装 + 零拷贝 `ArrayBuffer` 转移 + SSE 优先级队列与过期请求取消 |
 
 调优建议见 [s3m-three API 文档#性能调优](./packages/s3m-three/docs/API.md#性能调优)。移动端与差设备另有几个可选刹车，**默认都不启用**（行为与旧版一致）：`lodPixelRatioCap`（LOD 判定屏幕高度的 DPR 上限，3x 屏上收益最大）、`maxTriangles`（按驻留面数淘汰）、`maxMemory`（按显存/内存字节预算主动淘汰）、`anisotropyCap`（各向异性上限）、`maxTextureSize`（纹理长边上限），见[移动端 / 差设备](./packages/s3m-three/docs/API.md#移动端--差设备)。
 

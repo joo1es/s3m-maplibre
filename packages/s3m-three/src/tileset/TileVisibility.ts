@@ -145,12 +145,10 @@ export interface TileVisibilityHost {
   frame(): number;
   /** 把子瓦排进加载队列（带上父瓦 URL，供淘汰后补洞） */
   /**
-   * 入队一个瓦片。**必须返回是否真的进了队列**：调用方用它算「本帧配额」与
-   * `hasChanges`。已在队列里 / 处于失败退避期 / 被硬上限挡住时都返回 false，
-   * 旧实现返回 void，调用方一律当成「入队成功」—— 已排队的子瓦每帧都白吃一份
-   * 配额，还把 `hasChanges` 钉成 true，宿主于是每帧都重绘（空转）。
+   * 入队一个瓦片（可选传入屏幕空间误差优先级分数，越大越优先出队）。
+   * **必须返回是否真的新进了队列**：已在队列里时会刷新其最新优先级并返回 false。
    */
-  enqueue(url: string | null, parentUrl?: string): boolean;
+  enqueue(url: string | null, parentUrl?: string, priority?: number): boolean;
   /** 显示职责已分配完毕，此刻才允许裁预算 */
   trimBudget(): boolean;
 }
@@ -364,13 +362,19 @@ export class TileVisibility {
       }
 
       if (needRefine && !pauseRefine) {
+        // 屏幕空间误差比值作为加载优先级：离相机越近、投影误差超出阈值越多的瓦片越优先出队
+        const priority = splat
+          ? (node.sphere.radius > 0 ? (screenFactor * node.sphere.radius) / Math.max(dist, 1e-3) : 1)
+          : byDistance
+            ? refineThreshold / Math.max(metric, 1e-3)
+            : metric / Math.max(refineThreshold, 1e-3);
         for (let i = 0; i < childUrls.length; i++) {
           // 单帧配额用完就收手：剩下的留到下一帧，别一次把队列灌满
           if (enqueuedThisFrame >= maxEnqueue) break;
           const childUrl = childUrls[i]!;
           if (!this.host.failed.has(childUrl) && !this.host.nodes.has(childUrl) && !this.host.pending.has(childUrl)) {
-            // 只有**真的**进队列才算一次配额、才算状态变化（见接口注释）
-            if (this.host.enqueue(childUrl, node.url)) {
+            // 只有**真的**进队列才算一次配额、才算状态变化（已在队列中时仅刷新最新优先级并返回 false）
+            if (this.host.enqueue(childUrl, node.url, priority)) {
               hasChanges = true;
               enqueuedThisFrame++;
             }

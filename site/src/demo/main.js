@@ -32,10 +32,13 @@ const PRESETS = [
     name: 'comModel (样例)',
     url: './data/comModel/comModel.scp',
     color: '#d97706',
-    tip: '单体建筑样例模型',
+    tip: '实例化单体白模样例 · 细构件需近景细化',
     align: 'origin',
     heightOffset: 0,
     underground: false,
+    // 这份 .scp 声明的 geoBounds 约 99×144m，但真实几何仅位于西南角 (-31,-20)m 处约 10×24×6m 的实例化细构件，
+    // 且 96% 面数在最细一级叶子瓦片；fitBounds 框住整片空地并卡在 maxZoom 16.6 时仅命中 20 面粗模（<1px），直接给近景。
+    camera: { center: [114.356622, 36.16663], zoom: 19.8, pitch: 58, bearing: -25 },
   },
   {
     id: 'sculpture',
@@ -757,12 +760,14 @@ async function loadSource(rawUrl) {
   $('urlInput').value = url;
   updateBrowserUrl(url);
 
+  const lowerUrl = String(url).trim().toLowerCase();
+  const matchedPreset = PRESETS.find(
+    (p) => p.url === url || p.id.toLowerCase() === lowerUrl || (url === DEFAULT_URL && p.id === 'cbd')
+  );
   // 预设高亮状态
   document.querySelectorAll('.preset-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.url === url || (url === DEFAULT_URL && btn.dataset.id === 'cbd'));
+    btn.classList.toggle('active', matchedPreset ? btn.dataset.id === matchedPreset.id : btn.dataset.url === url);
   });
-
-  const matchedPreset = PRESETS.find((p) => p.url === url || (url === DEFAULT_URL && p.id === 'cbd'));
   const presetAlign = matchedPreset?.align ?? 'origin';
   const presetHeightOffset = matchedPreset?.heightOffset ?? 0;
   const isUnderground = matchedPreset?.underground ?? false;
@@ -843,8 +848,17 @@ function fitLayerBounds(customOptions, force = false) {
   if (userMovedCamera && !force) return;
   const bounds = layer.getBounds();
   if (bounds) {
+    // 城市级大范围切片限制 maxZoom 16.6 避免扎进局部空地；单栋 BIM / 小构件（对角跨度 < 300m）
+    // 卡在 16.6（约 860m 视距）会停在 <1px 的粗层占位块，按范围跨度放开到 19.2 触发细化。
+    const [[minLon, minLat], [maxLon, maxLat]] = bounds;
+    const midLat = ((minLat + maxLat) * 0.5 * Math.PI) / 180;
+    const spanM = Math.hypot(
+      (maxLon - minLon) * 111320 * Math.cos(midLat),
+      (maxLat - minLat) * 110540
+    );
+    const autoMaxZoom = spanM > 0 && spanM < 300 ? 19.2 : 16.6;
     const opts = Object.assign(
-      { padding: 80, pitch: 58, bearing: -25, maxZoom: 16.6, duration: 900 },
+      { padding: 80, pitch: 58, bearing: -25, maxZoom: autoMaxZoom, duration: 900 },
       customOptions
     );
     map.fitBounds(bounds, opts);

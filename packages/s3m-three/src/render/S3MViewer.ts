@@ -52,6 +52,7 @@ import { TilePlacement } from './viewer/TilePlacement.js';
 import { PathFollow } from './viewer/PathFollow.js';
 import { TileRegistry } from './viewer/TileRegistry.js';
 import { StyleController } from './viewer/StyleController.js';
+import { CommitScheduler } from './viewer/CommitScheduler.js';
 import { OverlayLayer } from './overlay/OverlayLayer.js';
 import type { PathSpec } from './viewer/PathFollow.js';
 import type {
@@ -319,6 +320,8 @@ export class S3MViewer {
   /** 瓦片注册 / 注销，见 viewer/TileRegistry.ts */
   private readonly _tiles: TileRegistry;
   private readonly _idleWaiter: IdleWaiter;
+  /** 交互静默、瓦片提交闸门与异步着色器预编译调度器（见 viewer/CommitScheduler.ts） */
+  private readonly _commits: CommitScheduler;
   /** 图层视觉状态（样式补间 / uniform / 不透明度 / 材质档位），见 viewer/StyleController.ts */
   private readonly _styles: StyleController;
 
@@ -334,8 +337,8 @@ export class S3MViewer {
    * 画面是彩色噪点）。
    */
   private readonly _splatMeshes = new Set<THREE.Object3D>();
-  /** 泼溅排序调度（见 viewer/SplatLayer.ts） */
-  private readonly _splats = new SplatLayer();
+  /** 泼溅排序调度（见 viewer/SplatLayer.ts；通过宿主 triggerRepaint 衔接后台排序完成重绘） */
+  private readonly _splats = new SplatLayer(() => this.triggerRepaint());
   /** 当前材质是否处于 transparent 状态，用来避免逐帧重复切换 program */
   private _opacityTransparent = false;
 
@@ -369,16 +372,6 @@ export class S3MViewer {
   private readonly _authenticate: AuthenticateFn | undefined;
   /** 视锥细化剔除开关，默认 false（issue #25 第一期） */
   private _cullRefine = false;
-  /** 手势期间静默：暂停细化 + 跳过淡入，**默认 true**（见 `S3MViewerOptions.calmWhileInteracting`） */
-  private _calmWhileInteracting = true;
-  /** 宿主是否正在手势交互中；由适配层用宿主事件驱动，内核不碰地图 API */
-  private _interacting = false;
-  /** 相机是否在动（用户手势或程序驱动都算）；动的时候把加载预算压小 */
-  private _cameraMoving = false;
-  /** 静止时的加载切片预算（毫秒） */
-  private _sliceBudget = 8;
-  /** 运动时的加载切片预算；等于静止值 = 不做区分（默认，保持旧行为） */
-  private _movingSliceBudget = 8;
   /** 单帧最多新建多少瓦片请求（默认 Infinity = 不限制） */
   private _maxEnqueuePerFrame = Infinity;
   /** 逐帧复用：视锥与球心测试用的临时向量，避免每帧 new */
@@ -424,9 +417,6 @@ export class S3MViewer {
     this._unsupported = options.unsupported ?? 'warn';
     this._lodPixelRatioCap = options.lodPixelRatioCap ?? Infinity;
     this._cullRefine = options.cullRefine === true || options.frustumCullRefine === true;
-    this._calmWhileInteracting = options.calmWhileInteracting !== false;
-    this._sliceBudget = options.loadSliceBudgetMs ?? 8;
-    this._movingSliceBudget = options.movingSliceBudgetMs ?? this._sliceBudget;
     this._maxEnqueuePerFrame = options.maxEnqueuePerFrame ?? Infinity;
     // 瓦片级放置默认开启：旧行为用单一常量切平面拟合随纬度变化的墨卡托比例，属于 bug 修复
     this._perTilePlacement = options.perTilePlacement !== false;
@@ -613,6 +603,22 @@ export class S3MViewer {
       geo: () => this.geo,
       datasets: () => this._datasetManager.values(),
     });
+    this._commits = new CommitScheduler(
+      {
+        datasets: this.datasets,
+        renderer: () => this.renderer,
+        scene: () => this.scene,
+        camera: () => this.camera,
+        meshCount: () => this._residentMeshCount(),
+        notifyInteraction: () => this._idleWaiter.notifyInteraction(),
+        requestRepaint: repaint,
+      },
+      {
+        calmWhileInteracting: options.calmWhileInteracting !== false,
+        sliceBudget: options.loadSliceBudgetMs ?? 8,
+        movingSliceBudget: options.movingSliceBudgetMs,
+      }
+    );
     this._tiles = new TileRegistry({
       animator: this.animator,
       picks: this._picks,
@@ -636,12 +642,12 @@ export class S3MViewer {
       // 读 `this.picker` 而不是闭包捕获实例：换上下文时 Picker 会整个换掉
       releasePickMaterial: (mesh) => this.picker?.releasePickMaterial(mesh),
       requestRepaint: repaint,
-      interacting: () => this._interacting,
-      calmWhileInteracting: () => this._calmWhileInteracting,
+      interacting: () => this._commits.interacting,
+      calmWhileInteracting: () => this._commits.calmWhileInteracting,
     });
     this._idleWaiter = new IdleWaiter({
       isIdle: () => this.isIdle(),
-      isInteracting: () => this._interacting,
+      isInteracting: () => this._commits.interacting,
       getStats: () => this.stats,
       triggerRepaint: repaint,
     });
@@ -1656,10 +1662,7 @@ export class S3MViewer {
     this._tiles.registerTile(node, entry);
     // 材质一落地就发起预热，而不是等这一帧画完（见 `_prewarmShadingSoon`）。
     this._prewarmShadingSoon();
-    // 新瓦片可能带来新的材质变体（透明 / 顶点色 / alphaTest…），而 program 是第一次
-    // 用到才同步编译的。原先前置条件靠 stats 每 15 帧轮询一次 mesh 数，最坏要等
-    // ~250ms 才发现；这里入队即置位，下一帧就能发起 compileAsync（400ms 节流仍在）。
-    this._compilePending = true;
+    this._commits.markCompilePending();
   }
 
   /** @internal 瓦片被淘汰：从拾取表与场景里摘掉，并释放几何与材质显存 */
@@ -2327,171 +2330,94 @@ export class S3MViewer {
     this._requestRepaint();
   }
 
+  /* ------------------------------------------------- 交互期静默与暂缓提交（委托 CommitScheduler） */
+
   /** 是否开启「手势期间静默」（暂停细化 + 跳过淡入） */
   get calmWhileInteracting(): boolean {
-    return this._calmWhileInteracting;
+    return this._commits.calmWhileInteracting;
   }
 
   set calmWhileInteracting(enabled: boolean) {
     this.setCalmWhileInteracting(enabled);
   }
 
-  /**
-   * 开关「手势期间静默」。
-   *
-   * 打开后：宿主只要把 `setInteracting(true)` 通知进来（拖拽 / 缩放 / 旋转进行中），
-   * 内核就做两件事 —— 新瓦片不入队、新落地的瓦片不做淡入。松手时传 `false`，
-   * 下一帧自动补齐。
-   *
-   * 不动已经落地的瓦片、不动可见性、不动淘汰预算：拖到一半画面不会开洞。
-   */
+  /** 开关「手势期间静默」，实现在 viewer/CommitScheduler.ts */
   setCalmWhileInteracting(enabled: boolean): void {
-    const val = !!enabled;
-    if (this._calmWhileInteracting === val) return;
-    this._calmWhileInteracting = val;
-    this._requestRepaint();
+    this._commits.setCalmWhileInteracting(enabled);
   }
 
   /** 宿主手势是否进行中（适配层驱动；纯 three 宿主可以自己按指针事件调） */
   get interacting(): boolean {
-    return this._interacting;
+    return this._commits.interacting;
   }
 
   set interacting(on: boolean) {
     this.setInteracting(on);
   }
 
-  /**
-   * 通知内核「宿主手势开始 / 结束」。
-   *
-   * 只影响 `calmWhileInteracting` 打开时的行为；没开时这个状态什么都不做 ——
-   * 所以适配层可以无条件调用，不必先查开关。
-   *
-   * 判「用户手势」而不是「相机在动」是适配层的事：MapLibre 的 `easeTo` / `flyTo`
-   * 也会触发 `movestart`，而程序驱动的镜头巡游期间**必须继续细化**，否则整场
-   * 演出都在等松手。
-   */
+  /** 通知内核「宿主手势开始 / 结束」，实现在 viewer/CommitScheduler.ts */
   setInteracting(on: boolean): void {
-    const val = !!on;
-    if (this._interacting === val) return;
-    this._interacting = val;
-    if (val) this._idleWaiter.notifyInteraction();
-    // 手势结束立刻要一帧：否则要等下一次宿主重绘才会补发请求
-    if (!val && this._calmWhileInteracting) this._requestRepaint();
+    this._commits.setInteracting(on);
   }
 
-  /* ------------------------------------------------- 交互期暂缓提交（瓦片进场景） */
-
-  /**
-   * 提交闸门：**相机在动就关**——用户手势和程序镜头（演出 flyTo / easeTo）都算。
-   * 相机在动时画面本来就在快速变化，晚几帧补细节几乎看不出来；停住时再按帧放闸。
-   */
-  private readonly _commitGateFn = (): boolean =>
-    this._calmWhileInteracting && (this._interacting || this._cameraMoving);
-  /** 已经装过闸门的 tileset，避免每帧重复赋值 */
-  private readonly _gateBound = new WeakSet<object>();
-  /** 上一帧的 renderFrame 耗时（毫秒），提交预算用它做自适应 */
-  private _lastFrameMs = 16;
-  /**
-   * 上一帧 `renderFrame()` 自身的执行耗时（毫秒）。
-   *
-   * 和 `_lastFrameMs` 的区别：那个是**相邻两帧起点的墙钟间隔**（60Hz 恒 ≈16.67ms，
-   * 空闲后可达数秒），只能当刷新率看；判断「上一帧是不是已经画不动了」必须用它。
-   */
-  private _frameCostMs = 0;
-  /** 上一次统计到的 program 数（用来算新增编译次数） */
-  private _lastProgramCount = 0;
-  private _frameStartedAt = 0;
-  /** 最后一次「相机在动」的时刻：停下来之后要等一小会儿再放闸 */
-  private _lastMovingAt = 0;
-  /** 场景里网格数变了就标记待预编译（新瓦片可能带来新的材质变体） */
-  private _lastSeenMeshes = -1;
-  private _compilePending = false;
-  private _lastCompileAt = 0;
-  private _frameCount = 0;
-
-  /** 给新加进来的数据集补装闸门（幂等） */
-  private _syncCommitGates(): void {
-    for (const entry of this.datasets.values()) {
-      const ts = entry.tileset as
-        | (typeof entry.tileset & { setCommitGate?: (fn: (() => boolean) | null) => void })
-        | undefined;
-      if (!ts || this._gateBound.has(ts) || typeof ts.setCommitGate !== 'function') continue;
-      this._gateBound.add(ts);
-      ts.setCommitGate(this._commitGateFn);
-    }
-  }
-
-  /**
-   * 每帧放闸：一次只提交 1 块。
-   *
-   * 三条节奏：
-   *   ① 相机在动 → 一块都不放（画面本来就在变，晚几帧补细节看不出来）；
-   *   ② 刚停下来的 80ms 内也不放 —— 挡掉连续滚轮刻度之间的微停顿，同时把原本
-   *      250ms 的死等压短（已经按每帧 1 块 + 上帧耗时 ≤16ms 限流，不会一次砸进多块）；
-   *   ③ 上一帧已经超过 16ms 就跳过本帧，等它缓过来。
-   *
-   * 没有排队瓦片时只有几次长度判断，默认路径开销可以忽略。
-   */
-  private _flushHeldCommits(): void {
-    const now = performance.now();
-    if (this._cameraMoving) { this._lastMovingAt = now; return; }
-    let pending = false;
-    for (const entry of this.datasets.values()) {
-      if ((entry.tileset?.heldCommits ?? 0) > 0) { pending = true; break; }
-    }
-    if (!pending) return;
-    // 判据是**上一帧的渲染耗时**，不是帧间隔：60Hz 下间隔恒 > 16ms，用它判
-    // 等于永久关闸，而每次进来还 `_requestRepaint()` 自续一帧 —— 于是持续重绘
-    // 却一块瓦片都放不出来。
-    if (now - this._lastMovingAt < 80 || this._frameCostMs > 16) {
-      // 还在冷却 / 上一帧就卡了：稍后再来，别让队列无限期压着
-      this._requestRepaint();
-      return;
-    }
-    let budget = 1;
-    for (const entry of this.datasets.values()) {
-      if (budget <= 0) break;
-      const ts = entry.tileset as
-        | (typeof entry.tileset & {
-            heldCommits?: number;
-            flushHeldCommits?: (max?: number) => number;
-          })
-        | undefined;
-      if (!ts || typeof ts.flushHeldCommits !== 'function' || (ts.heldCommits ?? 0) === 0) continue;
-      budget -= ts.flushHeldCommits(budget);
-    }
-    // 还有没放完的：再要一帧。宿主停手之后会停止重绘，不续帧会一直压在队列里。
-    for (const entry of this.datasets.values()) {
-      const ts = entry.tileset as { heldCommits?: number } | undefined;
-      if ((ts?.heldCommits ?? 0) > 0) { this._requestRepaint(); break; }
-    }
-  }
-
-  /**
-   * 通知内核「相机正在动」——**用户手势和程序驱动的镜头动画都算**。
-   *
-   * 为什么和 `setInteracting` 分开：`interacting` 管的是「手势期间静默」（暂停细化 +
-   * 跳过淡入），而镜头巡游期间我们**不能**暂停细化，否则整场演出都不加载；但也不能
-   * 按满预算加载 —— 那会每帧吃掉 8ms，动画直接掉帧。
-   *
-   * 所以这里只做一件事：把加载切片预算从 `loadSliceBudgetMs` 换成
-   * `movingSliceBudgetMs`。**调小而不是暂停**：暂停会在镜头停住的一刻把积压的请求
-   * 一次性放闸，表现为「一停就狂加载」。
-   */
+  /** 通知内核「相机正在动」（手势与程序驱动均计入），实现在 viewer/CommitScheduler.ts */
   setCameraMoving(on: boolean): void {
-    const val = !!on;
-    if (this._cameraMoving === val) return;
-    this._cameraMoving = val;
-    const budget = val ? this._movingSliceBudget : this._sliceBudget;
-    let hasHeld = false;
-    for (const entry of this.datasets.values()) {
-      entry.tileset?.setLoadSliceBudget(budget);
-      if (!val && (entry.tileset?.heldCommits ?? 0) > 0) hasHeld = true;
-    }
-    // 程序相机（fitBounds / easeTo）停下时 interacting 本来就是 false，
-    // 这里不主动要一帧的话，暂缓提交的瓦片可能等到下次交互才被放出来。
-    if (!val && hasHeld) this._requestRepaint();
+    this._commits.setCameraMoving(on);
+  }
+
+  /** @internal 测试接缝转发至 CommitScheduler */
+  get _calmWhileInteracting(): boolean {
+    return this._commits.calmWhileInteracting;
+  }
+  set _calmWhileInteracting(v: boolean) {
+    this._commits.calmWhileInteracting = v;
+  }
+  get _interacting(): boolean {
+    return this._commits.interacting;
+  }
+  set _interacting(v: boolean) {
+    this._commits.interacting = v;
+  }
+  get _cameraMoving(): boolean {
+    return this._commits.cameraMoving;
+  }
+  set _cameraMoving(v: boolean) {
+    this._commits.cameraMoving = v;
+  }
+  get _frameCostMs(): number {
+    return this._commits.frameCostMs;
+  }
+  set _frameCostMs(v: number) {
+    this._commits.frameCostMs = v;
+  }
+  get _lastFrameMs(): number {
+    return this._commits.lastFrameMs;
+  }
+  set _lastFrameMs(v: number) {
+    this._commits.lastFrameMs = v;
+  }
+  get _lastMovingAt(): number {
+    return this._commits.lastMovingAt;
+  }
+  set _lastMovingAt(v: number) {
+    this._commits.lastMovingAt = v;
+  }
+  get _compilePending(): boolean {
+    return this._commits.compilePending;
+  }
+  set _compilePending(v: boolean) {
+    this._commits.compilePending = v;
+  }
+  private _syncCommitGates(): void {
+    this._commits.syncCommitGates();
+  }
+  private _flushHeldCommits(): void {
+    this._commits.flushHeldCommits();
+  }
+  private _residentMeshCount(): number {
+    let n = 0;
+    for (const entry of this.datasets.values()) n += entry.tileset?.stats?.meshes ?? 0;
+    return n;
   }
 
   /**
@@ -2547,20 +2473,20 @@ export class S3MViewer {
    * @param canvasHeight 绘图缓冲高度（像素），LOD 判定用
    * @returns 是否需要宿主继续驱动下一帧（动态着色 / 瓦片加载中 / LOD 发生变化）
    */
+  /** 上一次统计到的 program 数（用来算新增编译次数） */
+  private _lastProgramCount = 0;
+
   renderFrame(opts: {
     mvp: ArrayLike<number>;
     cameraEnu: [number, number, number];
     fovRad: number;
     canvasHeight: number;
   }): boolean {
-    // 每帧的真实执行耗时（不含两帧之间的空闲）。提交闸门要的是这个：
-    // 用「相邻两帧起点的间隔」判会恒等于刷新率（60Hz ≈ 16.67ms > 16ms），
-    // 于是闸门永远关着、每帧又自我续命，暂缓的瓦片再也放不出来。
     const t0 = performance.now();
     try {
       return this._renderFrame(opts);
     } finally {
-      this._frameCostMs = performance.now() - t0;
+      this._commits.frameCostMs = performance.now() - t0;
     }
   }
 
@@ -2593,43 +2519,15 @@ export class S3MViewer {
       info.reset();
     }
 
-    // 交互期暂缓的瓦片：手势结束后每帧放几块，别在抬手那一帧全砸进来
+    // 交互期暂缓的瓦片与驱动侧并行着色器预编译统一交由 CommitScheduler 节流驱动
     const frameNow = performance.now();
-    if (this._frameStartedAt > 0) {
-      this._lastFrameMs = frameNow - this._frameStartedAt;
-      perf.noteFrame(this._lastFrameMs);
-    }
-    this._frameStartedAt = frameNow;
-    if (this._cameraMoving) this._lastMovingAt = frameNow;
-    this._syncCommitGates();
+    this._commits.beginFrame(frameNow);
     // 图集分带上传：每帧在预算内搬一点，落在渲染之前的空闲里，不挤占提交那一帧
     if (this.renderer) {
-      pumpBandedUploads(this.renderer, this._lastFrameMs > 20 ? 4 * 1024 * 1024 : undefined);
+      pumpBandedUploads(this.renderer, this._commits.lastFrameMs > 20 ? 4 * 1024 * 1024 : undefined);
     }
-    this._flushHeldCommits();
-
-    // 新瓦片会带来新的材质变体（透明 / 顶点色 / alphaTest…），而 program 是
-    // **第一次用到才同步编译**的：实测演出期每 2~3 秒一次 200~800ms 的停顿，
-    // profile 里 `(program)` 6 秒吃掉 1087ms。
-    // three 的 compileAsync 走 KHR_parallel_shader_compile，能在驱动侧并行编译，
-    // 这里在网格数变化后（节流 400ms）触发一次，把编译挪出可见卡顿。
-    if ((this._frameCount++ % 15) === 0) {
-      const meshes = this.stats.meshes;
-      if (meshes !== this._lastSeenMeshes) {
-        this._lastSeenMeshes = meshes;
-        this._compilePending = true;
-      }
-    }
-    if (this._compilePending && frameNow - this._lastCompileAt > 400) {
-      this._compilePending = false;
-      this._lastCompileAt = frameNow;
-      const r = this.renderer as unknown as {
-        compileAsync?: (s: THREE.Object3D, c: THREE.Camera) => Promise<unknown>;
-      };
-      if (typeof r.compileAsync === 'function') {
-        void r.compileAsync(this.scene, this.camera).catch(() => {});
-      }
-    }
+    this._commits.flushHeldCommits();
+    this._commits.pumpPrecompile(frameNow);
 
     // 先推进动画，再刷脏标记，最后渲染 —— 保证本帧画出来的是最新值
     const animating = this.animator.tick();
@@ -2748,7 +2646,7 @@ export class S3MViewer {
           visibleCull: true,
           // 手势期间不新建请求：拖拽时视野每帧都变，触发的请求最多，而解析 / 建几何 /
           // 传纹理全在主线程，正好和拖拽渲染抢线程 —— 越拖越卡就是这么来的
-          pauseRefine: this._calmWhileInteracting && this._interacting,
+          pauseRefine: this._commits.calmWhileInteracting && this._commits.interacting,
           // 单帧请求上限：镜头停住的瞬间几十块瓦片会同时达标，不封顶就是一停就狂加载
           maxEnqueuePerFrame: this._maxEnqueuePerFrame,
         })
@@ -2952,7 +2850,7 @@ export class S3MViewer {
    */
   isIdle(): boolean {
     if (!this.scene && this._datasetQueue.length > 0) return false;
-    if (this._interacting || this._cameraMoving || this._prewarming) return false;
+    if (this._commits.interacting || this._commits.cameraMoving || this._prewarming) return false;
     for (const entry of this.datasets.values()) {
       if (!entry.visible) continue;
       if (!entry.tileset) {

@@ -22,8 +22,9 @@ import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import { decodeTextureData } from '../core/TextureDecode.js';
 import { decodeAtlasImage } from '../core/AtlasPack.js';
 import { assembleTileGeometry } from '../core/TileGeometry.js';
+import { splatDepthOrderAxis } from '../core/SplatSort.js';
 import type { ParsedTile, S3MTexture } from '../core/types.js';
-import type { TileGeometryData } from '../core/TileGeometry.js';
+import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
 import { collectTransferables, mergeTransfer } from './transferables.js';
 
 type ParseRequest = {
@@ -55,7 +56,36 @@ type AtlasRequest = {
   id: number;
   items: Array<{ width: number; height: number; pixelFormat: number; compressType: number; data: Uint8Array }>;
 };
-type Request = ParseRequest | BlockRequest | TexRequest | AtlasRequest;
+type AssembleRequest = {
+  type: 'assemble';
+  id: number;
+  tile: ParsedTile;
+  options?: AssembleOptions;
+};
+type SortSplatsRequest = {
+  type: 'sortSplats';
+  id: number;
+  meshId: number;
+  positions?: Float32Array;
+  count: number;
+  r0: number;
+  r1: number;
+  r2: number;
+  r3?: number;
+};
+type UnregisterSplatsRequest = {
+  type: 'unregisterSplats';
+  id: number;
+  meshId: number;
+};
+type Request =
+  | ParseRequest
+  | BlockRequest
+  | TexRequest
+  | AtlasRequest
+  | AssembleRequest
+  | SortSplatsRequest
+  | UnregisterSplatsRequest;
 
 type ParseResponse =
   | { id: number; ok: true; tile: ParsedTile; geometry?: TileGeometryData }
@@ -63,6 +93,10 @@ type ParseResponse =
 
 type BlockResponse =
   | { id: number; ok: true; set: S3MBlockGroupSet }
+  | { id: number; ok: false; message: string; permanent: boolean };
+
+type AssembleResponse =
+  | { id: number; ok: true; geometry: TileGeometryData }
   | { id: number; ok: false; message: string; permanent: boolean };
 
 type TexResponse = { id: number; ok: true; data: Awaited<ReturnType<typeof decodeTextureData>> };
@@ -75,6 +109,8 @@ type AtlasResponse = {
 };
 
 const ctx = self as unknown as Worker;
+/** 缓存在本 Worker 线程内的 3DGS 局部中心坐标（首轮注册一次，后续旋转每帧只收 4 个轴参数） */
+const splatCenters = new Map<number, Float32Array>();
 
 /** 纹理解码响应的传输清单：RGBA 像素 buffer + WEBP 的 ImageBitmap 都走零拷贝 */
 function texTransferList(data: Awaited<ReturnType<typeof decodeTextureData>>): ArrayBuffer[] {
@@ -113,6 +149,24 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
       // 图集解码全在 Worker，主线程只接纯数据结果。
       const set = await parseS3MBlockGroups(msg.buffer);
       ctx.postMessage({ id, ok: true, set } satisfies BlockResponse, collectTransferables(set));
+    } else if (msg.type === 'assemble') {
+      const geometry = assembleTileGeometry(msg.tile, msg.options);
+      ctx.postMessage({ id, ok: true, geometry } satisfies AssembleResponse, collectTransferables(geometry));
+    } else if (msg.type === 'sortSplats') {
+      if (msg.positions) splatCenters.set(msg.meshId, msg.positions);
+      const centers = splatCenters.get(msg.meshId);
+      if (!centers) {
+        const empty = new Float32Array(0);
+        ctx.postMessage({ id, ok: true, order: empty }, [empty.buffer]);
+      } else {
+        const idx = splatDepthOrderAxis(centers, msg.count, msg.r0, msg.r1, msg.r2, msg.r3 ?? 0);
+        const order = new Float32Array(idx.length);
+        for (let i = 0; i < idx.length; i++) order[i] = idx[i]!;
+        ctx.postMessage({ id, ok: true, order }, [order.buffer]);
+      }
+    } else if (msg.type === 'unregisterSplats') {
+      splatCenters.delete(msg.meshId);
+      ctx.postMessage({ id, ok: true, unregistered: true });
     } else if (msg.type === 'atlas') {
       // 逐条解 DXT 图集：解出来的 RGBA 是新分配的缓冲，可以整块 transfer 回主线程
       const images: Array<{ rgba: Uint8Array; topDown: boolean } | null> = [];

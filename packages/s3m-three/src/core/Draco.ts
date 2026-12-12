@@ -66,22 +66,33 @@ const MAX_POINTS = 64 * 1024 * 1024;
 /* ------------------------------------------------------------ 解码器 */
 
 let decoderPromise: Promise<DracoModule> | null = null;
+let customDracoLoader: (() => Promise<DracoModule>) | null = null;
 
 /**
- * 懒加载 Draco 解码器（wasm 内联，约 266KB）。
+ * 注入外部 Draco 解码器加载函数（例如从业务自身 CDN 按需拉取，以便在自定义打包中剥离内联 Wasm）；
+ * 传 `null` 恢复默认的按需内联加载。默认未注入时行为与旧版逐字一致。
+ */
+export function setDracoDecoderLoader(loader: (() => Promise<DracoModule>) | null): void {
+  customDracoLoader = loader;
+  decoderPromise = null;
+}
+
+/**
+ * 懒加载 Draco 解码器（默认 wasm 内联，约 266KB）。
  * 只有真正遇到 Draco 瓦片时才会编译，标准 / MeshOpt 瓦片不受影响。
  */
 export function loadDracoDecoder(): Promise<DracoModule> {
   if (!decoderPromise) {
-    decoderPromise = import('../vendor/draco_decoder.module.js')
-      .then((mod) => mod.default())
-      .catch((e) => {
-        // 失败必须清掉缓存：否则一次网络抖动（wasm 模块加载失败）之后，
-        // 同一个 rejected Promise 会被后续每一块 Draco 瓦片复用 —— 整层永久报同一个错，
-        // 刷新页面才恢复。
-        decoderPromise = null;
-        throw e;
-      });
+    const start = customDracoLoader
+      ? customDracoLoader()
+      : import('../vendor/draco_decoder.module.js').then((mod) => mod.default());
+    decoderPromise = start.catch((e) => {
+      // 失败必须清掉缓存：否则一次网络抖动（wasm 模块加载失败）之后，
+      // 同一个 rejected Promise 会被后续每一块 Draco 瓦片复用 —— 整层永久报同一个错，
+      // 刷新页面才恢复。
+      decoderPromise = null;
+      throw e;
+    });
   }
   return decoderPromise;
 }

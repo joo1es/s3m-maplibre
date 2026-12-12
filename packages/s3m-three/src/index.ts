@@ -10,7 +10,15 @@
  */
 
 // —— 解析层（Node 可用，不依赖 three / WebGL）
-export { parseS3MB, S3MFormatError, S3M_VERSION, VertexTag, VertexTagV3 } from './core/S3MBParser.js';
+export {
+  parseS3MB,
+  S3MFormatError,
+  S3M_VERSION,
+  VertexTag,
+  VertexTagV3,
+  setDracoDecoderLoader,
+  setCrunchDecoderLoader,
+} from './core/S3MBParser.js';
 export { parseS3M1, isS3M1Buffer } from './core/S3M1Parser.js';
 export type { ParseOptions, InflateFn } from './core/S3MBParser.js';
 export { BinaryReader } from './core/BinaryReader.js';

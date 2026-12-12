@@ -89,45 +89,67 @@ interface FeatureResultsJson {
  * 而且只在含这类名字的数据集上出现，极难定位。
  */
 export function sanitizeFastjson(text: string): string {
+  const len = text.length;
   const out: string[] = [];
+  let segStart = 0;
   let i = 0;
   let inString = false;
-  while (i < text.length) {
-    const ch = text[i]!;
+  while (i < len) {
+    const code = text.charCodeAt(i);
     if (inString) {
-      out.push(ch);
-      if (ch === '\\') {
-        out.push(text[i + 1] ?? '');
+      if (code === 92 /* \ */) {
         i += 2;
         continue;
       }
-      if (ch === '"') inString = false;
+      if (code === 34 /* " */) inString = false;
       i++;
       continue;
     }
-    if (ch === '"') {
+    if (code === 34 /* " */) {
       inString = true;
-      out.push(ch);
       i++;
       continue;
     }
     // byte[] 字面量：x'D7A3…' → null（只在值位置出现，不在字符串里）
-    if (ch === 'x' && text[i + 1] === "'") {
+    if (code === 120 /* x */ && text.charCodeAt(i + 1) === 39 /* ' */) {
       const end = text.indexOf("'", i + 2);
       if (end > 0) {
+        if (i > segStart) out.push(text.slice(segStart, i));
         out.push('null');
         i = end + 1;
+        segStart = i;
         continue;
       }
     }
     // Java 数字后缀：123L / 0.5F / 1.0D，只在这个字符后面紧跟分隔符时才算
-    if (/[dDlLfF]/.test(ch) && /[0-9]/.test(text[i - 1] ?? '') && /[\s,}\]]/.test(text[i + 1] ?? '')) {
-      i++; // 丢掉后缀，数字本身已经写出去了
-      continue;
+    if (
+      code === 100 || code === 68 || /* d D */
+      code === 108 || code === 76 || /* l L */
+      code === 102 || code === 70    /* f F */
+    ) {
+      const prev = i > 0 ? text.charCodeAt(i - 1) : 0;
+      if (prev >= 48 && prev <= 57 && i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        const isSep =
+          next === 44 /* , */ ||
+          next === 125 /* } */ ||
+          next === 93 /* ] */ ||
+          next === 32 ||
+          next === 10 ||
+          next === 13 ||
+          next === 9;
+        if (isSep || /\s/.test(text[i + 1]!)) {
+          if (i > segStart) out.push(text.slice(segStart, i));
+          i++;
+          segStart = i;
+          continue;
+        }
+      }
     }
-    out.push(ch);
     i++;
   }
+  if (segStart === 0) return text;
+  if (segStart < len) out.push(text.slice(segStart));
   return out.join('');
 }
 
@@ -146,8 +168,10 @@ export class AttributeQuery {
   /** 进行中的分片请求（按 id 序列去重） */
   private readonly _inflight = new Map<string, Promise<Map<number, AttributeRow>>>();
   private _schema: AttributeField[] | null = null;
+  private _schemaPromise: Promise<AttributeField[]> | null = null;
   private _resolvedFields: string[] | null = null;
   private _format: 'fastjson' | 'json' | null = null;
+  private _formatPromise: Promise<'fastjson' | 'json'> | null = null;
   private _stats: AttributeQueryStats = { requests: 0, bytes: 0, ms: 0 };
 
   constructor(options: AttributeQueryOptions) {
@@ -194,12 +218,18 @@ export class AttributeQuery {
   /** 字段表（顺手也用来判断「这个数据集到底有没有属性表」） */
   async loadSchema(): Promise<AttributeField[]> {
     if (this._schema) return this._schema;
-    const res = await this._request(`${this.datasetPath}/fields.json`);
-    this._stats.requests++;
-    if (!res.ok) throw new Error(`[s3m] 读取字段表失败 ${res.status}：${this.datasetPath}/fields.json`);
-    const json = (await res.json()) as { fieldNames?: string[] };
-    this._schema = (json.fieldNames ?? []).map((name) => ({ name }));
-    return this._schema;
+    if (this._schemaPromise) return this._schemaPromise;
+    this._schemaPromise = (async () => {
+      const res = await this._request(`${this.datasetPath}/fields.json`);
+      this._stats.requests++;
+      if (!res.ok) throw new Error(`[s3m] 读取字段表失败 ${res.status}：${this.datasetPath}/fields.json`);
+      const json = (await res.json()) as { fieldNames?: string[] };
+      this._schema = (json.fieldNames ?? []).map((name) => ({ name }));
+      return this._schema;
+    })().finally(() => {
+      this._schemaPromise = null;
+    });
+    return this._schemaPromise;
   }
 
   /** 已经缓存过、不需要再请求的 id */
@@ -228,22 +258,36 @@ export class AttributeQuery {
     if (!todo.length) return result;
 
     const fields = await this._resolveFields();
+    // 先预热一次响应格式，避免下方并发分片同时发出重复的 features.json 探测请求
+    await this._resolveFormat();
+
+    const chunks: number[][] = [];
     for (let i = 0; i < todo.length; i += this._chunkSize) {
-      const chunk = todo.slice(i, i + this._chunkSize);
-      // 同一批 id 的并发查询（多个图层 / 多次 hover 同时触发）共享同一次请求：
-      // 旧实现每个调用各发一遍，N 个调用 = N 倍流量，而结果完全一样。
-      const key = chunk.join(',');
-      let inflight = this._inflight.get(key);
-      if (!inflight) {
-        inflight = this._queryChunk(chunk, fields).finally(() => this._inflight.delete(key));
-        this._inflight.set(key, inflight);
-      }
-      const rows = await inflight;
-      for (const [id, row] of rows) {
-        this._cache.set(id, row);
-        result.set(id, row);
-      }
+      chunks.push(todo.slice(i, i + this._chunkSize));
     }
+
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    const runWorker = async (): Promise<void> => {
+      while (cursor < chunks.length) {
+        const chunk = chunks[cursor++]!;
+        // 同一批 id 的并发查询（多个图层 / 多次 hover 同时触发）共享同一次请求
+        const key = chunk.join(',');
+        let inflight = this._inflight.get(key);
+        if (!inflight) {
+          inflight = this._queryChunk(chunk, fields).finally(() => this._inflight.delete(key));
+          this._inflight.set(key, inflight);
+        }
+        const rows = await inflight;
+        for (const [id, row] of rows) {
+          this._cache.set(id, row);
+          result.set(id, row);
+        }
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, () => runWorker());
+    await Promise.all(workers);
     return result;
   }
 
@@ -270,21 +314,27 @@ export class AttributeQuery {
   private async _resolveFormat(): Promise<'fastjson' | 'json'> {
     if (this._format) return this._format;
     if (this._formatOption !== 'auto') return (this._format = this._formatOption);
-    try {
-      const res = await this._request(`${this.datasetPath}/features.json?fromIndex=0&toIndex=1`);
-      this._stats.requests++;
-      // 必须先看 res.ok：404 / 500 的响应体往往是一段 HTML 或 `{"error":…}`，
-      // `res.json()` 要么抛、要么解出没有 geometryType 的对象 —— 后者会被判成
-      // 「二维数据集」从而永久锁死在 json 格式（模型数据集的体积要翻好几倍）。
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as { geometryType?: string };
-      const isModel = String(json.geometryType ?? '').toUpperCase().includes('MODEL');
-      this._format = isModel ? 'fastjson' : 'json';
-    } catch {
-      // 探测失败就当模型数据集处理：S3M 场景下这是绝大多数
-      this._format = 'fastjson';
-    }
-    return this._format;
+    if (this._formatPromise) return this._formatPromise;
+    this._formatPromise = (async () => {
+      try {
+        const res = await this._request(`${this.datasetPath}/features.json?fromIndex=0&toIndex=1`);
+        this._stats.requests++;
+        // 必须先看 res.ok：404 / 500 的响应体往往是一段 HTML 或 `{"error":…}`，
+        // `res.json()` 要么抛、要么解出没有 geometryType 的对象 —— 后者会被判成
+        // 「二维数据集」从而永久锁死在 json 格式（模型数据集的体积要翻好几倍）。
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = (await res.json()) as { geometryType?: string };
+        const isModel = String(json.geometryType ?? '').toUpperCase().includes('MODEL');
+        this._format = isModel ? 'fastjson' : 'json';
+      } catch {
+        // 探测失败就当模型数据集处理：S3M 场景下这是绝大多数
+        this._format = 'fastjson';
+      }
+      return this._format;
+    })().finally(() => {
+      this._formatPromise = null;
+    });
+    return this._formatPromise;
   }
 
   private async _queryChunk(ids: number[], fields: string[]): Promise<Map<number, AttributeRow>> {
