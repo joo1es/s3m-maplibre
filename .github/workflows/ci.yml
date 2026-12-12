@@ -12,6 +12,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # 拉取完整提交与 tag 历史，供 changelog 单测与 docs/changelog.html 构建读取
+          fetch-depth: 0
 
       # 解析单测要对官方样例逐项断言。整仓 712MB（HEAD 里塞满转换工具二进制），
       # 只稀疏拉 data/ 这一小块：9 个 .s3mb + 2 个 .scp，约 1.4MB。
