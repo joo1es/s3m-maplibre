@@ -27,10 +27,22 @@
       "import": "./dist/core/S3MBParser.js",
       "default": "./dist/core/S3MBParser.js"
     },
+    "./analysis": {
+      "types": "./dist/analysis/index.d.ts",
+      "import": "./dist/analysis/index.js",
+      "default": "./dist/analysis/index.js"
+    },
+    "./anim": {
+      "types": "./dist/anim/index.d.ts",
+      "import": "./dist/anim/index.js",
+      "default": "./dist/anim/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "!dist/worker/*.map",
+    "!dist/browser/*.map",
     "src",
     "docs",
     "README.md",

@@ -128,7 +128,7 @@ map.on('load', () => {
 - **动画内核**（完整的通道表、曲线库、`Animator` / `Path` / GPU 路径实现细节，见 [s3m-three 动画与过渡](../s3m-three/docs/API.md#动画与过渡)）
 - **核心概念**（坐标链路、锚点、瓦片与 LOD、单体化与 batch 粒度）
 - **按业务字段着色 / 过滤 / 抬高**（`colorByField` / `filterByField` / `elevateByField` / `AttributeQuery`）—— 可选的内置 iServer 便利版，业务对应关系本应在外部自己实现
-- **底层 API**（`parseS3MB` / MeshOpt / `S3MTileset` / 单体属性工具）
+- **底层 API 与无 Three 子路径**（`s3m-three/core`、`s3m-three/analysis`、`s3m-three/anim`，以及 `setDracoDecoderLoader` / `setCrunchDecoderLoader` 自定义 Wasm 解码器注入）
 - **性能调优**与解析 / 几何 / 纹理类的**已知限制**
 
 ---

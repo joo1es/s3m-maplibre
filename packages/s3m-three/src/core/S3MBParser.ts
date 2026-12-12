@@ -11,8 +11,10 @@
  */
 import { BinaryReader, defaultInflate, pushVertexAttr as pushAttr, safeJson } from './BinaryReader.js';
 import { describeImageSize, isSaneImageSize } from './imageLimits.js';
-import { parseDracoGeometry } from './Draco.js';
+import { parseDracoGeometry, setDracoDecoderLoader } from './Draco.js';
+import { setCrunchDecoderLoader } from './CRNDecode.js';
 import { parseMeshOptGeometry } from './MeshOpt.js';
+export { setDracoDecoderLoader, setCrunchDecoderLoader };
 import { applyCustomAttributeSemantics } from './CustomAttributes.js';
 import { isS3M1Buffer, parseS3M1 } from './S3M1Parser.js';
 import type { DegradationKind } from './degradations.js';

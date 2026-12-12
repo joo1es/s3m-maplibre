@@ -39,7 +39,8 @@ export default defineConfig({
     // tsc 先在这里生成 S3MWorkerClient 的 .js/.d.ts，这里只覆盖 Worker 入口
     emptyOutDir: false,
     target: 'es2022',
-    sourcemap: true,
+    // Worker 是预打包自包含产物（含内联 Wasm），关闭 sourcemap 可省掉 >1 MB 的发行包冗余
+    sourcemap: false,
     lib: {
       entry: 'src/worker/s3mWorker.ts',
       formats: ['es'],

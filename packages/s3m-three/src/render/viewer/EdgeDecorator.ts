@@ -122,14 +122,12 @@ export class EdgeDecorator {
    * 或者用户关掉棱线，旧的 step 仍会继续给那些网格挂棱线 —— 既漏显存又画在空处。
    */
   private _edgeEpoch = 0;
-  /**
-   * 淡出通道的代数。
-   *
-   * 「关棱线」是 1→0 补间，淡完才 dispose 几何。但淡出途中重新开棱线时，那条补间的
-   * `onComplete` 照样会来 —— 它会直接 dispose 掉**刚建好的**新棱线（表现为「打开棱线
-   * 后闪一下就没了」）。每次 `setEdges` 递增，旧回调认出自己过期就不再动手。
-   */
   private _fadeEpoch = 0;
+  /** 单轮事件循环内自动描边已消耗的毫秒数；超 8ms 自动把后续瓦片转入分帧队列，避免突发加载卡顿 */
+  private _autoSpentMs = 0;
+  private _autoResetScheduled = false;
+  private readonly _autoQueue: THREE.Mesh[] = [];
+  private _autoTimerScheduled = false;
 
   constructor(private readonly host: EdgeHost) {
     const style = host.style;
@@ -189,15 +187,63 @@ export class EdgeDecorator {
     this._nativeLines.delete(lines);
   }
 
-  /** 新瓦片是否要自动补棱线装饰（受全局开关 / 数据集开关 / 关键字跳过三道控制） */
+  /** 新瓦片是否要自动补棱线装饰（受全局开关 / 数据集开关 / 关键字跳过三道控制，超 8ms 自动分帧） */
   autoDecorate(mesh: THREE.Mesh, entry: S3MDatasetEntry, hasNativeEdges: boolean): void {
     if (hasNativeEdges || isPointCloud(mesh)) return;
     if (!this._datasetEdgesEnabled(entry)) return;
     const ud = mesh.userData as EdgeUserData;
     if (this._shouldSkipAutoEdges(ud, entry.name)) return;
-    // 数据集强制开启时全局画法可能还是关的，退回默认折边线；gpu 画法本来就不建几何
+    if (this._modes.gpu && !this._modes.line && !this._modes.hull) return;
+
+    if (!this._autoResetScheduled) {
+      this._autoResetScheduled = true;
+      queueMicrotask(() => {
+        this._autoSpentMs = 0;
+        this._autoResetScheduled = false;
+      });
+    }
+
+    // 本轮预算尚余（单瓦片/小瓦片同步建完，保持既有行为与单测零延迟）；多瓦片突发超 8ms 时延后到下一帧分片建
+    if (this._autoSpentMs < 8 && this._autoQueue.length === 0) {
+      const t0 = performance.now();
+      this._decorateForAuto(mesh);
+      this._autoSpentMs += performance.now() - t0;
+      return;
+    }
+
+    this._autoQueue.push(mesh);
+    this._scheduleAutoDrain(this._edgeEpoch);
+  }
+
+  private _decorateForAuto(mesh: THREE.Mesh): void {
     if (this._modes.line || this._modes.hull) this._ensureEdgeDecoration(mesh);
     else if (!this._modes.gpu) this.ensureEdges(mesh);
+  }
+
+  private _scheduleAutoDrain(epoch: number): void {
+    if (this._autoTimerScheduled) return;
+    this._autoTimerScheduled = true;
+    const drain = (): void => {
+      this._autoTimerScheduled = false;
+      if (epoch !== this._edgeEpoch) {
+        this._autoQueue.length = 0;
+        return;
+      }
+      const t0 = performance.now();
+      while (this._autoQueue.length > 0 && performance.now() - t0 < 8) {
+        const m = this._autoQueue.shift()!;
+        const ud = m.userData as { pickId?: number; s3mEvicted?: boolean } | undefined;
+        if (ud?.s3mEvicted || (ud?.pickId != null && !this.host.pickables.has(ud.pickId))) continue;
+        this._decorateForAuto(m);
+      }
+      if (this._autoQueue.length > 0) {
+        this._autoTimerScheduled = true;
+        setTimeout(drain, 0);
+      } else {
+        this.host.requestRepaint();
+      }
+    };
+    setTimeout(drain, 0);
   }
 
   /** @internal GPU 描边实例，单测会替换成假对象观察 dispose */
@@ -404,6 +450,7 @@ export class EdgeDecorator {
     // 几何整体作废：还在分帧排队的建线任务必须停手，否则它们会继续往
     // （可能已经被淘汰的）网格上挂新棱线，而那一趟没人再负责释放
     this._edgeEpoch++;
+    this._autoQueue.length = 0;
     for (const p of this.host.pickables.values()) this.removeEdges(p.mesh);
   }
 
@@ -580,32 +627,20 @@ export class EdgeDecorator {
     // 而且 `EdgesGeometry` 读 `positionAttr.count` 会直接 TypeError。
     if (!posAttr || posAttr.count === 0) return;
     const indexCount = mesh.geometry.index?.count ?? posAttr.count;
-    // 棱线是 CPU 端建的，超大几何直接跳过，避免拖慢加载
-    if (indexCount > 120000) return;
+    // 无字符串整型空间哈希已将单块折边提取耗时降低数倍；上限由 120k 放宽至 600k（20 万三角面），
+    // 解决合批后的高密建筑瓦片静默丢失棱线的断层现象，同时兜住极端巨型地形网格。
+    if (indexCount > 600000) return;
 
-    // 1. 先做顶点容差焊合，让相邻三角形正确共享边索引。
-    //    S3M 几何常为「每面独立顶点」，不焊合的话 EdgesGeometry 会把每条三角形边都当成边界，棱线爆炸。
-    //    注意用本地实现而不是 three/examples/jsm —— jsm 子路径导入会在宿主里
-    //    制造第二份 three 实例（"Multiple instances of Three.js" 警告的元凶）。
-    //    tolerance 取米级模型下的 5mm，足以合并重合顶点又不会误并真实相邻面。
+    // 1. 先做顶点容差焊合（开放寻址整型哈希），让相邻三角形正确共享边索引。
     const welded = mergeVerticesByPosition(mesh.geometry, 0.005);
     // 2. 调大临界角（默认 55°，可在 style.edgeThreshold 调），过滤浅坡与曲面细分，只保留真正的棱。
     const thresholdAngle = this.host.style.edgeThreshold ?? 55;
 
-    // 'offset' 画法要额外带一条「边法线」才知道往哪推，所以走本地实现（它本来就算好了
-    // 相邻两面法线）；其余画法保持 EdgesGeometry 这条老路，几何输出与改动前逐字一致。
-    let segments: Float32Array | null;
-    let normals: Float32Array | undefined;
-    if (this._modes.offset) {
-      const raw: number[] = [];
-      segments = buildFeatureEdgeSegments(welded, null, thresholdAngle, raw);
-      if (raw.length > 0) normals = new Float32Array(raw);
-    } else {
-      const source = new THREE.EdgesGeometry(welded, thresholdAngle);
-      const attr = source.getAttribute('position') as THREE.BufferAttribute | undefined;
-      segments = attr ? (attr.array as Float32Array) : null;
-      source.dispose();
-    }
+    // 统一走无字符串分配的整型边哈希提取（消除 THREE.EdgesGeometry 的数十万次模板字符串拼接）；
+    // 'offset' 画法额外收集相邻面平均法线，普通 'line' 画法不收法线（保持 aNormal 全 0 口径一致）。
+    const raw: number[] | undefined = this._modes.offset ? [] : undefined;
+    const segments = buildFeatureEdgeSegments(welded, null, thresholdAngle, raw);
+    const normals = raw && raw.length > 0 ? new Float32Array(raw) : undefined;
     welded.dispose();
     if (!segments || segments.length < 6) return;
 

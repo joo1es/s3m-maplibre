@@ -43,9 +43,28 @@ jobs:
 
       # S3M_REQUIRE_SAMPLES=1：样例没拉到就判失败，而不是悄悄 skip 掉整组解析断言
       - name: Unit tests
-        run: bun test
+        run: bun test ./tests/unit
         env:
           S3M_REQUIRE_SAMPLES: '1'
 
+      - name: Performance regression checks
+        run: |
+          bun run bench:render:check
+          bun run bench:analysis:check
+
       - name: Build
         run: bun run build
+
+      - name: E2E tests against local static server
+        run: |
+          REPO_DIR="$(basename "$PWD")"
+          node tools/serve.mjs &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -sf "http://127.0.0.1:8123/${REPO_DIR}/demo/index.html" >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          S3M_E2E_BASE="http://127.0.0.1:8123/${REPO_DIR}/demo/index.html" bun test ./tests/e2e

@@ -41,6 +41,11 @@ npm install s3m-three three
 
 ```ts
 import { S3MViewer, S3MTileset, STYLE, type PickResult } from 's3m-three';
+
+// 无 three 依赖的纯解析 / 纯数学子路径（可在 Node / Worker 中单独引入）：
+import { parseS3MB, setDracoDecoderLoader, setCrunchDecoderLoader } from 's3m-three/core';
+import { analyzeLineOfSight, buildClipPlanes } from 's3m-three/analysis';
+import { Animator, Path, easing } from 's3m-three/anim';
 ```
 
 ---
@@ -1703,6 +1708,21 @@ String descript        // {"PointCloudClassCode":2,"PointCloudIntensity":1,"Vert
 官方 SDK 的 `parseDracoSkeleton` 在这个分支上**解析不了同一个服务**：字段顺序里多了一个 `materialCount`，而且 `version === 3` 的判定对 v3.01 瓦片不成立。所以这里不能照官方实现抄。
 
 读偏的兜底是四重自校验（`payloadSize` 覆盖范围 / `dracoSize` / `"DRACO"` 魔数 / 骨架自带的 `skeletonStreamSize`）加单骨架 64M 点数上限。实测两个瓦片 5 个骨架逐字节一致；**这条路径尚未纳入 `tests/`**，改动 `core/Draco.ts` 前请拿真实瓦片复验。
+
+### 自定义 Wasm 解码器加载（Draco / Crunch）
+
+默认情况下，Draco（约 266 KB）与 Crunch 纹理解码器均在首次遇到对应编码瓦片时按需动态 `import` 内置模块。若宿主应用希望改走自有 CDN、内网静态资源或共享同一份已加载的解码器实例，可在初始化瓦片前注入自定义加载函数（传 `null` 恢复内置懒加载）：
+
+```ts
+import { setDracoDecoderLoader, setCrunchDecoderLoader } from 's3m-three/core';
+
+setDracoDecoderLoader(async () => {
+  const createModule = (await import('https://cdn.example.com/draco_decoder.mjs')).default;
+  return createModule();
+});
+
+setCrunchDecoderLoader(async () => import('https://cdn.example.com/crunch_decoder.module.js'));
+```
 
 ### `S3MTileset`
 

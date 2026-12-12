@@ -20,6 +20,7 @@
 import * as THREE from 'three';
 import { supportsFragDepth } from './viewer/gpuCaps.js';
 import { QUAD_VERT, createPostTarget, FullscreenQuad, normalizePassSize } from './postPass.js';
+import { runWithAuxSceneMaterials } from './analysis/auxScenePass.js';
 
 /** 描边参数（全部来自 style，每帧传一次） */
 export interface GpuEdgeParams {
@@ -170,19 +171,17 @@ export class GpuEdgePass {
     const h = size.height;
     const rt = this.ensureTarget(w, h);
 
-    const prevOverride = scene.overrideMaterial;
     const prevClear = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
     try {
-      scene.overrideMaterial = this.normalMaterial;
-      renderer.setRenderTarget(rt);
-      renderer.setClearColor(0x000000, 0);
-      renderer.clear(true, true, true);
-      renderer.render(scene, camera);
+      runWithAuxSceneMaterials(scene, this.normalMaterial, { mode: 'normal' }, () => {
+        renderer.setRenderTarget(rt);
+        renderer.setClearColor(0x000000, 0);
+        renderer.clear(true, true, true);
+        renderer.render(scene, camera);
+      });
     } finally {
-      // 覆盖材质与清屏色都是「借来的」：中途抛错也必须还回去，
-      // 否则后续所有图层都会用法线材质渲染、并且带着透明清屏色
-      scene.overrideMaterial = prevOverride;
+      // 清屏色是「借来的」：中途抛错也必须还回去（overrideMaterial 与网格材质已由 runWithAuxSceneMaterials 还原）
       renderer.setClearColor(prevClear, prevClearAlpha);
     }
 

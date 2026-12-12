@@ -45,8 +45,8 @@ const stubNodeBuiltins = {
  *   s3m-three.iife.js             内置 three，开箱即用。加载时顺手把这份 three 挂到
  *                                 window.THREE（页面里没有才挂），用户拿它搭自己的场景
  *                                 用的就是同一个实例，不会出现第二份。
- *   s3m-three.iife.ext-three.js   外置 three，读页面上的 window.THREE，约 20 KB，
- *                                 给「已经有 three」的工程用。
+ *   s3m-three.iife.ext-three.js   外置 three，读页面上的 window.THREE（内含离线 Draco / Crunch /
+ *                                 MeshOpt Wasm 解码器，零额外网络依赖），给「已经有 three」的工程用。
  *
  * 只出 IIFE：AMD 不在 vite 的 lib 格式白名单里；UMD 在 three 停发 UMD（r160）之后没意义。
  */

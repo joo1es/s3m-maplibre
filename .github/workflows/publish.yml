@@ -60,7 +60,7 @@ jobs:
 
       # S3M_REQUIRE_SAMPLES=1：样例没拉到就判失败，而不是悄悄 skip 掉整组解析断言
       - name: Unit tests
-        run: bun test
+        run: bun test ./tests/unit
         env:
           S3M_REQUIRE_SAMPLES: '1'
 
@@ -104,10 +104,11 @@ jobs:
       - name: Verify cross-package version sync
         run: node tools/release.mjs --check
 
-      - name: Build and typecheck
+      - name: Build packages and typecheck
         run: |
-          npm run build
-          npm run typecheck
+          bun run build:three
+          bun run build:maplibre
+          bun run typecheck
 
       # 不再校验「依赖是否已在 npm 上」：npm 元数据缓存约 10 分钟才刷新，
       # 那个 npm view 会稳定误判刚发出去的内核，逼人 Re-run 一次。

@@ -26,23 +26,32 @@ import type * as THREE from 'three';
 /** 模块级 scratch：只增不减。排序是同步的，同一时刻只有一个在跑 */
 let _keys = new Uint32Array(0);
 let _scratch = new Uint32Array(0);
+let _depthsF32 = new Float32Array(0);
+let _depthsU32 = new Uint32Array(0);
 const _counts = new Uint32Array(256);
-
-/** float → 无符号可比的 32 位键（正数翻符号位，负数按位取反） */
-const _f32 = new Float32Array(1);
-const _u32 = new Uint32Array(_f32.buffer);
-
-function sortableBits(k: number): number {
-  _f32[0] = k;
-  const u = _u32[0]!;
-  // 负数的 IEEE754 表示是「符号位 1 + 绝对值」，直接按无符号比会把 -1 排到 0 后面
-  return u & 0x80000000 ? ~u >>> 0 : (u | 0x80000000) >>> 0;
-}
+let _counts16: Uint32Array | null = null;
 
 export function splatDepthOrder(
   positions: Float32Array,
   count: number,
   view: THREE.Matrix4,
+  out?: Uint32Array
+): Uint32Array {
+  const e = view.elements;
+  return splatDepthOrderAxis(positions, count, e[2]!, e[6]!, e[10]!, e[14]!, out);
+}
+
+/**
+ * 直接按局部视图深度轴 `(r0, r1, r2, r3)` 执行基数排序（无需构造 THREE.Matrix4，供 Worker 离线排序直调）。
+ * `count >= 4096` 时自动切到 2 遍 × 16 位基数排序，遍历遍数减半。
+ */
+export function splatDepthOrderAxis(
+  positions: Float32Array,
+  count: number,
+  r0: number,
+  r1: number,
+  r2: number,
+  r3 = 0,
   out?: Uint32Array
 ): Uint32Array {
   // count 必须落在实例数范围内：负数 / NaN 会让 new Uint32Array(count) 抛
@@ -54,26 +63,67 @@ export function splatDepthOrder(
     if (safe === 1) idx[0] = 0;
     return idx;
   }
-  return splatDepthOrderInner(positions, safe, view, idx);
+  return splatDepthOrderInner(positions, safe, r0, r1, r2, r3, idx);
 }
 
 function splatDepthOrderInner(
   positions: Float32Array,
   count: number,
-  view: THREE.Matrix4,
+  r0: number,
+  r1: number,
+  r2: number,
+  r3: number,
   idx: Uint32Array
 ): Uint32Array {
-
   if (_keys.length < count) _keys = new Uint32Array(count);
   if (_scratch.length < count) _scratch = new Uint32Array(count);
+  if (_depthsF32.length < count) {
+    _depthsF32 = new Float32Array(count);
+    _depthsU32 = new Uint32Array(_depthsF32.buffer);
+  }
   const keys = _keys;
   const scratch = _scratch;
+  const depthsF32 = _depthsF32;
+  const depthsU32 = _depthsU32;
 
-  const e = view.elements;
-  const r0 = e[2]!, r1 = e[6]!, r2 = e[10]!, r3 = e[14]!;
+  for (let i = 0, p = 0; i < count; i++, p += 3) {
+    depthsF32[i] = r0 * positions[p]! + r1 * positions[p + 1]! + r2 * positions[p + 2]! + r3;
+  }
   for (let i = 0; i < count; i++) {
-    keys[i] = sortableBits(r0 * positions[i * 3]! + r1 * positions[i * 3 + 1]! + r2 * positions[i * 3 + 2]! + r3);
+    const u = depthsU32[i]!;
+    keys[i] = (u & 0x80000000 ? ~u : u | 0x80000000) >>> 0;
     idx[i] = i;
+  }
+
+  // 大瓦片（>=4096 点）走 2 遍 × 16 位基数排序，内存扫描次数从 8 遍降到 4 遍
+  if (count >= 4096) {
+    const c16 = (_counts16 ??= new Uint32Array(65536));
+    c16.fill(0);
+    for (let i = 0; i < count; i++) c16[keys[i]! & 0xffff]!++;
+    let sum0 = 0;
+    for (let b = 0; b < 65536; b++) {
+      const c = c16[b]!;
+      c16[b] = sum0;
+      sum0 += c;
+    }
+    for (let i = 0; i < count; i++) {
+      const v = idx[i]!;
+      scratch[c16[keys[v]! & 0xffff]!++] = v;
+    }
+
+    c16.fill(0);
+    for (let i = 0; i < count; i++) c16[keys[scratch[i]!]! >>> 16]!++;
+    let sum1 = 0;
+    for (let b = 0; b < 65536; b++) {
+      const c = c16[b]!;
+      c16[b] = sum1;
+      sum1 += c;
+    }
+    for (let i = 0; i < count; i++) {
+      const v = scratch[i]!;
+      idx[c16[keys[v]! >>> 16]!++] = v;
+    }
+    return idx;
   }
 
   // 4 遍 × 8 位。偶数遍 → 结果一定回到 idx，不用再拷一次

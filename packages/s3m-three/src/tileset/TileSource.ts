@@ -18,7 +18,7 @@ import type { AuthenticateFn } from '../core/AuthFetch.js';
 import { parseS3MBlockGroups } from '../core/S3MBlockParser.js';
 import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import type { ParsedTile } from '../core/types.js';
-import type { TileGeometryData } from '../core/TileGeometry.js';
+import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
 import { getSharedS3MWorker, S3MWorkerClient, WorkerDeadError } from '../worker/S3MWorkerClient.js';
 import type { BuildTileFn } from './types.js';
 
@@ -84,6 +84,8 @@ export class TileSource {
   private _workerClient: S3MWorkerClient | null | undefined;
   /** 几何构建器（懒加载 `render/GeometryBuilder`，测试可注入） */
   private _buildTile: BuildTileFn | null;
+  /** 标记由本类 fetch 新分配的一次性缓冲：Worker 已验证存活时可安全走零拷贝 transfer */
+  private readonly _freshBuffers = new WeakSet<ArrayBuffer>();
 
   constructor(
     private readonly host: TileSourceHost,
@@ -97,7 +99,7 @@ export class TileSource {
    *
    * 不在这里补图集、不在这里建几何 —— 那两步要写宿主状态。
    */
-  async load(url: string): Promise<LoadedTileSource> {
+  async load(url: string, signal?: AbortSignal): Promise<LoadedTileSource> {
     // URL 里的 `#N` 表示「同一个 .s3mblock 文件里的第 N 个 LOD 组」。
     // 一个块文件打包的是一整棵 LOD 子树（6_01 → 6_0100 → 6_010000 → …），
     // 这些下层瓦片**不是独立文件**，用 `#N` 直接命中已缓存的组，不再发请求。
@@ -116,7 +118,12 @@ export class TileSource {
       };
     }
 
-    const res = await authFetch(baseUrl, this.host.authenticate, 'tile');
+    const res = await authFetch(
+      baseUrl,
+      this.host.authenticate,
+      'tile',
+      signal ? { signal } : undefined
+    );
     if (!res.ok) {
       const message = `HTTP ${res.status} 加载瓦片失败: ${baseUrl}`;
       // 404 / 410 = 服务器明确说「没有这块」，退避重试不会把它变成 200。
@@ -128,6 +135,7 @@ export class TileSource {
       throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
     }
     const buffer = await res.arrayBuffer();
+    this._freshBuffers.add(buffer);
 
     // S3MBLOCK（TextureSharing / 单文件存储）走专用解析：容器 + 内嵌 v2 瓦片体 + 图集纹理
     if (isBlock) {
@@ -184,18 +192,39 @@ export class TileSource {
   /** 经典 `.s3mb` 瓦片解析（优先 Worker 一次往返带回 tile + 纯数据几何） */
   async parseClassicTile(buffer: ArrayBuffer): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
     const desc = this.host.vertexAttributeDescript();
+    const canTransfer = this._freshBuffers.has(buffer);
     return this._withWorker(
-      (c) => c.parseTile(buffer, true, true, desc),
+      (c) => c.parseTile(buffer, true, true, desc, canTransfer && Boolean((c as { verified?: boolean }).verified)),
       async () => ({ tile: await parseS3MB(buffer, { vertexAttributeDescript: desc }) })
     );
   }
 
   /** S3MBLOCK 容器解析（#35，优先 Worker） */
   async parseBlockGroups(buffer: ArrayBuffer): Promise<S3MBlockGroupSet> {
+    const canTransfer = this._freshBuffers.has(buffer);
     return this._withWorker(
-      (c) => c.parseBlock(buffer),
+      (c) => c.parseBlock(buffer, canTransfer && Boolean((c as { verified?: boolean }).verified)),
       () => parseS3MBlockGroups(buffer)
     );
+  }
+
+  /**
+   * S3MBLOCK 二阶段几何组装：在主线程补齐 `.texblock` 图集的 `atlasRects` 后，
+   * 把解交错 / 法线计算 / 共面去重 / 同材质合批派给 Worker 池执行；Worker 不可用时返回 undefined 由主线程兜底。
+   */
+  async assembleBlockGeometry(tile: ParsedTile, options?: AssembleOptions): Promise<TileGeometryData | undefined> {
+    if (!tile.geoPackage || Object.keys(tile.geoPackage).length === 0) return undefined;
+    const client = this._worker();
+    if (!client || typeof client.assembleTile !== 'function') return undefined;
+    try {
+      return await client.assembleTile(tile, {
+        ...options,
+        vertexAttributeDescript: options?.vertexAttributeDescript ?? this.host.vertexAttributeDescript(),
+      });
+    } catch (e) {
+      if (e instanceof WorkerDeadError) this._workerClient = null;
+      return undefined;
+    }
   }
 
   /**

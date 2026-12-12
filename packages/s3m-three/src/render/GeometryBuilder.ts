@@ -28,7 +28,13 @@ import {
   decodeScaleF32,
   decodeRotationF32,
 } from '../core/GaussianSplat.js';
-import { createSplatMaterial, createQuadGeometry, splatRaycast } from './SplatMaterial.js';
+import {
+  createSplatMaterial,
+  createQuadGeometry,
+  packSplatDataTexture,
+  splatRaycast,
+  SPLAT_VIEWPORT,
+} from './SplatMaterial.js';
 import type { WaterEffect } from '../tileset/water.js';
 import { SPLAT_SIGMA } from '../core/SplatProjection.js';
 import type {
@@ -59,6 +65,7 @@ export function setSplatViewport(width: number, height: number): void {
   // 画布还没布局 / 被隐藏时宽高是 0，着色器里拿它做分母会产出 Inf/NaN。钳到 1 像素。
   const w = Number.isFinite(width) && width > 0 ? width : 1;
   const h = Number.isFinite(height) && height > 0 ? height : 1;
+  SPLAT_VIEWPORT.set(w, h);
   if (splatMaterial) (splatMaterial.uniforms.uViewport!.value as THREE.Vector2).set(w, h);
 }
 
@@ -71,7 +78,12 @@ export function setSplatViewport(width: number, height: number): void {
 function buildSplatGeometry(
   prim: PrimitiveData,
   vp: VertexPackage
-): { geo: THREE.InstancedBufferGeometry; sigma: number } | null {
+): {
+  geo: THREE.InstancedBufferGeometry;
+  sigma: number;
+  texture: THREE.DataTexture;
+  layout: THREE.Vector3;
+} | null {
   const scaleAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsScale');
   const rotAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsRotation');
   const posAttr = prim.attributes.position;
@@ -110,12 +122,12 @@ function buildSplatGeometry(
     const a = v as Float32Array;
     return a instanceof Float32Array && a.byteOffset % 4 === 0 ? a : Float32Array.from(a as ArrayLike<number>);
   };
-  geo.setAttribute(
-    'iCenter',
-    new THREE.InstancedBufferAttribute(alignedF32(posAttr.array), 3)
-  );
-  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(alignedF32(scales), 3));
-  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(alignedF32(quats), 4));
+  const centerF32 = alignedF32(posAttr.array);
+  const scaleF32 = alignedF32(scales);
+  const quatF32 = alignedF32(quats);
+  geo.setAttribute('iCenter', new THREE.InstancedBufferAttribute(centerF32, 3));
+  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(scaleF32, 3));
+  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(quatF32, 4));
 
   // 颜色优先取 vp 的原始 color 流（u8×4，含 alpha）。
   // prim.attributes.aColor 现在也是 RGBA，但点云这条路径本来就要原始字节
@@ -146,6 +158,15 @@ function buildSplatGeometry(
     }
   }
   geo.setAttribute('iColor', new THREE.InstancedBufferAttribute(rgba, 4));
+
+  // 动态单通道排序下标（4B/点，DynamicDrawUsage）：相机旋转重排只更新这一条缓冲，
+  // 静态属性一次性打包进 RGBA32F 数据纹理 uSplatTex，消除每帧 56B/点的主线程搬运与 4 路 VBO 重传。
+  const orderArr = new Float32Array(count);
+  for (let i = 0; i < count; i++) orderArr[i] = i;
+  const orderAttr = new THREE.InstancedBufferAttribute(orderArr, 1);
+  orderAttr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('iOrder', orderAttr);
+  const packed = packSplatDataTexture(centerF32, scaleF32, quatF32, rgba, count);
 
   // 真实包围球：拾取要先用它做「射线有没有碰到这一块」的快速排除。
   // createQuadGeometry 里给的是空球（渲染靠 frustumCulled = false，不看它），
@@ -183,7 +204,7 @@ function buildSplatGeometry(
   sphere.radius += SPLAT_SIGMA * maxAxis;
   geo.boundingSphere = sphere;
 
-  return { geo, sigma };
+  return { geo, sigma, texture: packed.texture, layout: packed.layout };
 }
 
 /**
@@ -808,8 +829,13 @@ export async function buildTileObjects(
     if (prim.primitiveType === POINT_PRIMITIVE) {
       const splat = vp ? buildSplatGeometry(prim, vp) : null;
       if (splat) {
+        const mat = createSplatMaterial({
+          opacityUniform: options.uniforms?.uOpacity,
+          splatTexture: splat.texture,
+          splatTexLayout: splat.layout,
+        });
         // 用 InstancedMesh 设置 instanceCount/_maxInstanceCount；保留 raycast 供精确命中点计算
-        const mesh = new THREE.InstancedMesh(splat.geo, getSplatMaterial(), splat.geo.instanceCount);
+        const mesh = new THREE.InstancedMesh(splat.geo, mat, splat.geo.instanceCount);
         mesh.raycast = splatRaycast;
         mesh.frustumCulled = false;
         mesh.renderOrder = POINT_SPLAT_RENDER_ORDER;
@@ -817,6 +843,7 @@ export async function buildTileObjects(
         stats.splatCount = (stats.splatCount ?? 0) + splat.geo.instanceCount;
         mesh.userData.isPointCloud = true;
         mesh.userData.isGaussianSplat = true;
+        mesh.userData.splatTexture = splat.texture;
         attachObject(mesh, prim, geoRef, matrix);
         continue;
       }

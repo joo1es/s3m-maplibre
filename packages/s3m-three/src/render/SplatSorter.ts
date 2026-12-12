@@ -34,6 +34,23 @@ export function sortSplatMesh(mesh: THREE.Mesh, viewMatrix: THREE.Matrix4): bool
   }
   splatDepthOrder(center.array as Float32Array, count, _view, order);
 
+  // 快路径：存在 iOrder 间接寻址缓冲时，只重写单通道下标（4B/点），四条静态属性流永不搬运/重传
+  const orderAttr = geo.getAttribute('iOrder') as THREE.InstancedBufferAttribute | undefined;
+  if (orderAttr && orderAttr.array.length >= count) {
+    const dst = orderAttr.array as Float32Array;
+    let same = true;
+    for (let i = 0; i < count; i++) {
+      if (dst[i] !== order[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return false;
+    for (let i = 0; i < count; i++) dst[i] = order[i]!;
+    orderAttr.needsUpdate = true;
+    return true;
+  }
+
   let sorted = true;
   for (let i = 0; i < count; i++) {
     if (order[i] !== i) {
@@ -59,10 +76,29 @@ export function sortSplatMesh(mesh: THREE.Mesh, viewMatrix: THREE.Matrix4): bool
       dst = new (src.constructor as new (n: number) => THREE.TypedArray)(needed);
       _scratch.set(attr, dst);
     }
-    for (let i = 0; i < count; i++) {
-      const from = order[i]! * itemSize;
-      const to = i * itemSize;
-      for (let k = 0; k < itemSize; k++) dst[to + k] = src[from + k]!;
+    if (itemSize === 3) {
+      for (let i = 0; i < count; i++) {
+        const from = order[i]! * 3;
+        const to = i * 3;
+        dst[to] = src[from]!;
+        dst[to + 1] = src[from + 1]!;
+        dst[to + 2] = src[from + 2]!;
+      }
+    } else if (itemSize === 4) {
+      for (let i = 0; i < count; i++) {
+        const from = order[i]! * 4;
+        const to = i * 4;
+        dst[to] = src[from]!;
+        dst[to + 1] = src[from + 1]!;
+        dst[to + 2] = src[from + 2]!;
+        dst[to + 3] = src[from + 3]!;
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const from = order[i]! * itemSize;
+        const to = i * itemSize;
+        for (let k = 0; k < itemSize; k++) dst[to + k] = src[from + k]!;
+      }
     }
     src.set(dst.subarray(0, needed));
     attr.needsUpdate = true;

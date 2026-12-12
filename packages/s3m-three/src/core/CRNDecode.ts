@@ -23,6 +23,15 @@ export interface CRNResult {
 }
 
 let modulePromise: Promise<CrunchModule> | null = null;
+let customCrunchLoader: (() => Promise<CrunchModule>) | null = null;
+
+/**
+ * 注入外部 Crunch (CRN) 解码器加载函数；传 `null` 恢复默认的内联按需加载。
+ */
+export function setCrunchDecoderLoader(loader: (() => Promise<CrunchModule>) | null): void {
+  customCrunchLoader = loader;
+  modulePromise = null;
+}
 
 /**
  * wasm 是否真的可用。
@@ -38,6 +47,7 @@ function isReady(m: CrunchModule): boolean {
 async function getCrunch(): Promise<CrunchModule> {
   if (!modulePromise) {
     modulePromise = (async () => {
+      if (customCrunchLoader) return customCrunchLoader();
       const mod = await import('../vendor/crunch_decoder.module.js');
       const m = mod.default;
       if (!isReady(m)) {
