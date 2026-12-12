@@ -8,6 +8,7 @@ export interface DocPage {
   layout: 'home' | 'doc';
   section: string;
   md: string | null;
+  kind?: 'changelog';
   badge?: string;
   title: string;
   pageTitle: string;
@@ -15,6 +16,7 @@ export interface DocPage {
 }
 
 export const PAGES: DocPage[];
+export const TOP_NAV: Array<{ label: string; href: string; section: string }>;
 export const REPO_URL: string;
 export function createRenderer(): Promise<unknown>;
 export function buildPageData(page: DocPage, renderer: unknown, root: string): Promise<PageData>;

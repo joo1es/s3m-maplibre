@@ -7,6 +7,7 @@
 [![npm](https://img.shields.io/npm/v/s3m-maplibre?color=blue&label=npm)](https://www.npmjs.com/package/s3m-maplibre)
 [![npm](https://img.shields.io/npm/v/s3m-three?color=blue&label=npm%20s3m-three)](https://www.npmjs.com/package/s3m-three)
 [![docs](https://img.shields.io/badge/docs-online-38bdf8)](https://joo1es.github.io/s3m-maplibre/docs/index.html)
+[![changelog](https://img.shields.io/badge/changelog-auto-0ea5e9)](https://joo1es.github.io/s3m-maplibre/docs/changelog.html)
 [![demo](https://img.shields.io/badge/demo-online-2ea44f)](https://joo1es.github.io/s3m-maplibre/demo/index.html)
 [![smart-city](https://img.shields.io/badge/smart--city-showcase-0284c7)](https://joo1es.github.io/s3m-maplibre/smart-city/)
 [![license](https://img.shields.io/badge/license-Apache--2.0-green)](./LICENSE)
@@ -294,6 +295,7 @@ map.on('click', (e) => {
   - **实战演示**：[交互演示与调试参数](https://joo1es.github.io/s3m-maplibre/docs/guide-demos.html)
 - **📘 图层（s3m-maplibre）API 参考** — <https://joo1es.github.io/s3m-maplibre/docs/api-maplibre.html>
 - **📗 内核（s3m-three）API 参考** — <https://joo1es.github.io/s3m-maplibre/docs/three.html>
+- **📝 更新日志（自动生成）** — <https://joo1es.github.io/s3m-maplibre/docs/changelog.html>
 - **🗺️ MapLibre 版演示** — <https://joo1es.github.io/s3m-maplibre/demo/index.html>
 - **🧊 纯 three.js 版演示** — <https://joo1es.github.io/s3m-maplibre/demo/three.html>
 - **🧭 空间分析 & 三维覆盖物演示** — <https://joo1es.github.io/s3m-maplibre/demo/analysis.html>
@@ -318,6 +320,7 @@ bun run build  # 只产出，不起服务
 | <http://localhost:5173/docs/index.html> | 多页文档站首页（含 11 篇渐进指南 + 全站搜索，改 `site/docs/*.md` 或 `packages/*/docs/API.md` 保存即刷新） |
 | <http://localhost:5173/docs/api-maplibre.html> | s3m-maplibre 图层 API 参考 |
 | <http://localhost:5173/docs/three.html> | s3m-three 内核 API 参考 |
+| <http://localhost:5173/docs/changelog.html> | 自动更新日志（基于 Git Tag 与提交历史实时聚合） |
 | <http://localhost:5173/demo/> | demo（和线上 `demo/index.html` 同路径，相对资源不用改） |
 | <http://localhost:5173/demo/analysis.html> | 空间分析 + 三维覆盖物演示 |
 | <http://localhost:5173/demo/three.html> | 纯 three.js 演示（dev 下读仓库里的产物） |

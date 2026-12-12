@@ -1,0 +1,31 @@
+{
+  "0.4.54": {
+    "entries": [
+      {
+        "type": "feat",
+        "scope": "tileset",
+        "description": "新增 `nonBlockingInit` 非阻塞首帧初始化开关：解析完 `/config` 并确定锚点后立刻返回，首块根瓦片异步流式加载"
+      },
+      {
+        "type": "fix",
+        "scope": "s3m1",
+        "description": "修复 S3M 1.x 解析器（`S3M1Parser`）旧版布局、材质 ID 与纹理 UV 跳过提示条件，避免无纹理模型产生误报"
+      },
+      {
+        "type": "fix",
+        "scope": "config",
+        "description": "增强 `parseConfigText` 与 `classifyDatasetKind` 容错：识别地形（`Terrain` / `OSGBTerrainFile`）、影像缓存、空响应与 ZIP/KMZ 压缩包"
+      },
+      {
+        "type": "fix",
+        "scope": "tileset",
+        "description": "修复广域白膜（如 `3D-XinBaiMo`）L0 异常超大包围球净化与 AABB `rootVolumeOf` 兜底，防止近距视角瓦片误判退出"
+      },
+      {
+        "type": "fix",
+        "scope": "dev",
+        "description": "修复 `site/scripts/dev.mjs` 漏编 Worker 产物的问题，保持开发态热更与构建产物一致"
+      }
+    ]
+  }
+}

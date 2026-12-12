@@ -99,6 +99,7 @@ function pageNotFound(url: string): string {
     <li>${link('/docs/guide-getting-started.html')} · 5 分钟快速开始</li>
     <li>${link('/docs/api-maplibre.html')} · s3m-maplibre API</li>
     <li>${link('/docs/three.html')} · s3m-three 内核 API</li>
+    <li>${link('/docs/changelog.html')} · 更新日志</li>
     <li>${link('/demo/')} · 数据集演示</li>
     <li>${link('/demo/analysis.html')} · 空间分析</li>
     <li>${link('/demo/three.html')} · 纯 three 演示</li>
@@ -128,7 +129,9 @@ function siteDev(): Plugin {
         path.join(ROOT, 'packages/s3m-three/docs'),
       ]);
       server.watcher.on('change', (file) => {
-        if (file.endsWith('.md')) server.ws.send({ type: 'full-reload' });
+        if (file.endsWith('.md') || file.endsWith('changelog-notes.json')) {
+          server.ws.send({ type: 'full-reload' });
+        }
       });
 
       // ---- 旧地址 302 到产物结构。必须排在所有路由之前 ----

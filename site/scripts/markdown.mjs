@@ -12,6 +12,7 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import MarkdownIt from 'markdown-it';
 import { createHighlighter } from 'shiki';
+import { buildChangelogPage } from './changelog.mjs';
 
 export const SHIKI_THEMES = { light: 'github-light', dark: 'github-dark' };
 
@@ -41,6 +42,7 @@ export const TOP_NAV = [
   { label: '进阶能力', href: './guide-styling.html', section: '进阶能力' },
   { label: 'API 参考', href: './api-maplibre.html', section: 'API 参考' },
   { label: '演示中心', href: './guide-demos.html', section: '实战演示' },
+  { label: '更新日志', href: './changelog.html', section: '更新日志' },
 ];
 
 /** 全站页面清单：按渐进阅读顺序排列 */
@@ -178,6 +180,17 @@ export const PAGES = [
     title: 's3m-three API 参考',
     pageTitle: 's3m-three 内核 API',
     description: '宿主无关的 S3MViewer、parseS3MB、S3MTileset、空间分析、动画调度器与性能调优完整 API 参考。',
+  },
+  // ── 更新日志（构建期从 Git Tag + Commit 自动生成） ──
+  {
+    entry: 'changelog.html',
+    layout: 'doc',
+    section: '更新日志',
+    md: null,
+    kind: 'changelog',
+    title: '更新日志',
+    pageTitle: '更新日志',
+    description: '基于 Git Tag 与提交历史自动生成的正式发版变更记录，涵盖 s3m-maplibre 与 s3m-three 全量发布历史。',
   },
 ];
 
@@ -500,9 +513,22 @@ export async function createRenderer() {
 export async function buildSearchIndex(renderer, rootDir) {
   const entries = [];
   for (const page of PAGES) {
-    if (page.layout === 'home' || !page.md) continue;
-    const source = await readFile(path.resolve(rootDir, page.md), 'utf8');
-    const { html, toc } = renderer.render(source);
+    if (page.layout === 'home') continue;
+    let html = '';
+    let toc = [];
+    if (page.kind === 'changelog') {
+      const cl = await getChangelogCached(renderer, rootDir);
+      html = cl.html;
+      toc = cl.toc;
+    } else if (page.md) {
+      const source = await readFile(path.resolve(rootDir, page.md), 'utf8');
+      const rendered = renderer.render(source);
+      html = rendered.html;
+      toc = rendered.toc;
+    } else {
+      continue;
+    }
+
     entries.push({
       pageTitle: page.pageTitle,
       section: page.section,
@@ -535,6 +561,30 @@ export async function buildSearchIndex(renderer, rootDir) {
   return entries;
 }
 
+/** 同一 renderer 周期内复用更新日志解析结果，避免 buildPageData 与 buildSearchIndex 重复执行 git log */
+const changelogCache = new WeakMap();
+async function getChangelogCached(renderer, rootDir, pkgVersions) {
+  if (renderer && typeof renderer === 'object' && changelogCache.has(renderer)) {
+    return changelogCache.get(renderer);
+  }
+  const result = await buildChangelogPage(rootDir, {
+    repoUrl: REPO_URL,
+    ...(pkgVersions
+      ? {
+          pendingRelease: {
+            maplibre: pkgVersions.maplibre,
+            three: pkgVersions.three,
+            date: new Date().toISOString().slice(0, 10),
+          },
+        }
+      : {}),
+  });
+  if (renderer && typeof renderer === 'object') {
+    changelogCache.set(renderer, result);
+  }
+  return result;
+}
+
 /** 构造单页数据（序列化后客户端原样取回） */
 export async function buildPageData(page, renderer, rootDir) {
   const [maplibrePkg, threePkg] = await Promise.all([
@@ -544,9 +594,11 @@ export async function buildPageData(page, renderer, rootDir) {
 
   const nav = buildNavSections();
   const docPages = PAGES.filter((p) => p.layout === 'doc');
-  const idx = docPages.findIndex((p) => p.entry === page.entry);
-  const prevPage = idx > 0 ? docPages[idx - 1] : null;
-  const nextPage = idx >= 0 && idx < docPages.length - 1 ? docPages[idx + 1] : null;
+  // 渐进阅读翻页链不包含独立的更新日志页
+  const readingPages = docPages.filter((p) => p.kind !== 'changelog');
+  const idx = readingPages.findIndex((p) => p.entry === page.entry);
+  const prevPage = idx > 0 ? readingPages[idx - 1] : null;
+  const nextPage = idx >= 0 && idx < readingPages.length - 1 ? readingPages[idx + 1] : null;
 
   const fallbackSearch = docPages.map((p) => ({
     pageTitle: p.pageTitle,
@@ -590,6 +642,35 @@ export async function buildPageData(page, renderer, rootDir) {
           { label: 'pnpm', cmd: 'pnpm add s3m-maplibre maplibre-gl three' },
         ],
       },
+    };
+  }
+
+  if (page.kind === 'changelog') {
+    const cl = await getChangelogCached(renderer, rootDir, {
+      maplibre: maplibrePkg.version,
+      three: threePkg.version,
+    });
+    return {
+      layout: 'doc',
+      entry: page.entry,
+      section: page.section,
+      brand: 's3m-maplibre',
+      version: maplibrePkg.version,
+      threeVersion: threePkg.version,
+      title: `${page.title} · s3m-maplibre`,
+      pageTitle: page.pageTitle,
+      description: page.description,
+      readMinutes: cl.readMinutes,
+      contentHtml: cl.html,
+      toc: cl.toc,
+      nav,
+      topNav: TOP_NAV,
+      repo: REPO_URL,
+      demoHref: '../demo/index.html',
+      analysisHref: '../demo/analysis.html',
+      threeDemoHref: '../demo/three.html',
+      smartCityHref: '../smart-city/index.html',
+      fallbackSearch,
     };
   }
 

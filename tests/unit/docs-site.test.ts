@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   PAGES,
+  TOP_NAV,
   buildNavSections,
   buildPageData,
   buildSearchIndex,
@@ -22,9 +23,11 @@ describe('文档站构建与完整性校验（docs/）', () => {
     expect(entries).toContain('guide-getting-started.html');
     expect(entries).toContain('api-maplibre.html');
     expect(entries).toContain('three.html');
+    expect(entries).toContain('changelog.html');
+    expect(TOP_NAV.some((item) => item.href === './changelog.html')).toBe(true);
 
     const nav = buildNavSections();
-    expect(nav.map((g) => g.title)).toEqual(['起步', '核心概念', '进阶能力', '实战演示', 'API 参考']);
+    expect(nav.map((g) => g.title)).toEqual(['起步', '核心概念', '进阶能力', '实战演示', 'API 参考', '更新日志']);
   });
 
   test('Markdown 引擎正确渲染 Callout 与 Code Group，无语法泄漏', async () => {
@@ -121,6 +124,10 @@ npm i s3m-maplibre
     }
 
     expect(broken).toEqual([]);
+
+    // 回归守卫：Vite/LightningCSS 压缩不能裁掉标准 backdrop-filter（前缀写反时会导致 Chrome 顶栏失去毛玻璃）
+    const indexHtml = htmlByFile.get('index.html')!;
+    expect(indexHtml).toMatch(/\.site-header\{[^}]*[^-]backdrop-filter:blur\(/);
   });
 
   test('buildPageData 为所有文档页生成正确的 prev / next 渐进阅读链', async () => {
