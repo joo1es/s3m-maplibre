@@ -6,20 +6,81 @@ export interface TocItem {
   depth: number;
 }
 
+export interface NavItem {
+  title: string;
+  href: string;
+  badge?: string;
+}
+
+export interface NavSection {
+  title: string;
+  items: NavItem[];
+}
+
+export interface TopNavLink {
+  label: string;
+  href: string;
+  section?: string;
+  external?: boolean;
+}
+
+export interface PageNavLink {
+  title: string;
+  section: string;
+  href: string;
+}
+
+export interface SearchEntry {
+  pageTitle: string;
+  section: string;
+  heading: string;
+  href: string;
+  snippet: string;
+}
+
+export interface HomeHeroCode {
+  filename: string;
+  html: string;
+  raw: string;
+}
+
+export interface HomeInstallTab {
+  label: string;
+  cmd: string;
+}
+
+export interface HomeData {
+  heroCode: HomeHeroCode;
+  installTabs: HomeInstallTab[];
+}
+
 export interface PageData {
-  /** 包名，用于顶栏标识 */
+  layout: 'home' | 'doc';
+  entry: string;
+  section: string;
   brand: string;
   version: string;
+  threeVersion: string;
   title: string;
+  pageTitle: string;
   description: string;
+  readMinutes: number;
   /** markdown 渲染后的正文 HTML（SSG 期生成，客户端只做 innerHTML 回填） */
   contentHtml: string;
   toc: TocItem[];
-  /** 顶栏的「切换到另一份文档」入口 */
-  switch: { href: string; icon: string; label: string };
+  nav: NavSection[];
+  topNav: TopNavLink[];
+  prev?: PageNavLink;
+  next?: PageNavLink;
   repo: string;
-  /** 主演示（S3M 数据集 + 着色 + 拾取） */
   demoHref: string;
-  /** 空间分析演示（量算 / 通视 / 裁剪 / 天际线 / 可视域 / 覆盖物） */
   analysisHref: string;
+  threeDemoHref: string;
+  smartCityHref: string;
+  /** 可选源码查看链接（GitHub） */
+  sourcePath?: string;
+  /** 仅首页携带的代码展示数据 */
+  home?: HomeData;
+  /** 搜索兜底索引（所有页面标题与首段，file:// 离线也能搜） */
+  fallbackSearch: SearchEntry[];
 }

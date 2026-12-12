@@ -279,7 +279,7 @@ map.on('click', (e) => {
 });
 ```
 
-完整接口分两份，各管各的：**[s3m-maplibre API 参考（在线网页）](https://joo1es.github.io/s3m-maplibre/docs/index.html)** / [本地](./packages/s3m-maplibre/docs/API.md)，**[s3m-three 内核 API 参考](https://joo1es.github.io/s3m-maplibre/docs/three.html)** / [本地](./packages/s3m-three/docs/API.md)。
+完整渐进式指南请阅读 **[在线文档站](https://joo1es.github.io/s3m-maplibre/docs/index.html)**（从「[5 分钟快速开始](https://joo1es.github.io/s3m-maplibre/docs/guide-getting-started.html)」逐步深入核心概念与进阶能力）。两份权威 API 参考各管各的：**[s3m-maplibre API 参考（在线）](https://joo1es.github.io/s3m-maplibre/docs/api-maplibre.html)** / [本地](./packages/s3m-maplibre/docs/API.md)，**[s3m-three 内核 API 参考（在线）](https://joo1es.github.io/s3m-maplibre/docs/three.html)** / [本地](./packages/s3m-three/docs/API.md)。
 
 ---
 
@@ -287,8 +287,13 @@ map.on('click', (e) => {
 
 在线体验与文档（GitHub Pages，数据随仓库一起发布）：
 
-- **📚 图层开发指南 & API 文档** — <https://joo1es.github.io/s3m-maplibre/docs/index.html>
-- **📗 内核（s3m-three）API 文档** — <https://joo1es.github.io/s3m-maplibre/docs/three.html>
+- **📚 文档站首页（多页渐进指南 + 全站 `Ctrl+K` 搜索）** — <https://joo1es.github.io/s3m-maplibre/docs/index.html>
+  - **起步**：[简介与技术选型](https://joo1es.github.io/s3m-maplibre/docs/guide-introduction.html) · [5 分钟快速开始](https://joo1es.github.io/s3m-maplibre/docs/guide-getting-started.html)
+  - **核心概念**：[数据源与 S3M 服务形态](https://joo1es.github.io/s3m-maplibre/docs/guide-datasources.html) · [坐标系、锚点与高程对齐](https://joo1es.github.io/s3m-maplibre/docs/guide-coordinates.html) · [瓦片调度、LOD 与性能调优](https://joo1es.github.io/s3m-maplibre/docs/guide-lod-budget.html)
+  - **进阶能力**：[着色模式、棱线与光照](https://joo1es.github.io/s3m-maplibre/docs/guide-styling.html) · [单体拾取与业务字段](https://joo1es.github.io/s3m-maplibre/docs/guide-picking-features.html) · [动画、过渡与路径运动](https://joo1es.github.io/s3m-maplibre/docs/guide-animation.html) · [空间分析、覆盖物与后处理](https://joo1es.github.io/s3m-maplibre/docs/guide-analysis-overlays.html) · [投影模式与相机协作](https://joo1es.github.io/s3m-maplibre/docs/guide-projection-camera.html)
+  - **实战演示**：[交互演示与调试参数](https://joo1es.github.io/s3m-maplibre/docs/guide-demos.html)
+- **📘 图层（s3m-maplibre）API 参考** — <https://joo1es.github.io/s3m-maplibre/docs/api-maplibre.html>
+- **📗 内核（s3m-three）API 参考** — <https://joo1es.github.io/s3m-maplibre/docs/three.html>
 - **🗺️ MapLibre 版演示** — <https://joo1es.github.io/s3m-maplibre/demo/index.html>
 - **🧊 纯 three.js 版演示** — <https://joo1es.github.io/s3m-maplibre/demo/three.html>
 - **🧭 空间分析 & 三维覆盖物演示** — <https://joo1es.github.io/s3m-maplibre/demo/analysis.html>
@@ -310,8 +315,9 @@ bun run build  # 只产出，不起服务
 
 | 地址 | 内容 |
 |---|---|
-| <http://localhost:5173/docs/index.html> | s3m-maplibre 文档（改 `packages/*/docs/API.md` 保存即刷新） |
-| <http://localhost:5173/docs/three.html> | s3m-three 内核文档 |
+| <http://localhost:5173/docs/index.html> | 多页文档站首页（含 11 篇渐进指南 + 全站搜索，改 `site/docs/*.md` 或 `packages/*/docs/API.md` 保存即刷新） |
+| <http://localhost:5173/docs/api-maplibre.html> | s3m-maplibre 图层 API 参考 |
+| <http://localhost:5173/docs/three.html> | s3m-three 内核 API 参考 |
 | <http://localhost:5173/demo/> | demo（和线上 `demo/index.html` 同路径，相对资源不用改） |
 | <http://localhost:5173/demo/analysis.html> | 空间分析 + 三维覆盖物演示 |
 | <http://localhost:5173/demo/three.html> | 纯 three.js 演示（dev 下读仓库里的产物） |
@@ -664,10 +670,10 @@ packages/
       MapLibreGeoAdapter.ts WorldCoordinateHelper 提取 → GeoAdapter
 smart-city/ 智慧城市数字孪生独立示例（北京 CBD 7 数据集，独立 Vite 入口：`bun run dev:city`）
 demo/       在线演示产物（index.html 由 site/ 构建）+ 样例数据；three.html 仍是单文件版
-site/       站点源码（vite + Solid SSG）：docs 正文由 markdown-it + shiki 构建期渲染，demo 面板为 Solid 组件
+site/       站点源码（vite + Solid SSG）：`site/docs/` 存放 11 篇渐进式指南 Markdown，由 markdown-it + shiki 构建期渲染并与两包 `API.md` 合编为多页文档站；demo 面板为 Solid 组件
 tools/      自检脚本（MeshOpt 回归、纹理/CRN 探针、带热更新的静态服务）
 tests/      单元测试（bun test）：unit/ 纯逻辑与合成数据，e2e/ 需静态服务；types/ 类型级用法测试
-docs/       API 文档站产物（`bun run build:docs` 生成，图层 + 内核双页面，勿手改）
+docs/       多页文档站静态产物（`bun run build:docs` 生成：首页 + 11 篇渐进指南 + 两包 API 参考 + `search-index.json`，勿手改）
 ```
 
 `S3MViewer` 与 `S3MLayer` 的分界：前者不 import 任何地图 API，后者只做「宿主协议 ↔ 内核」的翻译（矩阵提取、事件、`triggerRepaint` 回调）。

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import solid from 'vite-plugin-solid';
-import { PAGES, buildPageData, createRenderer } from './scripts/markdown.mjs';
+import { PAGES, buildPageData, buildSearchIndex, createRenderer } from './scripts/markdown.mjs';
 
 const SITE = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = path.resolve(SITE, '..');
@@ -58,6 +58,7 @@ const DEV_REDIRECTS: Record<string, string> = {
   '/analysis/': '/demo/analysis.html',
   '/analysis.html': '/demo/analysis.html',
   '/docs': '/docs/index.html',
+  '/docs/': '/docs/index.html',
 };
 
 /**
@@ -94,8 +95,10 @@ function pageNotFound(url: string): string {
   <p>dev 下没有这个页面：<code>${url}</code></p>
   <p style="color:#64748b">可用的入口：</p>
   <ul style="color:#475569">
-    <li>${link('/docs/index.html')} · 图层文档</li>
-    <li>${link('/docs/three.html')} · 内核文档</li>
+    <li>${link('/docs/index.html')} · 文档首页</li>
+    <li>${link('/docs/guide-getting-started.html')} · 5 分钟快速开始</li>
+    <li>${link('/docs/api-maplibre.html')} · s3m-maplibre API</li>
+    <li>${link('/docs/three.html')} · s3m-three 内核 API</li>
     <li>${link('/demo/')} · 数据集演示</li>
     <li>${link('/demo/analysis.html')} · 空间分析</li>
     <li>${link('/demo/three.html')} · 纯 three 演示</li>
@@ -120,6 +123,7 @@ function siteDev(): Plugin {
 
       // 正文是构建期渲染的，HMR 管不到 md，只能整页刷新
       server.watcher.add([
+        path.join(ROOT, 'site/docs'),
         path.join(ROOT, 'packages/s3m-maplibre/docs'),
         path.join(ROOT, 'packages/s3m-three/docs'),
       ]);
@@ -237,17 +241,31 @@ function siteDev(): Plugin {
             return;
           }
 
-          // ---- 文档页：/docs/index.html 与 /docs/three.html，与产物同层级 ----
+          // ---- 全站文档搜索索引：/docs/search-index.json ----
+          if (url === '/docs/search-index.json') {
+            const index = await buildSearchIndex(renderer, ROOT);
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.end(JSON.stringify(index));
+            return;
+          }
+
+          // ---- 文档页：/docs/<entry>，与构建产物同层级 ----
           const entry = url.startsWith('/docs/') ? url.slice('/docs/'.length) || 'index.html' : '';
           const page = entry ? PAGES.find((p) => p.entry === entry) : undefined;
           if (!page) return next();
 
           const data = await buildPageData(page, renderer, ROOT);
           const { render, hydrationScript } = await server.ssrLoadModule('/src/entry-server.tsx');
-          const template = await server.transformIndexHtml(
-            `/${page.entry}`,
-            await readFile(at(`./${page.entry}`), 'utf8'),
-          );
+          const rawTpl = await readFile(at('./index.html'), 'utf8');
+          const esc = (s: string) =>
+            s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          const withMeta = rawTpl
+            .replace(/<title>[\s\S]*?<\/title>/, `<title>${esc(data.title)}</title>`)
+            .replace(
+              /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/,
+              `<meta name="description" content="${esc(data.description)}" />`,
+            );
+          const template = await server.transformIndexHtml('/index.html', withMeta);
 
           const payload = JSON.stringify(data).replace(/</g, '\\u003c');
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
