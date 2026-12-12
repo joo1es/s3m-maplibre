@@ -89,6 +89,8 @@ export interface S3MDatasetOptions {
    * 见 `S3MTilesetOptions.waterEffect`。
    */
   waterEffect?: boolean;
+  /** 非阻塞初始化：解析完 config 即返回，首块根瓦片异步流式加载。见 `S3MTilesetOptions.nonBlockingInit`。 */
+  nonBlockingInit?: boolean;
   /**
    * 本数据集推荐的深度模式（'scene' | 'clear' | 'auto'）。
    * 当图层/Viewer 的 depthMode 为 'auto' 时，若任一可见数据集标注为 'clear'，则整层以 'clear' 绘制。
@@ -373,6 +375,7 @@ export class DatasetManager {
       useWorker: ds.useWorker,
       // 水面特效：该数据集显式开启才多读一个 .water 附件
       waterEffect: ds.waterEffect,
+      nonBlockingInit: ds.nonBlockingInit,
       bakeMercator: ds.bakeMercator ?? this.defaultBakeMercator,
       authenticate: ds.authenticate ?? authenticate,
       unsupported: ds.unsupported,

@@ -32,6 +32,7 @@ export const MeshOptSemantic = {
   COLOR1: 0x80,
   CUSTOM0: 0x200,
   CUSTOM1: 0x400,
+  POINT_CLASSIFICATION: 0x10000,
   GS_SCALE: 0x20001,
   GS_ROTATION: 0x20002,
 } as const;
@@ -91,6 +92,7 @@ function octDecode(x: number, y: number, out: Float32Array, o: number): void {
 const CUSTOM_SEMANTICS = new Set<number>([
   MeshOptSemantic.CUSTOM0,
   MeshOptSemantic.CUSTOM1,
+  MeshOptSemantic.POINT_CLASSIFICATION,
   MeshOptSemantic.GS_SCALE,
   MeshOptSemantic.GS_ROTATION,
 ]);
@@ -117,6 +119,7 @@ function strideFor(semantic: number, compressOptions: number, customId: number):
       return 4; // RGBA8
     case MeshOptSemantic.CUSTOM0:
     case MeshOptSemantic.CUSTOM1:
+    case MeshOptSemantic.POINT_CLASSIFICATION:
       return 4 * Math.max(1, customId);
     case MeshOptSemantic.GS_SCALE:
     case MeshOptSemantic.GS_ROTATION:
@@ -168,6 +171,7 @@ const SEMANTIC_NAME: Record<number, string> = {
   [MeshOptSemantic.COLOR1]: 'color2',
   [MeshOptSemantic.CUSTOM0]: 'custom0',
   [MeshOptSemantic.CUSTOM1]: 'custom1',
+  [MeshOptSemantic.POINT_CLASSIFICATION]: 'classification',
   [MeshOptSemantic.GS_SCALE]: 'gsScale',
   [MeshOptSemantic.GS_ROTATION]: 'gsRotation',
 };

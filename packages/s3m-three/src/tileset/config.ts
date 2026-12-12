@@ -7,6 +7,7 @@
 import { xmlAllTags, xmlBlock, xmlBlocks, xmlTag } from '../core/BinaryReader.js';
 import type { Anchor } from '../core/types.js';
 import type { AnchorOverride, DatasetKind, GeoBounds, SpatialReference } from './types.js';
+import { isValidTileUrl } from './url.js';
 
 export type { AnchorOverride, SpatialReference } from './types.js';
 
@@ -48,7 +49,13 @@ export function usableGeoBounds(b: unknown): GeoBounds | null {
 
 /** 兼容解析 JSON 与 XML 格式的 SuperMap .scp / config 配置文件（导出以便单测与自建数据集列表复用） */
 export function parseConfigText(text: string): Record<string, unknown> {
+  if (text.startsWith('PK\x03\x04')) {
+    throw new Error('[s3m] 配置文件是 ZIP/KMZ 压缩包，不是 S3M .scp 配置');
+  }
   const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error('[s3m] 配置文件为空，不是有效的 S3M .scp 配置');
+  }
   if (trimmed.startsWith('<')) {
     const tagVal = (tag: string): string | null => xmlTag(trimmed, tag) || null;
     const num = (tag: string): number => parseFloat(tagVal(tag) ?? '');
@@ -98,7 +105,7 @@ export function parseConfigText(text: string): Record<string, unknown> {
     const seenTiles = new Set<string>();
     for (const body of xmlBlocks(trimmed, 'Files')) {
       const url = xmlTag(body, 'FileName');
-      if (!url || seenTiles.has(url)) continue;
+      if (!isValidTileUrl(url) || seenTiles.has(url)) continue;
       seenTiles.add(url);
 
       const tile: (typeof tiles)[number] = { url };
@@ -116,7 +123,7 @@ export function parseConfigText(text: string): Record<string, unknown> {
 
     // 兜底：不带 `<Files>` 包装的老格式只有裸 `<FileName>`，按原口径补进来
     for (const url of xmlAllTags(trimmed, 'FileName')) {
-      if (!url || seenTiles.has(url)) continue;
+      if (!isValidTileUrl(url) || seenTiles.has(url)) continue;
       seenTiles.add(url);
       tiles.push({ url });
     }
@@ -133,7 +140,10 @@ export function parseConfigText(text: string): Record<string, unknown> {
       // <sml:Type>Image</sml:Type> 是影像（影像的 FileExtentName 是 jpg_png 这种扩展名样式，不可靠）
       fileExtentName: tagVal('FileExtentName') ?? undefined,
       cacheType: tagVal('Type') ?? undefined,
-      position: { x: posX, y: posY, z: posZ, units: 'Degree' },
+      // 仅在 XML 确实给出 <Position>（或 <X>/<Y>）时才写入 position：
+      // 缺省时硬填 (0,0) 会让 resolveAnchor 误以为声明了原点在几内亚湾，
+      // 与正常 geoBounds 对比后刷大量「position 与 geoBounds 不一致」假警告。
+      ...(hasPosition ? { position: { x: posX, y: posY, z: posZ, units: 'Degree' } } : {}),
       geoBounds: { left, right, top, bottom },
       // 单边缺失时用已知的那一边补齐：`{min: 120, max: NaN}` 会被
       // `computeAlignOffset` 的 `-(min+max)/2` 变成 NaN，整片模型高度变成 NaN
@@ -171,8 +181,13 @@ export function parseConfigText(text: string): Record<string, unknown> {
  */
 export function classifyDatasetKind(config: Record<string, unknown> | null | undefined): DatasetKind {
   if (!config || typeof config !== 'object') return 'model';
-  if (String(config.fileExtentName ?? '').trim().toLowerCase() === 'terrainz') return 'terrain';
-  if (String(config.cacheType ?? '').trim().toLowerCase() === 'image') return 'imagery';
+  const ext = String(config.fileExtentName ?? '').trim().toLowerCase();
+  const cacheType = String(config.cacheType ?? '').trim().toLowerCase();
+  const fileType = String(config.fileType ?? '').trim().toLowerCase();
+  if (ext === 'terrainz' || ext === 'terrain' || cacheType === 'dem' || fileType === 'osgbterrainfile') {
+    return 'terrain';
+  }
+  if (cacheType === 'image') return 'imagery';
   return 'model';
 }
 

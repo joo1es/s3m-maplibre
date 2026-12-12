@@ -198,6 +198,7 @@ interface S3MDatasetOptions {
   configUrl: string;    // .scp 地址，或 iServer 的数据源 config（见下）
   visible?: boolean;    // 默认 true
   maxTiles?: number;    // 覆盖图层级配置
+  nonBlockingInit?: boolean;  // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
 }
 ```
 

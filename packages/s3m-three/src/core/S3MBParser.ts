@@ -462,7 +462,8 @@ export async function parseSkeletons(
   trace?: ParseOptions['trace'],
   options?: ParseOptions
 ): Promise<Record<string, GeoPackageEntry>> {
-  r.u32(); // streamSize
+  const streamSize = r.u32();
+  const skelEnd = streamSize > 0 ? Math.min(r.view.byteLength, r.offset + streamSize) : r.view.byteLength;
   const geoPackage = await parseSkeletonEntries(r, version, trace, options);
 
   // v1/v2 在骨架数组之后还有一段附加流。官方写法是
@@ -470,7 +471,14 @@ export async function parseSkeletons(
   // 其中读取 secColorSize 时不推进指针，等价于「起点 + 长度 + 4」。
   // 此时 r.offset 已在长度字段之后，所以只补长度即可。
   // （S3MBLOCK 没有这一段——secondColor 在段目录里是独立条目）
+  //
+  // 实测部分 v2 白模（如 3D-XinBaiMo/一般家屋）骨架末尾附带了未声明长度的 AABB 块，
+  // 导致 parseSkeletonEntries 结束时 r.offset < skelEnd；先对齐到段头声明的权威边界 skelEnd，
+  // 再按旧口径读紧随其后的附加流（secColor），正常瓦片 r.offset === skelEnd 行为完全不变。
   if (version < 3) {
+    if (streamSize > 0 && r.offset < skelEnd) {
+      r.offset = skelEnd;
+    }
     const extra = r.u32();
     r.skip(extra);
   }

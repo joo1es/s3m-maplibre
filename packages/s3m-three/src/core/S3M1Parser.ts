@@ -217,15 +217,19 @@ function parseXmlMaterials(xml: string): XmlMaterial[] {
 
 /* ------------------------------------------------------------------ 几何 */
 
+interface MeshIndexRecord {
+  indexCount: number;
+  indices: Uint16Array | Uint32Array;
+  primitiveType: number;
+  materialId: string;
+}
+
 interface MeshRecord {
   geoName: string;
   vertexCount: number;
   position: Float32Array;
   uv: Float32Array;
-  indexCount: number;
-  indices: Uint16Array | Uint32Array;
-  primitiveType: number;
-  materialId: string;
+  indexPackages: MeshIndexRecord[];
   /** 实例矩阵（每实例 16 float：3×4 行主序 + RGBA），没有实例化时为 undefined */
   instances?: Float32Array;
 }
@@ -253,7 +257,8 @@ function unpackIndexMark(mark: number) {
 }
 
 function isValidIndexHeader(view: DataView, p: number): boolean {
-  if (view.getUint32(p, true) !== 1) return false;
+  const pkgCount = view.getUint32(p, true);
+  if (pkgCount < 1 || pkgCount > 256) return false;
   const count = view.getUint32(p + 4, true);
   if (count === 0 || count > 10_000_000) return false;
   const { indexType, useIndex, primitiveType, reserved, wide } = unpackIndexMark(view.getUint32(p + 8, true));
@@ -552,44 +557,49 @@ function readGeometry(
       }
     }
 
-    // 索引头 [1, indexCount, mark]
-    const idxKind = br.u32();
-    const indexCount = br.u32();
-    const mark = br.u32();
-    const { useIndex, primitiveType, wide } = unpackIndexMark(mark);
-    if (idxKind !== 1 || indexCount === 0 || useIndex !== 1) {
-      throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} kind=${idxKind} count=${indexCount} mark=0x${mark.toString(16)}`);
+    // 索引包数组：[pkgCount, (indexCount, mark, indices..., align4, matCount=1, materialId) × pkgCount]
+    // 普通网格 pkgCount=1，带线框/多材质的网格（如 3D-wireFrame）会有多个索引包。
+    const pkgCount = br.u32();
+    if (pkgCount < 1 || pkgCount > 256) {
+      throw new Error(`[s3m] S3M 1.x 索引包数异常：网格 ${geoName} pkgCount=${pkgCount}`);
     }
-    if (primitiveType === 4 && indexCount % 3 !== 0) {
-      throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} 三角形索引数 ${indexCount} 非 3 的倍数`);
-    }
-    if (primitiveType === 2 && indexCount % 2 !== 0) {
-      throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} 线段索引数 ${indexCount} 非 2 的倍数`);
-    }
-    // 先按剩余字节判：畸形 indexCount 会让 `new Uint32Array(indexCount)`
-    // 直接要 16 GB。每个索引至少占一个字节宽度，剩余字节不够就一定读不完。
-    if (indexCount * (wide ? 4 : 2) > br.remaining) {
-      throw new Error(`[s3m] S3M 1.x 索引数与剩余字节不符：网格 ${geoName} count=${indexCount}`);
-    }
-    const indices = wide ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
-    for (let i = 0; i < indexCount; i++) indices[i] = wide ? br.u32() : br.u16();
-    if (br.offset > geoSize) throw new Error(`[s3m] S3M 1.x 索引越界：网格 ${geoName}`);
-    br.align4();
+    const indexPackages: MeshIndexRecord[] = [];
+    for (let pi = 0; pi < pkgCount; pi++) {
+      const indexCount = br.u32();
+      const mark = br.u32();
+      const { useIndex, primitiveType, wide } = unpackIndexMark(mark);
+      if (indexCount === 0 || useIndex !== 1) {
+        throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} pkg=${pi}/${pkgCount} count=${indexCount} mark=0x${mark.toString(16)}`);
+      }
+      if (primitiveType === 4 && indexCount % 3 !== 0) {
+        throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} 三角形索引数 ${indexCount} 非 3 的倍数`);
+      }
+      if (primitiveType === 2 && indexCount % 2 !== 0) {
+        throw new Error(`[s3m] S3M 1.x 索引头不符：网格 ${geoName} 线段索引数 ${indexCount} 非 2 的倍数`);
+      }
+      // 先按剩余字节判：畸形 indexCount 会让 `new Uint32Array(indexCount)`
+      // 直接要 16 GB。每个索引至少占一个字节宽度，剩余字节不够就一定读不完。
+      if (indexCount * (wide ? 4 : 2) > br.remaining) {
+        throw new Error(`[s3m] S3M 1.x 索引数与剩余字节不符：网格 ${geoName} count=${indexCount}`);
+      }
+      const indices = wide ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
+      for (let i = 0; i < indexCount; i++) indices[i] = wide ? br.u32() : br.u16();
+      if (br.offset > geoSize) throw new Error(`[s3m] S3M 1.x 索引越界：网格 ${geoName}`);
+      br.align4();
 
-    const one = br.u32();
-    const materialId = String(br.u32());
-    if (one !== 1) {
-      throw new Error(`[s3m] S3M 1.x 记录尾标记异常：网格 ${geoName} 期望 1 实得 ${one}`);
+      const one = br.u32();
+      const materialId = String(br.u32());
+      if (one !== 1) {
+        throw new Error(`[s3m] S3M 1.x 记录尾标记异常：网格 ${geoName} 期望 1 实得 ${one}`);
+      }
+      indexPackages.push({ indexCount, indices, primitiveType, materialId });
     }
     out.push({
       geoName,
       vertexCount: V,
       position,
       uv,
-      indexCount,
-      indices,
-      primitiveType,
-      materialId,
+      indexPackages,
       ...(instances ? { instances } : {}),
     });
   }
@@ -753,18 +763,20 @@ export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Opti
       `[s3m] S3M 1.x（版本 1 布局）：顶点是归一化模板，已按记录尾的量化盒展开到真实尺寸/位置（本进程只提示一次）。`
     );
   }
-  if (skippedAttrs && !warnedV1Attrs) {
+
+  const smallSize = br.u32();
+  br.skip(smallSize);
+  const texSize = br.u32();
+  const textures = readTextures(br.subReader(texSize), texSize);
+  // 只有瓦片实际包含纹理时，跳过属性块没提取出 UV 才可能影响贴图；
+  // 纯色/BIM/管线/线框等无纹理 S3M 1.x 数据集本来就没有 UV 块，不应误报。
+  if (skippedAttrs && Object.keys(textures).length > 0 && !warnedV1Attrs) {
     warnedV1Attrs = true;
     console.warn(
       `[s3m] S3M 1.x（版本 1 布局）：UV/法线/颜色属性块已跳过，几何与索引正常。` +
         `若该数据集带纹理，贴图会取到同一像素（本进程只提示一次）。`
     );
   }
-
-  const smallSize = br.u32();
-  br.skip(smallSize);
-  const texSize = br.u32();
-  const textures = readTextures(br.subReader(texSize), texSize);
 
   /* ---- 组装成与 parseS3MB 一致的结构 ---- */
   const geoPackage: Record<string, GeoPackageEntry> = {};
@@ -822,18 +834,18 @@ export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Opti
       vp.instanceBatchIds = ids;
       pickInfo = instPick;
     }
-    const pack: IndexPackage = {
-      indexCount: mesh.indexCount,
-      indexType: mesh.indices instanceof Uint32Array ? 1 : 0,
+    const packs: IndexPackage[] = mesh.indexPackages.map((ip) => ({
+      indexCount: ip.indexCount,
+      indexType: ip.indices instanceof Uint32Array ? 1 : 0,
       useIndex: 1,
-      primitiveType: mesh.primitiveType ?? 4,
-      indices: new Uint8Array(mesh.indices.buffer, mesh.indices.byteOffset, mesh.indices.byteLength),
-      passNames: [mesh.materialId],
-    };
+      primitiveType: ip.primitiveType ?? 4,
+      indices: new Uint8Array(ip.indices.buffer, ip.indices.byteOffset, ip.indices.byteLength),
+      passNames: [ip.materialId],
+    }));
     geoPackage[name] = {
       name,
       vertexPackage: vp,
-      indexPackages: [pack],
+      indexPackages: packs,
       ...(pickInfo ? { pickInfo } : {}),
     };
   }

@@ -23,7 +23,7 @@ import { AUTO_BAKE_RADIUS_THRESHOLD } from '../core/BakeMercator.js';
 import type { TextureCreateOptions } from '../render/TextureFactory.js';
 import type { Group, Texture } from 'three';
 
-import { dirOf, fixPathEncoding, resolveUrl, s3m1ChildUrl, toAbsolute } from './url.js';
+import { dirOf, fixPathEncoding, isValidTileUrl, resolveUrl, s3m1ChildUrl, toAbsolute } from './url.js';
 import {
   applyAnchorOverride,
   classifyDatasetKind,
@@ -102,6 +102,8 @@ function rootVolumeOf(
           xExtent?: { x: number; y: number; z: number };
           yExtent?: { x: number; y: number; z: number };
           zExtent?: { x: number; y: number; z: number };
+          min?: { x: number; y: number; z: number };
+          max?: { x: number; y: number; z: number };
         };
         boundingBox?: { center?: { x: number; y: number; z: number }; radius?: number };
         boundingSphere?: { center?: { x: number; y: number; z: number }; radius?: number };
@@ -125,6 +127,27 @@ function rootVolumeOf(
         if (Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) {
           return { center: { x: c.x, y: c.y, z: c.z }, radius };
         }
+      }
+    }
+  }
+  // S3M v2 桌面导出（如 3D-XinBaiMo）用 AABB { min, max } 声明根瓦片包围盒
+  if (bb?.min && bb?.max) {
+    const { min, max } = bb;
+    if (
+      [min.x, min.y, min.z, max.x, max.y, max.z].every(
+        (n) => typeof n === 'number' && Number.isFinite(n)
+      )
+    ) {
+      const radius = 0.5 * Math.hypot(max.x - min.x, max.y - min.y, max.z - min.z);
+      if (Number.isFinite(radius) && radius > 0) {
+        return {
+          center: {
+            x: (min.x + max.x) * 0.5,
+            y: (min.y + max.y) * 0.5,
+            z: (min.z + max.z) * 0.5,
+          },
+          radius,
+        };
       }
     }
   }
@@ -161,6 +184,59 @@ function disposeSubtree(root: { traverse: (cb: (o: unknown) => void) => void }):
   });
 }
 
+/**
+ * 校验并纠偏生产端写坏的 `pageLod.boundingSphere.center`。
+ *
+ * 实测部分 S3M v2 叶子瓦片（如 `3D-XinBaiMo/一般家屋` 的 `*_0000_0000.s3mb`）在导出时
+ * 把 `geode.matrix` 的平移重复叠加了一次，导致 `boundingSphere.center` 精确翻倍（偏飞 12km）。
+ * 细化到该叶子瓦片后，视锥剔除会误判其在视野外直接隐藏，表现为「放几秒后房子突然消失」。
+ *
+ * 仅当 `geode.matrix` 确实带有非零平移且与声明球心偏离超过 `max(radius * 2, 500m)` 时纠偏，
+ * 正常瓦片零改动。
+ */
+function sanitizePageLodSpheres(tile: ParsedTile): void {
+  const lods = tile.groupNode?.pageLods;
+  if (!lods?.length) return;
+  for (const lod of lods) {
+    const bs = lod.boundingSphere;
+    if (!bs || !Number.isFinite(bs.radius) || bs.radius <= 0) continue;
+    const geodes = lod.geodes;
+    if (!geodes?.length) continue;
+
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    let n = 0;
+    for (const g of geodes) {
+      const m = g.matrix;
+      if (!m || m.length < 16) continue;
+      const tx = m[12]!;
+      const ty = m[13]!;
+      const tz = m[14]!;
+      if (Number.isFinite(tx) && Number.isFinite(ty) && Number.isFinite(tz)) {
+        sx += tx;
+        sy += ty;
+        sz += tz;
+        n++;
+      }
+    }
+    if (n === 0) continue;
+    const gx = sx / n;
+    const gy = sy / n;
+    const gz = sz / n;
+    // 单位阵（顶点已在局部 ENU 坐标里）不参与纠偏
+    if (Math.hypot(gx, gy, gz) <= 1) continue;
+
+    const dist = Math.hypot(bs.center.x - gx, bs.center.y - gy, bs.center.z - gz);
+    if (dist > Math.max(bs.radius * 2, 500)) {
+      lod.boundingSphere = {
+        center: { x: gx, y: gy, z: gz },
+        radius: bs.radius,
+      };
+    }
+  }
+}
+
 export class S3MTileset {
   configUrl: string;
   config: Record<string, unknown> | null = null;
@@ -195,6 +271,7 @@ export class S3MTileset {
   private readonly _rootUrlSet = new Set<string>();
   /** 懒根开关（默认开），构造期快照 */
   private readonly _lazyRoots: boolean;
+  private readonly _nonBlockingInit: boolean;
   readonly nodes = new Map<string, TileNode>();
   readonly failed = new Set<string>();
   readonly textureCache = new Map<string, Texture>();
@@ -388,6 +465,7 @@ export class S3MTileset {
     // 根瓦片按需加载（默认开）。离远了几公里外的整块瓦片在屏幕上不到一个像素，
     // 加载它没有意义 —— 这是 bug 修复，不是新增能力，所以默认就是按需。
     this._lazyRoots = options.lazyRoots !== false;
+    this._nonBlockingInit = options.nonBlockingInit === true;
     this.maxTiles = options.maxTiles ?? 64;
     // 快照一份给外部读数用（判定一律走 `_hardCap()`，它按当前 maxTiles 现算）
     this.hardCap = this._hardCap();
@@ -535,6 +613,7 @@ export class S3MTileset {
     /** 有包围盒的根瓦片，能预判；没有的只能无条件加载 */
     const judged: RootCandidate[] = [];
     for (const r of roots) {
+      if (!isValidTileUrl(r?.url)) continue;
       const u = resolveUrl(this.configUrl, r.url);
       if (!u) continue;
       this.rootUrls.push(u);
@@ -587,14 +666,22 @@ export class S3MTileset {
         }
       }
       this._rootCandidates = judged.filter((c) => c !== nearest);
-      await this._load(nearest.url);
+      if (this._nonBlockingInit) {
+        this._enqueue(nearest.url);
+      } else {
+        await this._load(nearest.url);
+      }
       // 取不出包围盒的根瓦片没法预判，只能照旧立刻入队
       for (const u of this.rootUrls) {
         if (u !== nearest.url && !judged.some((c) => c.url === u)) this._enqueue(u);
       }
     } else {
       // 旧口径（lazyRoots: false 或配置里没有可用的包围盒）
-      await this._load(this.rootUrls[0]);
+      if (this._nonBlockingInit) {
+        this._enqueue(this.rootUrls[0]!);
+      } else {
+        await this._load(this.rootUrls[0]);
+      }
       for (const r of this.rootUrls.slice(1)) this._enqueue(r);
     }
 
@@ -984,6 +1071,7 @@ export class S3MTileset {
 
       // 解析成功但能力不完整的（目前只有 3DGS），在花力气建几何之前先决定处置
       this._noteDegradations(tile);
+      sanitizePageLodSpheres(tile);
 
       const lod = this._pickLod(tile);
       if (this.rootRadius === undefined && lod?.boundingSphere?.radius) {

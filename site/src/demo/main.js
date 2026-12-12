@@ -797,6 +797,8 @@ async function loadSource(rawUrl) {
         heightOffset: presetHeightOffset,
         // 数据集级水面特效（config 的 *.water 附件）：用配置里的水色/亮度替代内置常量色
         waterEffect: waterEffectOn,
+        // 拿到 config 立即飞向目标区域，首块根瓦片异步流式落地，避免大白膜在慢网下干等
+        nonBlockingInit: true,
         // 预设指定的锚点覆盖（只有平面坐标系那类数据会带，其余为 undefined）
         ...(matchedPreset?.anchorOverride ? { anchorOverride: matchedPreset.anchorOverride } : {}),
       });
@@ -884,6 +886,7 @@ function renderDatasetUI() {
               name: d.name,
               configUrl: d.configUrl,
               waterEffect: waterEffectOn,
+              nonBlockingInit: true,
             });
             updateDatasetTag(id);
             fitLayerBounds();

@@ -38,10 +38,28 @@ spawnSync(process.execPath, [path.join(ROOT, 'tools', 'copy-assets.mjs'), 's3m-t
   cwd: ROOT,
   stdio: 'inherit',
 });
+// Worker 入口是自包含打包产物（dist/worker/s3mWorker.js）；不重打的话浏览器会一直跑旧 Worker
+const WORKER_CFG = path.join(ROOT, 'packages', 's3m-three', 'vite.worker.config.ts');
+const workerInit = spawnSync(process.execPath, [VITE, 'build', '--config', WORKER_CFG], {
+  cwd: path.join(ROOT, 'packages', 's3m-three'),
+  stdio: 'inherit',
+});
+if (workerInit.status !== 0) {
+  console.error('[dev] s3m-three Worker 构建失败');
+  process.exit(1);
+}
 
 const children = PACKAGES.map((pkg) =>
   spawn(process.execPath, [TSC, ...tscArgs(pkg), '-w', '--preserveWatchOutput'], {
     cwd: ROOT,
+    stdio: 'inherit',
+  }),
+);
+
+// 常驻监听 src/core/ 与 src/worker/，改解析器保存后自动重打 dist/worker/s3mWorker.js
+children.push(
+  spawn(process.execPath, [VITE, 'build', '--config', WORKER_CFG, '--watch'], {
+    cwd: path.join(ROOT, 'packages', 's3m-three'),
     stdio: 'inherit',
   }),
 );

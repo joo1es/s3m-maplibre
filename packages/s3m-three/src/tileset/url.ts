@@ -32,6 +32,24 @@ export function toAbsolute(url: string): string {
   }
 }
 
+/**
+ * 判断配置里声明的瓦片路径是不是指向具体文件（而非退化目录占位）。
+ *
+ * 实测 SuperMap 桌面端导出的部分管线缓存（如 3D-ChunShuiLvSeGuanDao-2），
+ * 其 `tiles[0].url` 为 `"../../../../"`、XML `<sml:FileName>` 为 `"../../../../../../../../"`。
+ * 不过滤的话会被 `new URL` 拼到站点首页并把 HTML 当 S3MB 去解析。
+ */
+export function isValidTileUrl(rel: unknown): rel is string {
+  if (typeof rel !== 'string') return false;
+  const trimmed = rel.trim();
+  if (!trimmed) return false;
+  const cut = trimmed.search(/[?#]/);
+  const path = cut < 0 ? trimmed : trimmed.slice(0, cut);
+  if (!path || /[/\\]$/.test(path)) return false;
+  const last = path.split(/[/\\]/).pop() ?? '';
+  return last !== '' && last !== '.' && last !== '..';
+}
+
 export function resolveUrl(base: string, rel: string | null | undefined): string | null {
   if (!rel) return null;
   try {

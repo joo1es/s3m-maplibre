@@ -249,6 +249,7 @@ interface S3MDatasetOptions {
   configUrl: string;    // .scp 地址
   visible?: boolean;    // 默认 true
   maxTiles?: number;    // 覆盖 viewer 级配置
+  nonBlockingInit?: boolean;  // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
   style?: Partial<S3MStyle>;  // 数据集级外观覆盖（patch 合并），默认跟随图层
   renderOrder?: number;       // 数据集之间的绘制顺序，默认 0
 }
