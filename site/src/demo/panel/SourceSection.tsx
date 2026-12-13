@@ -27,10 +27,11 @@ export default function SourceSection() {
             class="form-select"
             title="高德 / 腾讯是 GCJ-02（火星坐标），叠 WGS84 的 S3M 模型会整体偏 200~600 米，所以没列进来"
           >
-            <option value="tdt">天地图（国内最快·需 key）</option>
-            <option value="esri" selected>
-              Esri 浅灰（默认·免 key）
+            <option value="openmaptiles" selected>
+              OpenMapTiles（默认·免 key）
             </option>
+            <option value="tdt">天地图（国内最快·需 key）</option>
+            <option value="esri">Esri 浅灰</option>
             <option value="esriStreet">Esri 街道</option>
             <option value="esriImg">Esri 影像</option>
             <option value="osm">OpenStreetMap</option>

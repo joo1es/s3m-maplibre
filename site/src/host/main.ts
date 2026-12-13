@@ -12,6 +12,11 @@
 import { S3MLayer, STYLE, extractWorldCoordinateHelper } from 's3m-maplibre';
 import { mountDemoTabs } from '../shared/demo-tabs';
 import {
+  OPENMAPTILES_GLYPHS,
+  OPENMAPTILES_SPRITE,
+  mountOpenMapTiles,
+} from '../shared/openmaptiles';
+import {
   HOST_ENGINES,
   HOST_PRESETS,
   applyHostChoice,
@@ -59,12 +64,6 @@ const CAMERA = {
   pitch: numParam(CAMERA_PARAMS, 'pitch', 50),
   bearing: numParam(CAMERA_PARAMS, 'bearing', -25),
 };
-
-/** Esri 浅灰，免 key；CBD 这片楼在这个底图上对比度最好 */
-const BASEMAP_TILES = [
-  'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-];
-const BASEMAP_ATTRIBUTION = '© Esri, HERE, Garmin, © OpenStreetMap contributors';
 
 const CDNS: { id: HostCdn; label: string }[] = [
   { id: 'jsdelivr', label: 'jsdelivr' },
@@ -269,19 +268,10 @@ function showFailure(err: unknown): void {
 function baseStyle() {
   return {
     version: 8,
-    sources: {
-      esri: {
-        type: 'raster',
-        tiles: BASEMAP_TILES,
-        tileSize: 256,
-        maxzoom: 16,
-        attribution: BASEMAP_ATTRIBUTION,
-      },
-    },
-    layers: [
-      { id: 'bg', type: 'background', paint: { 'background-color': '#e9edf2' } },
-      { id: 'esri', type: 'raster', source: 'esri' },
-    ],
+    glyphs: OPENMAPTILES_GLYPHS,
+    sprite: OPENMAPTILES_SPRITE,
+    sources: {},
+    layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#e9edf2' } }],
   };
 }
 
@@ -340,6 +330,9 @@ async function boot(): Promise<void> {
   // 图层必须等样式加载完再挂：否则宿主会抛 `Style is not done loading`
   await new Promise<void>((resolve) => map.once('load', () => resolve()));
   map.addLayer(layer);
+  void mountOpenMapTiles(map as any, {
+    beforeId: () => (map.getLayersOrder?.().includes('s3m') ? 's3m' : undefined),
+  });
 
   try {
     await layer.addDataset({ id: 'cbd', name: 'CBD', configUrl: CBD });

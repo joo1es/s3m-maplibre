@@ -5,6 +5,15 @@ import pkg from 's3m-maplibre/package.json';
 import { addModelCover, datasetBaseHeight } from '../examples/model-cover';
 import { createPostPresenter } from '../examples/post-presenter';
 import { addGlowCube } from '../examples/glow-cube';
+import {
+  OPENMAPTILES_ATTRIBUTION,
+  OPENMAPTILES_GLYPHS,
+  OPENMAPTILES_SPRITE,
+  OPENMAPTILES_STYLE_URL,
+  mountOpenMapTiles,
+  setOpenMapTilesVisibility,
+  unmountOpenMapTiles,
+} from '../shared/openmaptiles';
 
 
 
@@ -156,7 +165,8 @@ const terrainState = {
 /* ------------------------------------------------------------------ 底图源 */
 
 /**
- * 可选底图。面板「底图」下拉切换，也能用 `?basemap=` 直接指定；默认 `esri`（Esri 浅灰）。
+ * 可选底图。面板「底图」下拉切换，也能用 `?basemap=` 直接指定；
+ * 默认 `openmaptiles`（OpenFreeMap 免 key 托管的 OpenMapTiles Positron 浅灰矢量底图）。
  *
  * 为什么默认不再用 OSM 官方站：
  *   ① tile.openstreetmap.org 的使用政策不欢迎大体量站点直连，demo 挂在 GitHub Pages 上
@@ -180,9 +190,16 @@ const tdtTiles = (layer, key) =>
 
 /**
  * 免 key 的底图。`maxzoom` 是服务端真实层级，超过之后 MapLibre 会放大父级瓦片
- * （Esri 浅灰只到 16，贴到楼跟前会略糊；要看细节就切街道 / 影像 / 天地图）。
+ * （Esri 浅灰只到 16，贴到楼跟前会略糊；OpenMapTiles 矢量底图任意缩放保持锐利）。
  */
 const BASEMAPS = {
+  openmaptiles: {
+    label: 'OpenMapTiles',
+    vectorStyleUrl: OPENMAPTILES_STYLE_URL,
+    tiles: null,
+    attribution: OPENMAPTILES_ATTRIBUTION,
+    maxzoom: 19,
+  },
   esri: {
     label: 'Esri 浅灰',
     tiles: [`${ESRI}/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}`],
@@ -210,7 +227,7 @@ const BASEMAPS = {
   none: { label: '无底图', tiles: null, attribution: '', maxzoom: 19 },
 };
 
-const DEFAULT_BASEMAP = 'esri';
+const DEFAULT_BASEMAP = 'openmaptiles';
 const BASEMAP_STORE = 's3m.basemap';
 const TDT_KEY_STORE = 's3m.tdtKey';
 
@@ -254,12 +271,14 @@ function basemapById(id, key) {
       maxzoom: 18,
     };
   }
-  const hit = BASEMAPS[id];
+  const canonicalId = id === 'omt' ? 'openmaptiles' : id;
+  const hit = BASEMAPS[canonicalId];
   if (!hit) return null;
   return {
-    id,
+    id: canonicalId,
     label: hit.label,
-    tiles: hit.tiles,
+    tiles: hit.tiles ?? null,
+    vectorStyleUrl: hit.vectorStyleUrl ?? null,
     annotation: null,
     attribution: hit.attribution,
     maxzoom: hit.maxzoom,
@@ -381,6 +400,10 @@ function baseStyle() {
 
   return {
     version: 8,
+    // 预声明 glyphs / sprite 供 OpenMapTiles 矢量底图运行时挂载 symbol 层；
+    // 它们仅在渲染实际符号图层时按需请求，不会阻塞内联 style.load。
+    glyphs: OPENMAPTILES_GLYPHS,
+    sprite: OPENMAPTILES_SPRITE,
     sources,
     layers,
     /**
@@ -406,8 +429,45 @@ function baseStyle() {
 
 /* ---------------------------------------------------------------- 底图运行时切换 */
 
-/** 底图占的图层 / 源 id，切换时按这个顺序拆（先层后源） */
+/** 底图占的栅格图层 / 源 id，切换时按这个顺序拆（先层后源） */
 const BASEMAP_LAYERS = ['tdtAnno', 'terrainTex', 'osm'];
+
+/** 已动态挂载的 OpenMapTiles 矢量底图句柄与竞态取消令牌 */
+let mountedVectorBasemap = null;
+let vectorBasemapSignal = null;
+
+function clearVectorBasemap() {
+  if (vectorBasemapSignal) {
+    vectorBasemapSignal.cancelled = true;
+    vectorBasemapSignal = null;
+  }
+  if (mountedVectorBasemap) {
+    unmountOpenMapTiles(map, mountedVectorBasemap);
+    mountedVectorBasemap = null;
+  }
+}
+
+async function mountVectorBasemap(bm) {
+  clearVectorBasemap();
+  if (!bm?.vectorStyleUrl) return;
+  const signal = { cancelled: false };
+  vectorBasemapSignal = signal;
+  const hide = !!$('optHideBasemap')?.checked || orthoMode === 'local';
+  const mounted = await mountOpenMapTiles(map, {
+    styleUrl: bm.vectorStyleUrl,
+    beforeId: () =>
+      map.getLayer('terrainShade')
+        ? 'terrainShade'
+        : map.getLayersOrder().includes(layer.id)
+          ? layer.id
+          : undefined,
+    hidden: hide,
+    signal,
+  });
+  if (!mounted || signal.cancelled) return;
+  mountedVectorBasemap = mounted;
+  updateBasemapVisibility();
+}
 
 /** 面板下拉与 key 输入框跟着当前状态走 */
 function syncBasemapUI() {
@@ -439,10 +499,13 @@ function applyBasemap(id) {
   }
   BASEMAP = next;
 
+  clearVectorBasemap();
   for (const layerId of BASEMAP_LAYERS) if (map.getLayer(layerId)) map.removeLayer(layerId);
   for (const srcId of BASEMAP_LAYERS) if (map.getSource(srcId)) map.removeSource(srcId);
 
-  if (BASEMAP.tiles) {
+  if (BASEMAP.vectorStyleUrl) {
+    void mountVectorBasemap(BASEMAP);
+  } else if (BASEMAP.tiles) {
     const before = map.getLayer('terrainShade') ? 'terrainShade' : undefined;
     map.addSource('osm', {
       type: 'raster',
@@ -477,7 +540,7 @@ function applyBasemap(id) {
   }
 
   updateBasemapVisibility();
-  setStatus(BASEMAP.tiles ? `底图：${BASEMAP.label}` : '已关掉底图，只显示模型', 'ok');
+  setStatus(BASEMAP.tiles || BASEMAP.vectorStyleUrl ? `底图：${BASEMAP.label}` : '已关掉底图，只显示模型', 'ok');
 }
 
 function initBasemapControls() {
@@ -1380,6 +1443,7 @@ function updateBasemapVisibility() {
   for (const id of ['bg', 'osm', 'tdtAnno']) {
     if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', hide ? 'none' : 'visible');
   }
+  setOpenMapTilesVisibility(map, mountedVectorBasemap, !hide);
 
   // 地形开启时，terrainTex 是地形的贴图来源：
   // 隐藏底图时它也得跟着隐藏（否则地形上会浮着第二层底图）；
@@ -2659,6 +2723,7 @@ map.once('style.load', async () => {
   if (!nos3m) map.addLayer(layer);
   initSourceControls();
   initBasemapControls();
+  if (BASEMAP.vectorStyleUrl) void mountVectorBasemap(BASEMAP);
   // 参数写错时不静默：状态栏每秒都被 onStats 覆盖，这条提示放到底部 hint 上才留得住
   if (BASEMAP.notice) {
     console.warn('[basemap]', BASEMAP.notice);

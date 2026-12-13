@@ -26,7 +26,7 @@
 |---|---|---|
 | `url` | `?url=https%3A%2F%2F...%2Fdatas` | 加载指定的 iServer `.../datas` 集合或单个 `.../config`（记得 `encodeURIComponent`） |
 | `all` | `?all=1` | 自动勾选该服务下的**全部**模型数据集（例如一次性加载 CBD 或鸟巢全套 6~7 层） |
-| `basemap` | `?basemap=tdt` | 切换底图源：`esri`（默认浅灰）、`esriStreet`、`esriImg`、`osm`、`tdt`（天地图）、`none`（纯底色） |
+| `basemap` | `?basemap=tdt` | 切换底图源：`openmaptiles`（默认，OpenFreeMap Positron 免 key 浅灰矢量）、`esri`、`esriStreet`、`esriImg`、`osm`、`tdt`（天地图）、`none`（纯底色） |
 | `tdtKey` | `?basemap=tdt&tdtKey=<key>` | 天地图矢量 + 注记 Key（CGCS2000，国内速度最快、与 WGS84 数据零偏） |
 | `maxTiles` | `?maxTiles=64` / `?maxTiles=Infinity` | 覆盖瓦片驻留上限，调试预算淘汰或关闭淘汰排查问题 |
 | `edges` | `?edges=gpu` / `?edges=line+hull` | 启动时直接开启指定棱线画法（支持 `+` 号组合叠加） |

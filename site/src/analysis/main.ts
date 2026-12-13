@@ -6,7 +6,7 @@
  * - 距离 / 面积 / 通视 / 裁剪 / 天际线 / 可视域 → 全部来自 `s3m-maplibre`
  *
  * 数据用仓库里自带的 `demo/data/CBD/cbd.scp`，不依赖外网瓦片服务
- * （底图走 OSM，离线时只是背景色，不影响分析）。
+ * （底图走 OpenMapTiles / OpenFreeMap Positron，离线时降级为纯背景色，不影响分析）。
  */
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -16,6 +16,11 @@ import type { LngLatAlt, OverlayHandle } from 's3m-maplibre';
 import { addFlowLine, clearFlowAnim } from '../examples/flow-line';
 import { addRangeCanopy } from '../examples/range-canopy';
 import { mountDemoTabs } from '../shared/demo-tabs';
+import {
+  OPENMAPTILES_GLYPHS,
+  OPENMAPTILES_SPRITE,
+  mountOpenMapTiles,
+} from '../shared/openmaptiles';
 
 mountDemoTabs('analysis');
 
@@ -27,19 +32,10 @@ const map = new maplibregl.Map({
   container: 'map',
   style: {
     version: 8,
-    sources: {
-      osm: {
-        type: 'raster',
-        tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-        tileSize: 256,
-        maxzoom: 19,
-        attribution: '© OpenStreetMap contributors',
-      },
-    },
-    layers: [
-      { id: 'bg', type: 'background', paint: { 'background-color': '#0b101b' } },
-      { id: 'osm', type: 'raster', source: 'osm', paint: { 'raster-opacity': 0.55 } },
-    ],
+    glyphs: OPENMAPTILES_GLYPHS,
+    sprite: OPENMAPTILES_SPRITE,
+    sources: {},
+    layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#e9edf2' } }],
   },
   center: [116.4581, 39.9123],
   zoom: 16.4,
@@ -75,6 +71,9 @@ map.on('error', (e) => console.warn('[demo]', e?.error?.message ?? e));
  */
 async function boot(): Promise<void> {
   map.addLayer(layer);
+  void mountOpenMapTiles(map, {
+    beforeId: () => (map.getLayersOrder().includes('s3m') ? 's3m' : undefined),
+  });
   // 相对路径：构建产物是 demo/analysis.html，数据在同级的 demo/data/
   // （dev 下页面挂在站点根 /analysis.html，`./data` 同样命中 dev 中间件的 /data 映射）
   await layer.addDataset({ id: 'cbd', name: 'CBD', configUrl: './data/CBD/cbd.scp' });

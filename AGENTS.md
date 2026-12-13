@@ -147,7 +147,7 @@ NODE_OPTIONS= bun run serve    # 静态服务 http://localhost:8123/s3m-maplibre
 ```
 
 - **`dev` 常驻时不要跑 `bun run build`**：`tsc -w` 已增量编译 `packages/*/src/*.ts`，刷新页面即生效；仅当准备提交 `demo/` `docs/`（GitHub Pages 消费入库产物，修改 `packages/*/docs/API.md` 后也需 `bun run build:docs` 同步 `docs/` 以通过 `docs-site.test.ts`）或用 `serve` 看静态产物时才需 `build`。
-- Demo 常用调试参数：`?ortho=local|global`、`?vector=1&mvt=<url>`、`?nos3m=1`、`?basemap=esri|esriStreet|esriImg|osm|none|tdt&tdtKey=<key>`、`?orthoDebug=1`、`?edges=line|offset|hull|gpu`。
+- Demo 常用调试参数：`?ortho=local|global`、`?vector=1&mvt=<url>`、`?nos3m=1`、`?basemap=openmaptiles|esri|esriStreet|esriImg|osm|none|tdt&tdtKey=<key>`、`?orthoDebug=1`、`?edges=line|offset|hull|gpu`。
 
 ### 本机环境坑（Windows）
 
