@@ -56,6 +56,8 @@ export interface BlockAtlasHost {
   readonly atlasUpgradeSkipped: Map<string, string>;
   /** 数据集级取消信号（dispose 时中止在途 .texblock 请求） */
   signal?(): AbortSignal | undefined;
+  /** 单次 `.texblock` 请求超时（毫秒，默认 15000ms，防代理/弱网半开连接永久锁死 _leafPending） */
+  timeoutMs?: number;
 }
 
 /** `.texblock` 的失败是不是「服务端明确说没有」 */
@@ -441,19 +443,40 @@ export class BlockAtlas {
     return p;
   }
 
+  /** 单次 `.texblock` 请求默认超时（15 秒），与瓦片取源超时口径一致 */
+  static readonly LEAF_TIMEOUT_MS = 15_000;
+
   private async _fetchTexblockSegments(baseUrl: string, rel: string): Promise<{ url: string; segments: S3MBlockAtlasImage[][] }> {
     const url = resolveUrl(dirOf(baseUrl), rel);
     if (!url) throw new Error('无法拼出 URL');
-    const sig = this.host.signal?.();
-    const res = await authFetch(url, this.host.authenticate, 'texblock', sig ? { signal: sig } : undefined);
-    if (!res.ok) {
-      // 带上状态码：404 / 410 是「服务端明确说没有这个文件」，可以判永久；
-      // 其余（5xx / 429 / 断网）是瞬时故障，只进冷却窗口，别写永久结论。
-      const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
-      err.status = res.status;
-      throw err;
+    const masterSig = this.host.signal?.();
+    const reqCtrl = new AbortController();
+    const onMasterAbort = (): void => reqCtrl.abort();
+    if (masterSig?.aborted) reqCtrl.abort();
+    else masterSig?.addEventListener('abort', onMasterAbort, { once: true });
+
+    const timeoutMs =
+      typeof this.host.timeoutMs === 'number' && Number.isFinite(this.host.timeoutMs) && this.host.timeoutMs > 0
+        ? this.host.timeoutMs
+        : BlockAtlas.LEAF_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      if (!reqCtrl.signal.aborted) reqCtrl.abort();
+    }, timeoutMs);
+
+    try {
+      const res = await authFetch(url, this.host.authenticate, 'texblock', { signal: reqCtrl.signal });
+      if (!res.ok) {
+        // 带上状态码：404 / 410 是「服务端明确说没有这个文件」，可以判永久；
+        // 其余（5xx / 429 / 断网）是瞬时故障，只进冷却窗口，别写永久结论。
+        const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+      return { url, segments: await parseTexblockSegments(await res.arrayBuffer()) };
+    } finally {
+      clearTimeout(timer);
+      masterSig?.removeEventListener('abort', onMasterAbort);
     }
-    return { url, segments: await parseTexblockSegments(await res.arrayBuffer()) };
   }
 
   /**

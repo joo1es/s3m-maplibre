@@ -14,8 +14,9 @@ import type { S3MBlockAtlasImage, S3MBlockGroupSet, S3MBlockTile } from '../core
 import type { Anchor, ParsedTile, Stats, StyleUniforms } from '../core/types.js';
 import type { TileGeometryData } from '../core/TileGeometry.js';
 import { BlockAtlas } from './BlockAtlas.js';
+import type { ConcurrencyPool } from './concurrency.js';
 import { TileBudget, estimateObjectGeometryBytes } from './TileBudget.js';
-import { TileVisibility, getNodeChildUrls, normalizeRenderOrder, unionPageLodSpheres } from './TileVisibility.js';
+import { TileVisibility, getNodeChildUrls, isLodTooFar, normalizeRenderOrder, unionPageLodSpheres } from './TileVisibility.js';
 import type { TileVisibilityOptions } from './TileVisibility.js';
 import { TileSource } from './TileSource.js';
 import { LoadSlicer } from './slicing.js';
@@ -623,6 +624,23 @@ export class S3MTileset {
   /** 已 `dispose()`：在途 `_load()` 恢复后必须停手，`_pump` / `_enqueue` 也不再发请求 */
   private _disposed = false;
   private _active = 0;
+  /** 可选跨数据集全局共享并发池（由 DatasetManager 注入，默认 null = 独立并发） */
+  private readonly _globalPool: ConcurrencyPool | null;
+  private readonly _onGlobalSlotFree = (): void => {
+    if (!this._disposed) this._pump();
+  };
+  private readonly _peekTopPriority = (): number => {
+    let best = -Infinity;
+    for (let i = 0; i < this._queue.length; i++) {
+      const s = this._queuePriority.get(this._queue[i]!) ?? 0;
+      if (s > best) best = s;
+    }
+    return best;
+  };
+  /** 诊断计数器（零热路径开销，供 S3MViewer.getDiagnostics() 汇总排障） */
+  private _timedOutCount = 0;
+  private _prunedStaleCount = 0;
+  private _hardCapBlockedCount = 0;
   /** 图集补齐（leaf / texblock 请求 + LRU + 整图替换验证），见 tileset/BlockAtlas.ts */
   private readonly _atlas: BlockAtlas;
   /** 驻留预算与淘汰，见 tileset/TileBudget.ts */
@@ -678,6 +696,7 @@ export class S3MTileset {
 
     // 并发与总量限制：iServer 公开服务上别把人家打爆
     this.maxConcurrent = options.maxConcurrent ?? 4;
+    this._globalPool = options.concurrencyPool ?? null;
     // 根瓦片按需加载（默认开）。离远了几公里外的整块瓦片在屏幕上不到一个像素，
     // 加载它没有意义 —— 这是 bug 修复，不是新增能力，所以默认就是按需。
     this._lazyRoots = options.lazyRoots !== false;
@@ -972,6 +991,7 @@ export class S3MTileset {
     // make-before-break：只用硬上限挡住失控的请求量，淘汰留到新瓦落地接管后再做；
     // 根瓦片数量极少且代表整片区域的保底覆盖，绝不被 hardCap 拒之门外。
     if (!this._rootUrlSet.has(url) && this.nodes.size + this.pending.size + this._queue.length >= this._hardCap()) {
+      this._hardCapBlockedCount++;
       return false;
     }
     this._queue.push(url);
@@ -1282,11 +1302,18 @@ export class S3MTileset {
     if (this._disposed) return;
     const limit = this._concurrency();
     while (this._active < limit && this._queue.length) {
+      if (this._globalPool && !this._globalPool.tryAcquire(this._onGlobalSlotFree, this._peekTopPriority)) {
+        break;
+      }
       const url = this._dequeueNext();
-      if (!url) break;
+      if (!url) {
+        this._globalPool?.release();
+        break;
+      }
       this._active++;
       void this._load(url).finally(() => {
         this._active--;
+        this._globalPool?.release();
         // dispose 之后不再续拉：否则销毁的数据集会继续发网络请求
         if (!this._disposed) this._pump();
       });
@@ -1342,6 +1369,7 @@ export class S3MTileset {
     const loadTimeout = setTimeout(() => {
       if (!this._disposed && !tileCtrl.signal.aborted) {
         timedOut = true;
+        this._timedOutCount++;
         tileCtrl.abort();
       }
     }, 15_000);
@@ -1646,6 +1674,7 @@ export class S3MTileset {
         this._queue.splice(i, 1);
         this._queueSet.delete(u);
         this._queuePriority.delete(u);
+        this._prunedStaleCount++;
         pruned = true;
       }
     }
@@ -1656,6 +1685,7 @@ export class S3MTileset {
       const pNode = this.nodes.get(pUrl);
       if (pNode && pNode.needRefine === false) {
         ctrl.abort();
+        this._prunedStaleCount++;
         pruned = true;
       }
     }
@@ -1752,17 +1782,7 @@ export class S3MTileset {
         const dz = c.z - camZ;
         dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
       }
-      const geoErr =
-        typeof node.childRangeValue === 'number' && node.childRangeValue > 0
-          ? node.childRangeValue
-          : node.rangeValue;
-      const tooFar =
-        node.rangeMode === 0
-          ? dist > (node.rangeValue * scale) / RECLAIM_SLACK
-          : node.rangeMode === 2
-            ? geoErr > 0 && (k * 0.5 * geoErr) / dist <= 6 * scale * RECLAIM_SLACK
-            : (k * node.sphere.radius) / dist <= node.rangeValue * scale * RECLAIM_SLACK;
-      if (tooFar) far.add(url);
+      if (isLodTooFar(node, dist, k, scale, RECLAIM_SLACK)) far.add(url);
     }
 
     if (!far.size) return;
@@ -1852,11 +1872,47 @@ export class S3MTileset {
     if (mode === 'binary') this._visibility.restoreAllPolygonOffsets();
   }
 
+  /** 供 S3MViewer.getDiagnostics() 汇总的单数据集运行态诊断快照 */
+  _getDiagnostics(): {
+    nodes: number;
+    active: number;
+    queued: number;
+    heldCommits: number;
+    primary: number;
+    fallback: number;
+    failed: number;
+    retrying: number;
+    rootCandidates: number;
+    timedOut: number;
+    prunedStale: number;
+    hardCapBlocked: number;
+    maxTiles: number;
+    hardCap: number;
+  } {
+    return {
+      nodes: this.nodes.size,
+      active: this._active,
+      queued: this._queue.length,
+      heldCommits: this._heldCommits.length,
+      primary: this.primaryNodes.size,
+      fallback: this.fallbackNodes.size,
+      failed: this.failed.size,
+      retrying: this._retryAt.size,
+      rootCandidates: this._rootCandidates.length,
+      timedOut: this._timedOutCount,
+      prunedStale: this._prunedStaleCount,
+      hardCapBlocked: this._hardCapBlockedCount,
+      maxTiles: this.maxTiles,
+      hardCap: this._hardCap(),
+    };
+  }
+
   dispose(): void {
     // 先立旗：在途的 `_load()` 跨 await 恢复后要能看到「已经没人要我了」，
     // 否则它会照常建几何、写 nodes、触发 `_onTile()`，`.finally()` 还会继续 `_pump()`。
     if (this._disposed) return;
     this._disposed = true;
+    this._globalPool?.unregister(this._onGlobalSlotFree);
     this._abortController.abort();
     for (const ctrl of this._tileAborts.values()) ctrl.abort();
     this._tileAborts.clear();

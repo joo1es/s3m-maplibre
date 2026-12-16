@@ -44,6 +44,8 @@ const PUBLIC_METHODS = [
   'setCameraMoving',
   // isIdle / waitForIdle：等待瓦片与渲染稳定的官方入口（不是拆分产物）
   'isIdle', 'waitForIdle',
+  // getDiagnostics / maxGlobalConcurrent / setMaxGlobalConcurrent：运行态排障快照与跨数据集全局并发池（新增能力）
+  'getDiagnostics', 'maxGlobalConcurrent', 'setMaxGlobalConcurrent',
   'registerGPUPath', 'removeDataset', 'removeFeatureStyle', 'renderFrame', 'resolveDepthMode', 'restoreContext',
   'rotateFeature', 'rotateFeatureBy', 'sceneAnchor', 'select',   'setAnisotropyCap', 'setAttributeSource', 'setColorPipeline', 'setCullRefine', 'setDatasetAlign', 'setDatasetHeight', 'setDatasetVisible', 'setDatasetRenderOrder', 'setDepthMode', 'setEdges',
   'setClipping', 'setEnvironment', 'setExcavationBounds', 'setFeatureStyle', 'setFeaturesStyle', 'setFilter',

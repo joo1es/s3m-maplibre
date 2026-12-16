@@ -105,7 +105,9 @@ export { perfSnapshot, resetPerf } from './core/perf.js';
 export type { PerfSnapshot } from './core/perf.js';
 export { S3MViewer } from './render/S3MViewer.js';
 export type {
+  DatasetDiagnostics,
   S3MViewerOptions,
+  ViewerDiagnostics,
   PickResult,
   IdleInteractPolicy,
   WaitForIdleOptions,

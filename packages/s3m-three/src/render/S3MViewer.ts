@@ -56,6 +56,7 @@ import { CommitScheduler } from './viewer/CommitScheduler.js';
 import { OverlayLayer } from './overlay/OverlayLayer.js';
 import type { PathSpec } from './viewer/PathFollow.js';
 import type {
+  DatasetDiagnostics,
   LightOptions,
   S3MViewerOptions,
   PickResult,
@@ -63,6 +64,7 @@ import type {
   PathFollowOptions,
   DepthMode,
   MeshUserData,
+  ViewerDiagnostics,
 } from './viewer/types.js';
 import { decodeTextureWithWorker, decodeAtlasesWithWorker } from '../worker/S3MWorkerClient.js';
 import {
@@ -173,12 +175,14 @@ export { GroundManager, DatasetManager, FeatureStyleManager };
 
 /* 公共类型定义在 viewer/types.ts；这里 re-export 保持既有 import 路径不变 */
 export type {
+  DatasetDiagnostics,
   PickResult,
   LightOptions,
   S3MViewerOptions,
   PickableRef,
   PathFollowOptions,
   DepthMode,
+  ViewerDiagnostics,
 } from './viewer/types.js';
 export type { MotionBlurOptions, MotionBlurConfig } from './MotionBlurPass.js';
 export type { ViewerPresenter, PresenterContext } from './PresenterTarget.js';
@@ -502,6 +506,9 @@ export class S3MViewer {
       authenticate: this._authenticate,
       requestRepaint: repaint,
     });
+    if (options.maxGlobalConcurrent !== undefined) {
+      this.setMaxGlobalConcurrent(options.maxGlobalConcurrent);
+    }
     this.lineShared = this._edges.lineShared;
     this.edgeMaterial = this._edges.edgeMaterial;
     this.selectionEdgeMaterial = this._edges.selectionEdgeMaterial;
@@ -2275,6 +2282,59 @@ export class S3MViewer {
     const next = Number.isFinite(bytes) && bytes > 0 ? bytes : Infinity;
     if (!datasetId) this.options.maxMemory = next;
     this._forEachTileset(datasetId, (ts) => ts.setMaxMemory(next));
+  }
+
+  /** 当前跨数据集全局并发上限。Infinity = 不限制（默认，各数据集独立并发） */
+  get maxGlobalConcurrent(): number {
+    return this._datasetManager.concurrencyPool.maxConcurrent;
+  }
+
+  /**
+   * 调整跨数据集全局共享并发上限（默认 Infinity = 不限制）。
+   * 传 `<= 0` 或非有限值统一归一为 `Infinity`；传正整数时所有数据集按画面中心优先级共享该总并发池。
+   */
+  setMaxGlobalConcurrent(limit: number): void {
+    this._datasetManager.concurrencyPool.maxConcurrent = limit;
+    this.options.maxGlobalConcurrent = this._datasetManager.concurrencyPool.maxConcurrent;
+  }
+
+  /**
+   * 采集当前 Viewer 与各数据集的轻量只读运行态诊断快照（零热路径开销）。
+   * 用于线上快速定位缺块、模糊、卡顿、超时、hardCap 拦截或提交闸门积压等根因。
+   */
+  getDiagnostics(): ViewerDiagnostics {
+    const datasets: DatasetDiagnostics[] = [];
+    for (const entry of this._datasetManager.datasets.values()) {
+      const d = entry.tileset?._getDiagnostics();
+      datasets.push({
+        id: entry.id,
+        name: entry.name,
+        visible: entry.visible,
+        nodes: d?.nodes ?? 0,
+        active: d?.active ?? 0,
+        queued: d?.queued ?? 0,
+        heldCommits: d?.heldCommits ?? 0,
+        primary: d?.primary ?? 0,
+        fallback: d?.fallback ?? 0,
+        failed: d?.failed ?? 0,
+        retrying: d?.retrying ?? 0,
+        rootCandidates: d?.rootCandidates ?? 0,
+        timedOut: d?.timedOut ?? 0,
+        prunedStale: d?.prunedStale ?? 0,
+        hardCapBlocked: d?.hardCapBlocked ?? 0,
+        maxTiles: d?.maxTiles ?? 0,
+        hardCap: d?.hardCap ?? 0,
+        error: entry.error ? (entry.error instanceof Error ? entry.error.message : String(entry.error)) : null,
+      });
+    }
+    return {
+      frameCostMs: this._commits.frameCostMs,
+      interacting: this._commits.interacting,
+      cameraMoving: this._commits.cameraMoving,
+      maxGlobalConcurrent: this._datasetManager.concurrencyPool.maxConcurrent,
+      globalActive: this._datasetManager.concurrencyPool.active,
+      datasets,
+    };
   }
 
   /** 当前各向异性过滤上限。Infinity = 不封顶 */

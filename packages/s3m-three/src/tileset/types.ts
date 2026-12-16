@@ -13,6 +13,7 @@ import type { TileGeometryData } from '../core/TileGeometry.js';
 import type { ParsedTile, Stats, StyleUniforms } from '../core/types.js';
 import type { TextureCreateOptions } from '../render/TextureFactory.js';
 import type { WaterEffect } from './water.js';
+import type { ConcurrencyPool } from './concurrency.js';
 
 /** 配置文件里的经纬度范围 */
 export interface GeoBounds {
@@ -171,6 +172,8 @@ export interface S3MTilesetOptions {
   anchorOverride?: AnchorOverride;
   maxTiles?: number;
   maxConcurrent?: number;
+  /** 可选：跨数据集共享的全局并发调度池（由 DatasetManager 注入；不传则各数据集独立并发） */
+  concurrencyPool?: ConcurrencyPool;
   /**
    * 根瓦片是否按相机距离按需加载，**默认开**。
    *

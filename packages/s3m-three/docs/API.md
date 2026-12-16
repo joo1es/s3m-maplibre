@@ -171,6 +171,7 @@ new S3MViewer(options?: S3MViewerOptions)
 | `maxTiles` | `number` | `64` | 每个数据集驻留瓦片上限，超了淘汰最久没用的（不是停止加载） |
 | `maxTriangles` | `number` | `Infinity` | 每个数据集**驻留三角形总数**的软上限（不限制）。`maxTiles` 数不了「一块精模几十万面」，这条按实际面数做刹车，走同一套 make-before-break 淘汰，不开洞 |
 | `maxMemory` | `number` | `Infinity` | 每个数据集**驻留显存/内存字节数**的软上限（不限制）。包含几何缓冲精确字节与纹理显存估计，超限走同一套 make-before-break 淘汰，不开洞 |
+| `maxGlobalConcurrent` | `number` | `Infinity` | 跨数据集共享的**全局总并发下载上限**（不限制，各数据集独立用 `maxConcurrent`）。多图层同屏建议设为 `6~8` 防打满浏览器连接池，按画面中心优先级跨图层出队 |
 | `totalMaxTiles` | `number` | — | 多数据集全局驻留瓦片总预算；开启后在可见数据集间动态均衡分配，防止叠加爆显存 |
 | `light` | `LightOptions` | — | 场景光照配置，可配环境光与主平行光的颜色、强度、模式与方位角/高度角 |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
@@ -568,6 +569,9 @@ setMaxTriangles(n: number, datasetId?: string): void   // Infinity = 不限制�
 readonly maxTriangles: number
 setMaxMemory(bytes: number, datasetId?: string): void  // 显存字节上限，Infinity = 不限制（默认）
 readonly maxMemory: number
+setMaxGlobalConcurrent(limit: number): void            // 跨数据集全局总并发上限，Infinity = 不限制（默认）
+readonly maxGlobalConcurrent: number
+getDiagnostics(): ViewerDiagnostics                    // 轻量只读运行态诊断快照（active/queued/heldCommits/timedOut/prunedStale/hardCapBlocked）
 setAnisotropyCap(cap: number): void           // Infinity = 取 GPU 最大值（默认）；即时应用到已上传纹理
 readonly anisotropyCap: number
 setMaxTextureSize(n: number): void            // Infinity = 不限制（默认）

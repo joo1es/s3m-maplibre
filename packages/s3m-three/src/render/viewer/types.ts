@@ -84,6 +84,57 @@ export interface LightOptions {
  * - `'clear'`  先清深度再画，本层只与自己做深度测试。适用于贴地地面类数据（倾斜摄影、大范围 DEM 化模型等），消除共面 z-fighting。
  * - `'auto'`   按数据集类型推断：有 ground 覆盖 / OSGB 倾斜摄影 / 地面类网格 → `'clear'`，否则 `'scene'`。
  */
+export interface DatasetDiagnostics {
+  id: string;
+  name: string;
+  visible: boolean;
+  /** 已驻留瓦片数（nodes.size） */
+  nodes: number;
+  /** 正在网络/解析中的并发瓦片数 */
+  active: number;
+  /** 等待出队的排队瓦片数 */
+  queued: number;
+  /** 被提交闸门暂缓上屏的瓦片数 */
+  heldCommits: number;
+  /** 正在显示的主瓦片数 */
+  primary: number;
+  /** 正在兜底显示的回退瓦片数 */
+  fallback: number;
+  /** 永久失败瓦片数 */
+  failed: number;
+  /** 待退避重试瓦片数 */
+  retrying: number;
+  /** 可回收重下的懒根候选数 */
+  rootCandidates: number;
+  /** 累计单瓦超时次数 */
+  timedOut: number;
+  /** 累计当帧清理的过期排队/在途请求数 */
+  prunedStale: number;
+  /** 累计被 hardCap 挡住的非根入队次数 */
+  hardCapBlocked: number;
+  /** 当前瓦片软上限 */
+  maxTiles: number;
+  /** 当前瓦片硬上限 */
+  hardCap: number;
+  /** 最近错误（无则为 null） */
+  error: string | null;
+}
+
+export interface ViewerDiagnostics {
+  /** 最近一帧耗时（ms） */
+  frameCostMs: number;
+  /** 当前是否处于用户手势交互中 */
+  interacting: boolean;
+  /** 当前相机是否处于运动中 */
+  cameraMoving: boolean;
+  /** 跨数据集全局并发上限（Infinity = 不限制） */
+  maxGlobalConcurrent: number;
+  /** 当前全局并发池占用的在途槽位数 */
+  globalActive: number;
+  /** 各数据集运行态诊断明细 */
+  datasets: DatasetDiagnostics[];
+}
+
 export type DepthMode = 'scene' | 'clear' | 'auto';
 
 export interface S3MViewerOptions {
@@ -140,6 +191,12 @@ export interface S3MViewerOptions {
   maxTiles?: number;
   /** 每个数据集并发请求数 */
   maxConcurrent?: number;
+  /**
+   * 跨数据集共享的全局总并发上限（默认 Infinity = 不限制，各数据集独立使用 `maxConcurrent`）。
+   * 真实项目同时加载多个 S3M 服务时，建议设为 6~8 以避免打满浏览器同域连接上限、拖垮底图与业务接口；
+   * 超出上限时按画面中心优先级跨数据集排队出队。运行时可用 `setMaxGlobalConcurrent()` 调整。
+   */
+  maxGlobalConcurrent?: number;
   /**
    * 图层级默认的降级处置策略（默认 `'warn'`），数据集可用 `unsupported` 单独覆盖。
    * 见 `S3MTilesetOptions.unsupported`。

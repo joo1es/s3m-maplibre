@@ -212,6 +212,8 @@ node tools/release.mjs patch --push        # 或 minor / major（只动图层加
 - **注释解释决策，不复述代码**；涉及投影与坐标换算时必须注明单位（物理像素 / CSS 像素 / mercator `0..1` / 局部 ENU 米）。
 - 不确定宿主内部行为时，直接读 `node_modules/maplibre-gl/dist/*.js` 源码验证（如 `nearZ = canvasHeight / 50`）。
 - **渲染档位状态必须是图层级的**：`materialQuality` / `colorPipeline` / `srgbDecode` / `anisotropyCap` / `maxTextureSize` 沿 `S3MViewer → DatasetManager → S3MTileset → buildTileObjects → createTexture / createStyledMaterial` 透传，`undefined` 表示跟随模块级默认（兼容全局 setter）。新增状态严禁直接做成互相覆盖的模块级全局变量；`lightingPreset: 'supermap'` 必须走 `LightRig.applyColorPipeline → ctx.applyRenderProfile`。
+- **调度闸门与队列三条铁律**：① 任何抑制/节流闸门（如 `CommitScheduler` 的 `frameCostMs > 16`）必须配防饿死兜底上限；② 任何占用 `_active` 并发槽位的异步取源必须带超时 `AbortController` 释放；③ 凡按 `needRefine === true` 入队/发起的请求，在条件翻转为 `false` 时必须当帧双向清理（踢出队列 + `abort` 在途请求）。
+- **LOD 枚举单一真相源与宿主契约防御**：`rangeMode` 的 metric / threshold / 远端回收统一复用 `TileVisibility.ts` 中的 `computeLodMetric` / `computeLodThreshold` / `isLodTooFar`（用显式 `switch`，未知枚举一次性告警），禁止在 `S3MTileset` 与 `TileVisibility` 双写公式；访问宿主私有字段（如 MapLibre `_camera`）须集中在 `_getTransform()` 并在缺失关键字段时一次性告警。
 - 提交信息格式：`feat(scope): 中文描述` / `fix(scope): …` / `chore: release …`。**没有明确指令不要 push。**
 
 ---

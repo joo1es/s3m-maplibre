@@ -263,4 +263,55 @@ describe('2. 镜头停止后的手势释放与提交冷却优化', () => {
     expect((layer as any)._getTransform()).toBe(projectedCamera);
     layer.dispose();
   });
+
+  test('S3MViewer._flushHeldCommits 在持续高负载帧（frameCostMs > 16ms）下触发防饿死兜底', () => {
+    const v = new S3MViewer({ canvas: null, container: null } as never);
+    let flushed = 0;
+    const tileset = {
+      heldCommits: 2,
+      flushHeldCommits: () => {
+        flushed++;
+        return 1;
+      },
+      dispose: () => {},
+    };
+    (v as any)._datasetManager.datasets.set('d', {
+      id: 'd',
+      root: new THREE.Group(),
+      options: {},
+      visible: true,
+      error: null,
+      tileset,
+    });
+    const internals = v as any;
+    internals._onRequestRepaint = () => {};
+    internals._frameCostMs = 45;
+    internals._lastMovingAt = performance.now() - 200;
+
+    // 首次遇到高负载帧：记下 _lastFlushAt 并暂缓
+    internals._flushHeldCommits();
+    expect(flushed).toBe(0);
+
+    // 模拟已超过 100ms 未放闸：即使 frameCostMs 仍 > 16ms，也必须强制放行 1 块，绝不永久饿死
+    internals._commits._lastFlushAt = performance.now() - 120;
+    internals._flushHeldCommits();
+    expect(flushed).toBe(1);
+    v.dispose();
+  });
+
+  test('S3MLayer._getTransform 在宿主字段未知/缺失时只告警一次，不静默失败', () => {
+    const layer = new S3MLayer({ id: 'test-warn-once' });
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+    try {
+      (layer as any)._map = { _camera: { futureRenamedCamera: {} } };
+      expect((layer as any)._getTransform()).toBeUndefined();
+      expect((layer as any)._getTransform()).toBeUndefined();
+      expect(warns).toBe(1);
+    } finally {
+      console.warn = origWarn;
+      layer.dispose();
+    }
+  });
 });

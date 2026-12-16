@@ -2,7 +2,13 @@ import { describe, expect, it } from 'bun:test';
 import * as THREE from 'three';
 import { S3MTileset, s3m1ChildUrl } from '../../packages/s3m-three/src/tileset/S3MTileset.js';
 import { TileBudget } from '../../packages/s3m-three/src/tileset/TileBudget.js';
-import { TileVisibility } from '../../packages/s3m-three/src/tileset/TileVisibility.js';
+import {
+  TileVisibility,
+  computeLodMetric,
+  computeLodThreshold,
+  getNodeChildUrls,
+  isLodTooFar,
+} from '../../packages/s3m-three/src/tileset/TileVisibility.js';
 import { BlockAtlas } from '../../packages/s3m-three/src/tileset/BlockAtlas.js';
 import { resolveAnchor } from '../../packages/s3m-three/src/tileset/config.js';
 import {
@@ -555,6 +561,247 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
     expect(parent.needRefine).toBe(false);
     expect((ts as any)._queue.length).toBe(0);
     expect(ctrl.signal.aborted).toBe(true);
+    ts.dispose();
+  });
+
+  it('INV-T7.3: rangeMode 0/1/2 single-source LOD helpers keep refine & far-reclaim symmetric and warn once on unknown mode', () => {
+    const screenFactor = 800 / Math.tan(Math.PI / 8);
+    const scale = 2.0;
+    const slack = 0.8;
+
+    // rangeMode = 0 (Distance_From_EyePoint)
+    const n0 = makeNode('http://localhost/m0.s3mb', { rangeMode: 0, rangeValue: 200, sphere: { center: { x: 0, y: 0, z: 0 }, radius: 50 } });
+    expect(computeLodMetric(0, 50, 200, 150, screenFactor)).toBe(150);
+    expect(computeLodThreshold(0, 200, scale)).toBe(400);
+    expect(isLodTooFar(n0, 300, screenFactor, scale, slack)).toBe(false); // 300 <= 400 / 0.8 (500)
+    expect(isLodTooFar(n0, 600, screenFactor, scale, slack)).toBe(true);  // 600 > 500
+
+    // rangeMode = 1 (Pixel_Size_On_Screen)
+    const n1 = makeNode('http://localhost/m1.s3mb', { rangeMode: 1, rangeValue: 100, sphere: { center: { x: 0, y: 0, z: 0 }, radius: 50 } });
+    const m1Close = computeLodMetric(1, 50, 100, 200, screenFactor);
+    expect(m1Close).toBeCloseTo(screenFactor * (50 / 200), 6);
+    expect(computeLodThreshold(1, 100, scale)).toBe(200);
+    expect(isLodTooFar(n1, 200, screenFactor, scale, slack)).toBe(false);
+    expect(isLodTooFar(n1, 5000, screenFactor, scale, slack)).toBe(true);
+
+    // rangeMode = 2 (GeometricError SSE)
+    const n2 = makeNode('http://localhost/m2.s3mb', { rangeMode: 2, rangeValue: 10, sphere: { center: { x: 0, y: 0, z: 0 }, radius: 100 } });
+    expect(computeLodMetric(2, 100, 10, 400, screenFactor)).toBeCloseTo(screenFactor * 0.5 * (10 / 400), 6);
+    expect(computeLodThreshold(2, 10, scale)).toBe(12); // 6 * scale
+    expect(isLodTooFar(n2, 400, screenFactor, scale, slack)).toBe(false);
+    expect(isLodTooFar(n2, 4000, screenFactor, scale, slack)).toBe(true);
+
+    // Unknown rangeMode warns once and falls back to mode 1
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+    try {
+      const mUnknown1 = computeLodMetric(99, 50, 100, 200, screenFactor);
+      const mUnknown2 = computeLodMetric(99, 50, 100, 200, screenFactor);
+      expect(mUnknown1).toBeCloseTo(m1Close, 6);
+      expect(mUnknown2).toBeCloseTo(m1Close, 6);
+      expect(warns).toBe(1);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('INV-T8.1: seeded random camera + tight-budget fuzz trajectory preserves root conservation, topology, stale-queue hygiene, and pan-back convergence', () => {
+    const ts = new S3MTileset({
+      configUrl: 'http://localhost/cfg.scp',
+      maxTiles: 6,
+      lazyRoots: true,
+      lodTransition: 'incremental',
+      lodRangeScale: 2.0,
+    });
+
+    // Build a 3-root × 2-child × 2-grandchild catalog (21 tiles total) across X = -400, 0, +400
+    interface TileSpec {
+      url: string;
+      parentUrl?: string;
+      rootUrl: string;
+      children: string[];
+      center: { x: number; y: number; z: number };
+      radius: number;
+      rangeValue: number;
+    }
+    const catalog = new Map<string, TileSpec>();
+    const rootCenters = [-400, 0, 400];
+    for (let r = 0; r < rootCenters.length; r++) {
+      const rx = rootCenters[r]!;
+      const rUrl = `http://localhost/R${r}.s3mb`;
+      const cUrls = [`http://localhost/R${r}_C0.s3mb`, `http://localhost/R${r}_C1.s3mb`];
+      catalog.set(rUrl, {
+        url: rUrl,
+        rootUrl: rUrl,
+        children: cUrls,
+        center: { x: rx, y: 0, z: 0 },
+        radius: 160,
+        rangeValue: 180,
+      });
+      for (let c = 0; c < 2; c++) {
+        const cx = rx + (c === 0 ? -70 : 70);
+        const cUrl = cUrls[c]!;
+        const gUrls = [`http://localhost/R${r}_C${c}_G0.s3mb`, `http://localhost/R${r}_C${c}_G1.s3mb`];
+        catalog.set(cUrl, {
+          url: cUrl,
+          parentUrl: rUrl,
+          rootUrl: rUrl,
+          children: gUrls,
+          center: { x: cx, y: 0, z: 0 },
+          radius: 75,
+          rangeValue: 260,
+        });
+        for (let g = 0; g < 2; g++) {
+          const gx = cx + (g === 0 ? -30 : 30);
+          const gUrl = gUrls[g]!;
+          catalog.set(gUrl, {
+            url: gUrl,
+            parentUrl: cUrl,
+            rootUrl: rUrl,
+            children: [],
+            center: { x: gx, y: 0, z: 0 },
+            radius: 35,
+            rangeValue: 999999,
+          });
+        }
+      }
+    }
+
+    // Register roots with initial volume map
+    for (let r = 0; r < rootCenters.length; r++) {
+      const spec = catalog.get(`http://localhost/R${r}.s3mb`)!;
+      (ts as any)._rootUrlSet.add(spec.url);
+      ts.rootUrls.push(spec.url);
+      (ts as any)._rootVolumeMap.set(spec.url, {
+        url: spec.url,
+        center: { ...spec.center },
+        radius: spec.radius,
+        rangeValue: spec.radius,
+      });
+      (ts as any)._rootCandidates.push({
+        url: spec.url,
+        center: { ...spec.center },
+        radius: spec.radius,
+        rangeValue: spec.radius,
+      });
+    }
+
+    // Intercept _load to simulate synchronous/deferred tile landings without network
+    const inFlight: string[] = [];
+    (ts as any)._load = async (url: string) => {
+      if (!inFlight.includes(url)) inFlight.push(url);
+    };
+
+    const landTile = (url: string) => {
+      if (ts.nodes.has(url)) return;
+      const spec = catalog.get(url);
+      if (!spec) return;
+      const node = makeNode(url, {
+        parentUrl: spec.parentUrl,
+        childUrls: [...spec.children],
+        declaredChildUrls: [...spec.children],
+        sphere: { center: { ...spec.center }, radius: spec.radius },
+        rangeValue: spec.rangeValue,
+        rangeMode: 1,
+      });
+      ts.nodes.set(url, node);
+      if (spec.parentUrl) {
+        (ts as any)._parentOf.set(url, spec.parentUrl);
+      }
+      (ts as any)._rootOf.set(url, spec.rootUrl);
+      ts.pending.delete(url);
+    };
+
+    const assertTilesetInvariants = (step: number) => {
+      const rootSet = (ts as any)._rootUrlSet as Set<string>;
+      const rootCands = (ts as any)._rootCandidates as Array<{ url: string }>;
+      const queueSet = (ts as any)._queueSet as Set<string>;
+      const parentOf = (ts as any)._parentOf as Map<string, string>;
+
+      // 1. No duplicate candidates in _rootCandidates
+      const candUrls = new Set<string>();
+      for (const c of rootCands) {
+        expect(candUrls.has(c.url), `step ${step}: duplicate root candidate ${c.url}`).toBe(false);
+        candUrls.add(c.url);
+      }
+
+      // 2. Root conservation: every root is either loaded, pending/queued/inFlight, or recyclable in _rootCandidates
+      for (const rUrl of rootSet) {
+        const accounted =
+          ts.nodes.has(rUrl) ||
+          ts.pending.has(rUrl) ||
+          queueSet.has(rUrl) ||
+          inFlight.includes(rUrl) ||
+          candUrls.has(rUrl);
+        expect(accounted, `step ${step}: root ${rUrl} vanished from tileset state`).toBe(true);
+      }
+
+      // 3. Topology integrity: no root with resident descendants is evicted; fan-out <= 16
+      for (const [url, node] of ts.nodes) {
+        expect(getNodeChildUrls(node).length, `step ${step}: fan-out explosion on ${url}`).toBeLessThanOrEqual(16);
+        const spec = catalog.get(url);
+        if (spec && spec.rootUrl !== url) {
+          expect(ts.nodes.has(spec.rootUrl), `step ${step}: root ${spec.rootUrl} evicted while descendant ${url} resident`).toBe(true);
+        }
+      }
+
+      // 4. Stale queue hygiene: no queued non-root child belongs to a resident parent with needRefine === false
+      for (const qUrl of (ts as any)._queue as string[]) {
+        if (rootSet.has(qUrl)) continue;
+        const pUrl = parentOf.get(qUrl);
+        if (!pUrl) continue;
+        const pNode = ts.nodes.get(pUrl);
+        if (pNode) {
+          expect(pNode.needRefine, `step ${step}: stale child ${qUrl} still queued for non-refining parent ${pUrl}`).not.toBe(false);
+        }
+      }
+    };
+
+    // Deterministic LCG PRNG for reproducible fuzzing
+    let seed = 0x5f092a7;
+    const rand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    for (let step = 0; step < 120; step++) {
+      // Randomly move camera across the 3 roots and zoom between close (60m) and far (2500m)
+      const camX = -650 + rand() * 1300;
+      const camZ = 60 + Math.pow(rand(), 2) * 2400;
+      const halfFrustum = 140 + camZ * 0.6;
+      // Dynamically vary budget between tight (4) and relaxed (12)
+      ts.maxTiles = 4 + Math.floor(rand() * 9);
+
+      const isVisible = (center: { x: number; y: number; z: number }, radius: number) =>
+        Math.abs(center.x - camX) <= halfFrustum + radius;
+
+      ts.update([camX, 0, camZ], Math.PI / 3, 800, isVisible, { visibleCull: true, refineCull: true });
+      assertTilesetInvariants(step);
+
+      // Land up to 2 in-flight tiles to simulate staggered async arrivals
+      for (let k = 0; k < 2 && inFlight.length > 0; k++) {
+        const nextUrl = inFlight.shift()!;
+        landTile(nextUrl);
+      }
+    }
+
+    // Pan-back convergence check: relax budget, place camera covering all 3 roots, drain in-flight, verify all 3 roots render with zero permanent holes
+    ts.maxTiles = 30;
+    for (let settle = 0; settle < 12; settle++) {
+      ts.update([0, 0, 1200], Math.PI / 3, 800, () => true, { visibleCull: true, refineCull: true });
+      while (inFlight.length > 0) landTile(inFlight.shift()!);
+      assertTilesetInvariants(120 + settle);
+    }
+
+    for (let r = 0; r < rootCenters.length; r++) {
+      const rUrl = `http://localhost/R${r}.s3mb`;
+      expect(ts.nodes.has(rUrl), `pan-back: root ${rUrl} missing after convergence`).toBe(true);
+      const anyVisibleInSubtree = [...ts.nodes.values()].some(
+        (n) => catalog.get(n.url)?.rootUrl === rUrl && n.group.visible
+      );
+      expect(anyVisibleInSubtree, `pan-back: subtree ${rUrl} has permanent hole`).toBe(true);
+    }
     ts.dispose();
   });
 });

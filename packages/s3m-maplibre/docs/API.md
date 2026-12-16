@@ -155,6 +155,7 @@ new S3MLayer(options?: S3MLayerOptions)
 | `maxTiles` | `number` | `64` | 每个数据集驻留瓦片上限，超了淘汰最久没用的（不是停止加载） |
 | `maxTriangles` | `number` | `Infinity` | 每个数据集驻留三角形总数的软上限（不限制）。`maxTiles` 管不住的场景用来做刹车，见[s3m-three 性能调优](../s3m-three/docs/API.md#移动端--差设备) |
 | `maxMemory` | `number` | `Infinity` | 每个数据集驻留显存/内存字节数的软上限（不限制）。几何+纹理显存超限触发 make-before-break 主动淘汰 |
+| `maxGlobalConcurrent` | `number` | `Infinity` | 跨数据集共享的全局总并发下载上限（不限制）。多服务同屏建议设为 `6~8` 防打满浏览器连接池 |
 | `totalMaxTiles` | `number` | — | 多数据集全局瓦片总预算，在可见数据集间动态均衡分配配额，防止多图层叠合爆显存 |
 | `light` | `LightOptions` | — | 场景光照配置（环境光、主光、方位角、高度角及 headlamp/fixed 模式） |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
@@ -352,6 +353,8 @@ setMaxTriangles(n: number, datasetId?: string): void      // 驻留面数软上�
 readonly maxTriangles: number
 setMaxMemory(bytes: number, datasetId?: string): void         // 驻留显存字节软上限，Infinity = 不限制（默认）
 readonly maxMemory: number
+setMaxGlobalConcurrent(limit: number): void                   // 跨数据集全局总并发上限，Infinity = 不限制（默认）
+readonly maxGlobalConcurrent: number
 setAnisotropyCap(cap: number): void                       // 各向异性上限，Infinity = 取 GPU 最大值（默认）；即时应用到已上传纹理
 readonly anisotropyCap: number
 setColorPipeline(q: 'linear' | 'direct', opts?: { duration?: number; dim?: number }): Promise<void>
@@ -385,6 +388,7 @@ readonly animation: S3MViewer['animator']                 // 动画调度器，�
 readonly overlay: S3MViewer['overlay']                    // 三维覆盖物容器，见[三维覆盖物](#三维覆盖物)
 isIdle(): boolean                                         // 联合判定底图 loaded / 相机静止 与 S3M 内核空闲
 waitForIdle(options?: WaitForIdleOptions): Promise<WaitForIdleResult> // 等瓦片、纹理上传、淡入与底图全就绪（支持 onInteract: 'reset' | 'abort'）
+getDiagnostics(): ViewerDiagnostics                           // 轻量只读运行态排障快照（含各数据集并发、排队、超时、hardCap 拦截、提交闸门积压等）
 dispose(): void
 ```
 

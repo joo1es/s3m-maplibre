@@ -115,6 +115,84 @@ export function getNodeChildUrls(node: TileNode): readonly string[] {
   return list;
 }
 
+const _warnedRangeModes = new Set<number>();
+
+/**
+ * 统一计算 S3M `rangeMode` 的 LOD 度量值（零分配纯函数，供 `TileVisibility` 与 `S3MTileset` 远端回收共用）。
+ *
+ * - `0`（Distance_From_EyePoint）：直接返回相机距离（越小越精细）；
+ * - `1`（Pixel_Size_On_Screen）：投影像素直径 `screenFactor * (radius / dist)`；
+ * - `2`（GeometricError，S3M 3.0 / 3D Tiles）：屏幕空间误差 SSE `screenFactor * 0.5 * (geoErr / dist)`；
+ * - 未知枚举值：一次性告警并回退按 `1` 处理，杜绝静默算错。
+ */
+export function computeLodMetric(
+  rangeMode: number | undefined,
+  radius: number,
+  rawRefineRange: number,
+  dist: number,
+  screenFactor: number
+): number {
+  switch (rangeMode) {
+    case 0:
+      return dist;
+    case 2:
+      return screenFactor * 0.5 * (rawRefineRange / dist);
+    case 1:
+    case undefined:
+      return screenFactor * (radius / dist);
+    default:
+      if (!_warnedRangeModes.has(rangeMode)) {
+        _warnedRangeModes.add(rangeMode);
+        console.warn(`[s3m] 未知的 rangeMode=${rangeMode}，回退按像素尺寸（rangeMode=1）计算 LOD`);
+      }
+      return screenFactor * (radius / dist);
+  }
+}
+
+/** 统一计算 S3M `rangeMode` 对应的 LOD 阈值（与 `computeLodMetric` 同源，杜绝细化与回收漂移） */
+export function computeLodThreshold(rangeMode: number | undefined, rangeValue: number, scale: number): number {
+  switch (rangeMode) {
+    case 2:
+      // GeometricError 模式下标准 SSE 阈值为 16~18px（默认 lodRangeScale=3.0 → 6*3=18px）
+      return 6 * scale;
+    case 0:
+    case 1:
+    case undefined:
+    default:
+      return rangeValue * scale;
+  }
+}
+
+/**
+ * 统一判定非根子瓦是否已超出远端回收阈值（供 `S3MTileset._reclaimFarSubtiles` 复用，
+ * 保证与 `TileVisibility.update` 的 `rangeMode` 0/1/2 口径严格对称）。
+ */
+export function isLodTooFar(
+  node: Pick<TileNode, 'rangeMode' | 'rangeValue' | 'childRangeValue' | 'sphere'>,
+  dist: number,
+  screenFactor: number,
+  scale: number,
+  reclaimSlack: number
+): boolean {
+  if (!node.sphere) return false;
+  const rawRefineRange =
+    typeof node.childRangeValue === 'number' && node.childRangeValue > 0
+      ? node.childRangeValue
+      : node.rangeValue;
+  const metric = computeLodMetric(node.rangeMode, node.sphere.radius, rawRefineRange, dist, screenFactor);
+  const threshold = computeLodThreshold(node.rangeMode, node.rangeValue, scale);
+  switch (node.rangeMode) {
+    case 0:
+      return metric > threshold / reclaimSlack;
+    case 2:
+      return rawRefineRange > 0 && metric <= threshold * reclaimSlack;
+    case 1:
+    case undefined:
+    default:
+      return metric <= threshold * reclaimSlack;
+  }
+}
+
 /** `TileVisibility` 需要的宿主状态 */
 export interface TileVisibilityHost {
   /** 已落地的瓦片 */
@@ -309,27 +387,16 @@ export class TileVisibility {
       const dist = Number.isFinite(rawDist) && rawDist > 0 ? rawDist : Number.MAX_VALUE;
       node.distance = dist;
 
-      let metric: number;
       const byDistance = node.rangeMode === 0;
-      const byGeometricError = node.rangeMode === 2;
       const rawRefineRange =
         typeof node.childRangeValue === 'number' && node.childRangeValue > 0
           ? node.childRangeValue
           : node.rangeValue;
-      if (byDistance) {
-        metric = dist; // Distance_From_EyePoint：距离越小越该细化
-      } else if (byGeometricError) {
-        // GeometricError（S3M 3.0 / 3D Tiles 口径）：rangeValue 是以米为单位的几何误差，
-        // 投影到屏幕空间误差 SSE = (screenHeight / (2 * tan(fov/2))) * (geometricError / dist)
-        metric = screenFactor * 0.5 * (rawRefineRange / dist);
-      } else {
-        metric = screenFactor * (node.sphere.radius / dist);
-      }
+      const metric = computeLodMetric(node.rangeMode, node.sphere.radius, rawRefineRange, dist, screenFactor);
 
       // 在有效范围内（留一倍余量）的算「正在用」，淘汰时按这个帧号排优先级
-      // GeometricError 模式下标准 SSE 阈值为 16~18px（默认 lodRangeScale=3.0 → 6*3=18px）
-      const threshold = byGeometricError ? 6 * scale : node.rangeValue * scale;
-      const refineThreshold = byGeometricError ? 6 * scale : rawRefineRange * scale;
+      const threshold = computeLodThreshold(node.rangeMode, node.rangeValue, scale);
+      const refineThreshold = computeLodThreshold(node.rangeMode, rawRefineRange, scale);
       const inRange = byDistance ? dist < threshold * 2 : metric > threshold * 0.5;
       if (inRange) node.lastSeen = curFrame;
 

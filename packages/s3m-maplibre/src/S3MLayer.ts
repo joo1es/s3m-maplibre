@@ -99,15 +99,15 @@ const VIEWER_METHODS = [
   'setGroundMode', 'setGroundOpacity', 'setExcavationBounds', 'setGroundOcclude',
   'getAllMeshes', 'flushOverrides', '_applyOverridesToMesh',
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
-  'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setAnisotropyCap', 'setMaxTextureSize',
+  'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setMaxGlobalConcurrent', 'setAnisotropyCap', 'setMaxTextureSize',
   'setCalmWhileInteracting',
-  'getBounds',
+  'getBounds', 'getDiagnostics',
 ] as const;
 
 const VIEWER_READONLY_PROPS = [
   'lodTransition', 'materialQuality', 'colorPipeline', 'depthMode', 'motionBlur', 'presenter',
   'overlay', 'clipping', 'groundManager',
-  'lodRangeScale', 'lodPixelRatioCap', 'maxImageCache', 'maxTriangles', 'maxMemory',
+  'lodRangeScale', 'lodPixelRatioCap', 'maxImageCache', 'maxTriangles', 'maxMemory', 'maxGlobalConcurrent',
   'anisotropyCap', 'maxTextureSize',
   'renderer', 'scene', 'camera', 'picker', 'uniforms', 'style',
   'outlineMaterial', 'lineShared', 'edgeMaterial', 'selectionEdgeMaterial',
@@ -171,6 +171,9 @@ export class S3MLayer extends HostRenderer {
 
   /** 地图事件监听器是否已挂载，避免上下文恢复重加图层时重复绑定 */
   private _listenersAttached = false;
+
+  /** 宿主 camera/transform 缺失或结构异常时只告警一次 */
+  private _transformWarned = false;
 
   /**
    * 手势状态：**只看原始输入，用时间窗，不做事件配对**。
@@ -504,8 +507,26 @@ export class S3MLayer extends HostRenderer {
 
   /** 获取宿主地图的 transform（兼容 MapLibre v5、v6.0 `_camera.transform`、v6.20+ `_camera.projectedCamera` 与 Mapbox） */
   private _getTransform(): any {
-    const cam = (this.map as any)?._camera;
-    return cam?.projectedCamera ?? cam?.transform ?? this.map?.transform;
+    const map = this.map as any;
+    const cam = map?._camera;
+    const t = cam?.projectedCamera ?? cam?.transform ?? map?.transform;
+    if (map && !this._transformWarned) {
+      const valid =
+        t != null &&
+        (typeof t.worldSize === 'number' ||
+          typeof t.cameraToCenterDistance === 'number' ||
+          typeof t.fovInRadians === 'number' ||
+          typeof t._fov === 'number' ||
+          typeof t.fov === 'number' ||
+          typeof t.width === 'number');
+      if (!valid) {
+        this._transformWarned = true;
+        console.warn(
+          '[s3m] 未能在宿主地图上读取到有效的 camera/transform（可能为上游 MapLibre/Mapbox 内部字段变更），请检查宿主版本兼容性'
+        );
+      }
+    }
+    return t;
   }
 
   /** 正交不可用只告警一次，不每帧刷屏 */

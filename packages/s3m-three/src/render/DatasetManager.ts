@@ -9,6 +9,7 @@
  */
 import * as THREE from 'three';
 import { S3MTileset, usableGeoBounds } from '../tileset/S3MTileset.js';
+import { GlobalConcurrencyPool } from '../tileset/concurrency.js';
 import type { AnchorOverride } from '../tileset/types.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
 import type { Anchor } from '../core/types.js';
@@ -189,6 +190,8 @@ export class DatasetManager {
   readonly datasets = new Map<string, S3MDatasetEntry>();
   sceneAnchor: SceneAnchorLike | null = null;
   totalMaxTiles: number = 0;
+  /** 跨数据集共享的全局并发调度池（默认 maxConcurrent = Infinity = 不限制） */
+  readonly concurrencyPool = new GlobalConcurrencyPool(Infinity);
   /**
    * 图层级默认光照模型档位（`undefined` = 跟随模块级默认）。
    * 数据集自己指定了 `materialQuality` 就用自己的。
@@ -356,6 +359,7 @@ export class DatasetManager {
       anchorOverride: ds.anchorOverride,
       maxTiles: ds.maxTiles ?? maxTiles,
       maxConcurrent: maxConcurrent,
+      concurrencyPool: this.concurrencyPool,
       maxTriangles: ds.maxTriangles ?? maxTriangles,
       maxMemory: ds.maxMemory ?? maxMemory,
       maxImageCache: ds.maxImageCache ?? maxImageCache,
