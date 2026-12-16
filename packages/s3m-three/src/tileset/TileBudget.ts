@@ -28,6 +28,8 @@ export interface TileBudgetHost {
   readonly stats: Stats;
   /** 子瓦 URL → 父瓦 URL */
   readonly parentOf: Map<string, string>;
+  /** 根瓦片 URL 集合（存在驻留子孙时作为整棵子树的拓扑锚点与粗模回退，不可被淘汰） */
+  readonly rootUrls?: ReadonlySet<string>;
   /** 当前担任回退/互补淡出职责的瓦片 URL（不可被安全淘汰踢出洞） */
   readonly fallbackNodes?: ReadonlySet<string>;
   /** 淘汰回调：调用方负责把场景对象与拾取表清掉 */
@@ -312,6 +314,12 @@ export class TileBudget {
       }
     }
     if (refined !== allowRefined) return false;
+    // 根瓦片在仍有驻留子孙时绝不淘汰：它既是整棵子树的拓扑锚点（持有 childUrls），
+    // 也是局部子瓦因视锥剔除被淘汰后的粗模回退。若提前淘汰根瓦片，后续部分子瓦出视锥
+    // 被淘汰而兄弟子瓦仍驻留时，`_pumpRoots` 会因 activeRoots 拒绝重下根瓦片，导致
+    // 再次移回视锥出现永久缺块。只有等所有子孙都卸载（refined === false）且根瓦片自身
+    // 不可见时，才允许作为普通叶子淘汰并回收到候选池。
+    if (refined && this.host.rootUrls?.has(node.url)) return false;
     if (!allowUncovered && node.group.visible) {
       if (this.host.lodTransition() === 'incremental' || this.host.fallbackNodes?.has(node.url)) {
         return false;

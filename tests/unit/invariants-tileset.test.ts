@@ -63,7 +63,7 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
     expect(nodes.has('P')).toBe(true);
   });
 
-  it('INV-T1.2: lazyRoots must not re-enqueue evicted root while its descendants are still loaded', () => {
+  it('INV-T1.2: trimBudget must not evict refined root while descendants exist, and manual root eviction respects activeRoots', () => {
     const ts = new S3MTileset({ configUrl: 'http://localhost/cfg.scp', maxTiles: 2, lazyRoots: true });
     const root = makeNode('http://localhost/R.s3mb', {
       childUrls: ['http://localhost/C1.s3mb', 'http://localhost/C2.s3mb'],
@@ -94,14 +94,133 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
       return origLoad(url);
     };
 
-    // First update: trimBudget evicts hidden refined root R and recycles it into _rootCandidates
+    // First update: trimBudget must keep refined root R as topology anchor while C1/C2 are resident
     ts.update([0, 0, 5], Math.PI / 3, 800, () => true);
-    expect(ts.nodes.has(root.url)).toBe(false);
+    expect(ts.nodes.has(root.url)).toBe(true);
     expect(ts.nodes.has(c1.url)).toBe(true);
+    expect(ts.nodes.has(c2.url)).toBe(true);
 
-    // Second update: R must NOT be re-enqueued while C1/C2 are still resident
+    // Even if R is manually evicted, _pumpRoots must not re-enqueue R while descendants are still resident
+    (ts as any)._budget.evictTileNode(root);
+    expect(ts.nodes.has(root.url)).toBe(false);
     ts.update([0, 0, 5], Math.PI / 3, 800, () => true);
     expect(enqueuedRoot).toBe(0);
+    ts.dispose();
+  });
+
+  it('INV-T1.2b: frustum-cull + budget eviction of partial children must reload missing children on pan-back (no permanent hole)', () => {
+    const ts = new S3MTileset({
+      configUrl: 'http://localhost/cfg.scp',
+      maxTiles: 2,
+      lazyRoots: true,
+      lodTransition: 'incremental',
+    });
+    const root = makeNode('http://localhost/R.s3mb', {
+      childUrls: ['http://localhost/C1.s3mb', 'http://localhost/C2.s3mb'],
+      declaredChildUrls: ['http://localhost/C1.s3mb', 'http://localhost/C2.s3mb'],
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius: 100 },
+      rangeValue: 1,
+    });
+    const c1 = makeNode('http://localhost/C1.s3mb', {
+      parentUrl: root.url,
+      sphere: { center: { x: -50, y: 0, z: 0 }, radius: 40 },
+      rangeValue: 999999,
+    });
+    const c2 = makeNode('http://localhost/C2.s3mb', {
+      parentUrl: root.url,
+      sphere: { center: { x: 50, y: 0, z: 0 }, radius: 40 },
+      rangeValue: 999999,
+    });
+
+    (ts as any)._rootUrlSet.add(root.url);
+    ts.rootUrls.push(root.url);
+    ts.nodes.set(root.url, root);
+    ts.nodes.set(c1.url, c1);
+    ts.nodes.set(c2.url, c2);
+    (ts as any)._parentOf.set(c1.url, root.url);
+    (ts as any)._parentOf.set(c2.url, root.url);
+    (ts as any)._rootOf.set(c1.url, root.url);
+    (ts as any)._rootOf.set(c2.url, root.url);
+
+    const requested: string[] = [];
+    (ts as any)._load = async (url: string) => {
+      requested.push(url);
+    };
+
+    // Step 1: Both C1 & C2 in view (over maxTiles=2) → R stays as anchor, C1 & C2 visible
+    ts.update([0, 0, 50], Math.PI / 3, 800, () => true, { visibleCull: true, refineCull: true });
+    expect(ts.nodes.has(root.url)).toBe(true);
+    expect(c1.group.visible).toBe(true);
+    expect(c2.group.visible).toBe(true);
+
+    // Step 2: Pan left so C2 is frustum-culled while R and C1 stay in view → trimBudget evicts C2
+    ts.update(
+      [-50, 0, 50],
+      Math.PI / 3,
+      800,
+      (center) => center.x <= 0,
+      { visibleCull: true, refineCull: true }
+    );
+    expect(ts.nodes.has(c2.url)).toBe(false);
+    expect(ts.nodes.has(c1.url)).toBe(true);
+    expect(ts.nodes.has(root.url)).toBe(true);
+
+    // Step 3: Pan back so both C1 & C2 are in view → R provides fallback AND re-enqueues C2!
+    requested.length = 0;
+    ts.update([0, 0, 50], Math.PI / 3, 800, () => true, { visibleCull: true, refineCull: true });
+    expect(root.group.visible).toBe(true);
+    expect(requested).toContain(c2.url);
+
+    // Step 4: Pan away to another root (root2 in view, R and C1 both culled) → C1 evicted first, then R evicted as leaf & recycled
+    ts.pending.clear();
+    (ts as any)._queue.length = 0;
+    (ts as any)._queueSet.clear();
+    const root2 = makeNode('http://localhost/R2.s3mb', {
+      sphere: { center: { x: 5000, y: 0, z: 0 }, radius: 100 },
+      rangeValue: 999999,
+    });
+    (ts as any)._rootUrlSet.add(root2.url);
+    ts.rootUrls.push(root2.url);
+    ts.nodes.set(root2.url, root2);
+    ts.maxTiles = 1;
+    ts.update(
+      [5000, 0, 50],
+      Math.PI / 3,
+      800,
+      (center) => center.x > 1000,
+      { visibleCull: true, refineCull: true }
+    );
+    expect(ts.nodes.has(c1.url)).toBe(false);
+    expect(ts.nodes.has(root.url)).toBe(false);
+    expect(ts.nodes.has(root2.url)).toBe(true);
+    expect((ts as any)._rootCandidates.some((c: { url: string }) => c.url === root.url)).toBe(true);
+
+    // Step 5: Pan back into view → _pumpRoots re-enqueues R cleanly!
+    ts.maxTiles = 10;
+    requested.length = 0;
+    ts.update([0, 0, 50], Math.PI / 3, 800, () => true, { visibleCull: true, refineCull: true });
+    expect(requested).toContain(root.url);
+    ts.dispose();
+  });
+
+  it('INV-T1.2c: _recycleRoot uses cullSphere/fallback volume and deduplicates candidates', () => {
+    const ts = new S3MTileset({ configUrl: 'http://localhost/cfg.scp', lazyRoots: true });
+    const rootUrl = 'http://localhost/R-nos.s3mb';
+    (ts as any)._rootUrlSet.add(rootUrl);
+    (ts as any)._rootVolumeMap.set(rootUrl, {
+      url: rootUrl,
+      center: { x: 10, y: 20, z: 30 },
+      radius: 120,
+      rangeValue: 120,
+    });
+    const rootNoSphere = makeNode(rootUrl, { sphere: null as any, cullSphere: undefined });
+    ts.nodes.set(rootUrl, rootNoSphere);
+
+    (ts as any)._budget.evictTileNode(rootNoSphere);
+    (ts as any)._recycleRoot(rootNoSphere);
+    const cands = (ts as any)._rootCandidates as Array<{ url: string; radius: number }>;
+    expect(cands.filter((c) => c.url === rootUrl)).toHaveLength(1);
+    expect(cands[0]!.radius).toBe(120);
     ts.dispose();
   });
 

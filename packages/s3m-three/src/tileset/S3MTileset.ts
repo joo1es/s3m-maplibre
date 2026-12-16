@@ -15,7 +15,7 @@ import type { Anchor, ParsedTile, Stats, StyleUniforms } from '../core/types.js'
 import type { TileGeometryData } from '../core/TileGeometry.js';
 import { BlockAtlas } from './BlockAtlas.js';
 import { TileBudget, estimateObjectGeometryBytes } from './TileBudget.js';
-import { TileVisibility, normalizeRenderOrder, unionPageLodSpheres } from './TileVisibility.js';
+import { TileVisibility, getNodeChildUrls, normalizeRenderOrder, unionPageLodSpheres } from './TileVisibility.js';
 import type { TileVisibilityOptions } from './TileVisibility.js';
 import { TileSource } from './TileSource.js';
 import { LoadSlicer } from './slicing.js';
@@ -478,6 +478,8 @@ export class S3MTileset {
   private _rootCandidates: RootCandidate[] = [];
   /** rootUrls 的集合：被预算淘汰的瓦片如果是根，要放回候选池 */
   private readonly _rootUrlSet = new Set<string>();
+  /** 根瓦片初始包围体快照：用于 _recycleRoot 在 node.sphere 缺失时兜底，避免根瓦片永久丢失 */
+  private readonly _rootVolumeMap = new Map<string, RootCandidate>();
   /** 懒根开关（默认开），构造期快照 */
   private readonly _lazyRoots: boolean;
   private readonly _nonBlockingInit: boolean;
@@ -725,6 +727,7 @@ export class S3MTileset {
       textureCache: this.textureCache,
       stats: this.stats,
       parentOf: this._parentOf,
+      rootUrls: this._rootUrlSet,
       fallbackNodes: this.fallbackNodes,
       onTileRemoved: (node) => {
         // 淘汰还在提交闸门里排队的节点时同步摘除，避免死节点连同 DataTexture 缓冲滞留在 _heldCommits
@@ -826,6 +829,7 @@ export class S3MTileset {
 
     this.rootUrls.length = 0;
     this._rootUrlSet.clear();
+    this._rootVolumeMap.clear();
     this._rootCandidates.length = 0;
     /** 有包围盒的根瓦片，能预判；没有的只能无条件加载 */
     const judged: RootCandidate[] = [];
@@ -837,7 +841,9 @@ export class S3MTileset {
       this._rootUrlSet.add(u);
       const vol = rootVolumeOf(r);
       if (vol) {
-        judged.push({ url: u, center: vol.center, radius: vol.radius, rangeValue: vol.radius });
+        const cand: RootCandidate = { url: u, center: vol.center, radius: vol.radius, rangeValue: vol.radius };
+        judged.push(cand);
+        this._rootVolumeMap.set(u, cand);
       }
     }
 
@@ -995,14 +1001,28 @@ export class S3MTileset {
    * **不经过** `_evictTileNode`。
    */
   private _recycleRoot(victim: TileNode): void {
-    if (!this._lazyRoots || !victim.sphere || !this._rootUrlSet.has(victim.url)) return;
-    const c = victim.sphere.center;
-    this._rootCandidates.push({
-      url: victim.url,
-      center: { x: c.x, y: c.y, z: c.z },
-      radius: victim.sphere.radius,
-      rangeValue: victim.sphere.radius,
-    });
+    if (!this._rootUrlSet.has(victim.url)) return;
+    if (this._rootCandidates.some((c) => c.url === victim.url)) return;
+    const sphere = victim.cullSphere ?? victim.sphere;
+    if (sphere && Number.isFinite(sphere.radius) && sphere.radius > 0) {
+      const c = sphere.center;
+      this._rootCandidates.push({
+        url: victim.url,
+        center: { x: c.x, y: c.y, z: c.z },
+        radius: sphere.radius,
+        rangeValue: sphere.radius,
+      });
+      return;
+    }
+    const fallback = this._rootVolumeMap.get(victim.url);
+    if (fallback) {
+      this._rootCandidates.push({
+        url: fallback.url,
+        center: { ...fallback.center },
+        radius: fallback.radius,
+        rangeValue: fallback.rangeValue,
+      });
+    }
   }
 
   /** 图集补齐全部委托给 tileset/BlockAtlas.ts；保留同名转发供既有单测调用 */
@@ -1540,7 +1560,7 @@ export class S3MTileset {
     //
     // 条件不能只看候选池：池子空了（根都加载完了）之后仍要每帧检查「该不该回收」，
     // 否则拉远之后再也没有人管这些瓦片，材质就永远留在显存里。
-    if (this._lazyRoots && this._rootUrlSet.size) {
+    if (this._rootCandidates.length > 0 && this._rootUrlSet.size) {
       this._pumpRoots(isVisible);
     }
     const changed = this._visibility.update(camEnu, fovRad, screenHeight, isVisible, options);
@@ -1724,13 +1744,26 @@ export class S3MTileset {
     // 整棵远端子树一并回收时直接走 _evictTileNode，完整保留根/祖先的 childUrls，保证再次拉近能正常细化。
     const victimSet = new Set<string>();
     for (let i = 0; i < victims.length; i++) victimSet.add(victims[i]!.url);
+    const touchedParents = new Set<string>();
     for (let i = 0; i < victims.length; i++) {
       const v = victims[i]!;
+      const pUrl = v.parentUrl ?? this._parentOf.get(v.url);
+      if (pUrl && !victimSet.has(pUrl)) touchedParents.add(pUrl);
       const hasSurvivingChild =
         (v.childUrls?.some((u) => u !== v.url && this.nodes.has(u) && !victimSet.has(u)) ?? false) ||
         (!!v.childUrl && v.childUrl !== v.url && this.nodes.has(v.childUrl) && !victimSet.has(v.childUrl));
       if (hasSurvivingChild) this._budget.evictAndRelink(v);
       else this._evictTileNode(v);
+    }
+    for (const pUrl of touchedParents) {
+      const pn = this.nodes.get(pUrl);
+      if (!pn?.declaredChildUrls || pn.declaredChildUrls.length === 0) continue;
+      const curChildren = getNodeChildUrls(pn);
+      const anyLoaded = curChildren.some((u) => u !== pn.url && this.nodes.has(u));
+      if (!anyLoaded) {
+        pn.childUrls = [...pn.declaredChildUrls];
+        pn.childUrl = pn.childUrls[0] ?? null;
+      }
     }
     victims.length = 0;
   }
