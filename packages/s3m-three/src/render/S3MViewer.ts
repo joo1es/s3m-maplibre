@@ -2639,11 +2639,36 @@ export class S3MViewer {
         };
       })();
 
+      const mvpElems = mvp.elements;
+      const screenCenterWeight = (center: { x: number; y: number; z: number }, node?: { group?: THREE.Object3D }): number => {
+        let wx: number;
+        let wy: number;
+        let wz: number;
+        if (node?.group && node.group.parent) {
+          cullTestVec.set(center.x, center.y, center.z).applyMatrix4(node.group.matrixWorld);
+          wx = cullTestVec.x;
+          wy = cullTestVec.y;
+          wz = cullTestVec.z;
+        } else {
+          wx = center.x + entry.offset[0];
+          wy = center.y + entry.offset[1];
+          wz = center.z + entry.offset[2];
+        }
+        const cw = mvpElems[3]! * wx + mvpElems[7]! * wy + mvpElems[11]! * wz + mvpElems[15]!;
+        if (!(cw > 1e-5)) return 0.1;
+        const invW = 1 / cw;
+        const ndcX = (mvpElems[0]! * wx + mvpElems[4]! * wy + mvpElems[8]! * wz + mvpElems[12]!) * invW;
+        const ndcY = (mvpElems[1]! * wx + mvpElems[5]! * wy + mvpElems[9]! * wz + mvpElems[13]!) * invW;
+        const d2 = ndcX * ndcX + ndcY * ndcY;
+        return 1 / (1 + d2 * 3);
+      };
+
       if (
         entry.tileset.update(local, opts.fovRad, lodScreenHeight, isVisible, {
           // cullRefine 只管「要不要为视野外瓦片请求子瓦片」；画不画一律按宿主 MVP 的视锥来
           refineCull: this._cullRefine,
           visibleCull: true,
+          screenCenterWeight,
           // 手势期间不新建请求：拖拽时视野每帧都变，触发的请求最多，而解析 / 建几何 /
           // 传纹理全在主线程，正好和拖拽渲染抢线程 —— 越拖越卡就是这么来的
           pauseRefine: this._commits.calmWhileInteracting && this._commits.interacting,

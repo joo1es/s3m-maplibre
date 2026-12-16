@@ -969,8 +969,11 @@ export class S3MTileset {
     // 失败退避期间不重入队，等 update() 下一轮再来
     const retryAt = this._retryAt.get(url);
     if (retryAt !== undefined && performance.now() < retryAt) return false;
-    // make-before-break：只用硬上限挡住失控的请求量，淘汰留到新瓦落地接管后再做
-    if (this.nodes.size + this.pending.size + this._queue.length >= this._hardCap()) return false;
+    // make-before-break：只用硬上限挡住失控的请求量，淘汰留到新瓦落地接管后再做；
+    // 根瓦片数量极少且代表整片区域的保底覆盖，绝不被 hardCap 拒之门外。
+    if (!this._rootUrlSet.has(url) && this.nodes.size + this.pending.size + this._queue.length >= this._hardCap()) {
+      return false;
+    }
     this._queue.push(url);
     this._queueSet.add(url);
     this._queuePriority.set(url, effPriority);
@@ -1330,10 +1333,18 @@ export class S3MTileset {
     this.pending.add(url);
     this.stats.loading++;
     const tileCtrl = new AbortController();
+    let timedOut = false;
     const onMasterAbort = (): void => tileCtrl.abort();
     if (this._abortController.signal.aborted) tileCtrl.abort();
     else this._abortController.signal.addEventListener('abort', onMasterAbort, { once: true });
     this._tileAborts.set(url, tileCtrl);
+    // 防半开连接/代理静默卡死占满并发槽位：单块瓦片取源超过 15s 自动中止并走退避重试，立即释放 _active
+    const loadTimeout = setTimeout(() => {
+      if (!this._disposed && !tileCtrl.signal.aborted) {
+        timedOut = true;
+        tileCtrl.abort();
+      }
+    }, 15_000);
     try {
       // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
       // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
@@ -1493,8 +1504,9 @@ export class S3MTileset {
 
       this._commitOrHold(node);
     } catch (e) {
-      // 主动取消（dispose 或镜头大幅拉远触发的 AbortController）不算网络故障，不记重试也不报错
-      if (this._disposed || tileCtrl.signal.aborted) return;
+      // 主动取消（dispose 或镜头大幅拉远触发的 AbortController）不算网络故障，不记重试也不报错；
+      // 但超时中止（timedOut）属于瞬态网络卡死，走退避重试并立刻释放并发槽位。
+      if (this._disposed || (tileCtrl.signal.aborted && !timedOut)) return;
       // 格式层面的永久错误（例如 S3M 1.x 容器）重试一万次也不会变好，
       // 直接判失败，免得反复重下一整块瓦片还拖慢首屏
       const permanent = (e as { permanent?: boolean } | null)?.permanent === true;
@@ -1530,6 +1542,7 @@ export class S3MTileset {
         this._onError(e);
       }
     } finally {
+      clearTimeout(loadTimeout);
       this._abortController.signal.removeEventListener('abort', onMasterAbort);
       this._tileAborts.delete(url);
       this.pending.delete(url);
@@ -1564,6 +1577,12 @@ export class S3MTileset {
       this._pumpRoots(isVisible);
     }
     const changed = this._visibility.update(camEnu, fovRad, screenHeight, isVisible, options);
+    // 立即清理父节点本帧已置 needRefine === false（如拉近后被视锥剔除或拉远后退级）的过期排队与在途请求：
+    // 1. 防止 _queue 残留上个视角的远距/视锥外瓦片污染进度条分母（stats.required）；
+    // 2. 立即中止视锥外在途请求，把并发网络槽位立刻让给当前画面中心的新细化请求。
+    if (this._pruneStaleRequests()) {
+      this._onProgress(this.stats);
+    }
     // 清理已过退避期且本帧未被可见性调度重新入队的废弃重试记录，避免 pendingWork 永久 > 0 导致 waitForIdle 挂起
     if (this._retryAt.size > 0) {
       const now = performance.now();
@@ -1609,6 +1628,40 @@ export class S3MTileset {
    *
    * 不做兜底：视锥内全部放行，不存在"一块都没有"的空白场景。
    */
+  /**
+   * 清理父节点已明确 `needRefine === false` 的过期排队与在途子瓦请求。
+   * 典型场景：用户从全景迅速拉近到单栋建筑，原本排队的数百块远景/视锥外瓦片在
+   * `TileVisibility.update()` 后其父节点已置 `needRefine = false`，必须当帧踢出队列并
+   * 中止在途下载，否则它们会继续占据并发槽位并把进度条分母拉得极大。
+   */
+  private _pruneStaleRequests(): boolean {
+    let pruned = false;
+    for (let i = this._queue.length - 1; i >= 0; i--) {
+      const u = this._queue[i]!;
+      if (this._rootUrlSet.has(u)) continue;
+      const pUrl = this._parentOf.get(u);
+      if (!pUrl) continue;
+      const pNode = this.nodes.get(pUrl);
+      if (pNode && pNode.needRefine === false) {
+        this._queue.splice(i, 1);
+        this._queueSet.delete(u);
+        this._queuePriority.delete(u);
+        pruned = true;
+      }
+    }
+    for (const [inUrl, ctrl] of this._tileAborts) {
+      if (this._rootUrlSet.has(inUrl)) continue;
+      const pUrl = this._parentOf.get(inUrl);
+      if (!pUrl) continue;
+      const pNode = this.nodes.get(pUrl);
+      if (pNode && pNode.needRefine === false) {
+        ctrl.abort();
+        pruned = true;
+      }
+    }
+    return pruned;
+  }
+
   private _pumpRoots(isVisible?: TileVisibilityTest): void {
     if (this._rootCandidates.length === 0) return;
     const keep: RootCandidate[] = [];
@@ -1699,10 +1752,16 @@ export class S3MTileset {
         const dz = c.z - camZ;
         dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
       }
+      const geoErr =
+        typeof node.childRangeValue === 'number' && node.childRangeValue > 0
+          ? node.childRangeValue
+          : node.rangeValue;
       const tooFar =
         node.rangeMode === 0
           ? dist > (node.rangeValue * scale) / RECLAIM_SLACK
-          : (k * node.sphere.radius) / dist <= node.rangeValue * scale * RECLAIM_SLACK;
+          : node.rangeMode === 2
+            ? geoErr > 0 && (k * 0.5 * geoErr) / dist <= 6 * scale * RECLAIM_SLACK
+            : (k * node.sphere.radius) / dist <= node.rangeValue * scale * RECLAIM_SLACK;
       if (tooFar) far.add(url);
     }
 
@@ -1780,7 +1839,7 @@ export class S3MTileset {
   private _refreshProgress(): void {
     const ready = this.primaryNodes.size + this.fallbackNodes.size;
     this.stats.ready = ready;
-    this.stats.required = ready + this.pending.size;
+    this.stats.required = ready + this.pending.size + this._queue.length;
   }
 
   getLodTransition(): 'binary' | 'incremental' {

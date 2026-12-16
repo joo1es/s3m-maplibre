@@ -108,10 +108,10 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
     ts.dispose();
   });
 
-  it('INV-T1.2b: frustum-cull + budget eviction of partial children must reload missing children on pan-back (no permanent hole)', () => {
+  it('INV-T1.2b: direct children of refining parent stay protected (no blurry fallback regression), while off-screen grandchildren evict and reload cleanly on pan-back', () => {
     const ts = new S3MTileset({
       configUrl: 'http://localhost/cfg.scp',
-      maxTiles: 2,
+      maxTiles: 4,
       lazyRoots: true,
       lodTransition: 'incremental',
     });
@@ -128,7 +128,14 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
     });
     const c2 = makeNode('http://localhost/C2.s3mb', {
       parentUrl: root.url,
+      childUrls: ['http://localhost/G2.s3mb'],
+      declaredChildUrls: ['http://localhost/G2.s3mb'],
       sphere: { center: { x: 50, y: 0, z: 0 }, radius: 40 },
+      rangeValue: 1,
+    });
+    const g2 = makeNode('http://localhost/G2.s3mb', {
+      parentUrl: c2.url,
+      sphere: { center: { x: 50, y: 0, z: 0 }, radius: 20 },
       rangeValue: 999999,
     });
 
@@ -137,23 +144,29 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
     ts.nodes.set(root.url, root);
     ts.nodes.set(c1.url, c1);
     ts.nodes.set(c2.url, c2);
+    ts.nodes.set(g2.url, g2);
     (ts as any)._parentOf.set(c1.url, root.url);
     (ts as any)._parentOf.set(c2.url, root.url);
+    (ts as any)._parentOf.set(g2.url, c2.url);
     (ts as any)._rootOf.set(c1.url, root.url);
     (ts as any)._rootOf.set(c2.url, root.url);
+    (ts as any)._rootOf.set(g2.url, root.url);
 
     const requested: string[] = [];
     (ts as any)._load = async (url: string) => {
       requested.push(url);
     };
 
-    // Step 1: Both C1 & C2 in view (over maxTiles=2) → R stays as anchor, C1 & C2 visible
+    // Step 1: All in view → R stays as anchor, C1 & G2 visible
     ts.update([0, 0, 50], Math.PI / 3, 800, () => true, { visibleCull: true, refineCull: true });
     expect(ts.nodes.has(root.url)).toBe(true);
     expect(c1.group.visible).toBe(true);
-    expect(c2.group.visible).toBe(true);
+    expect(g2.group.visible).toBe(true);
 
-    // Step 2: Pan left so C2 is frustum-culled while R and C1 stay in view → trimBudget evicts C2
+    // Step 2: Pan left so C2 & G2 are frustum-culled while R and C1 stay in view (budget tightens to 3):
+    // - C2 stays resident (parent R.needRefine === true → R does NOT regress to blurry fallback over C1!)
+    // - G2 IS evicted (parent C2.needRefine === false because C2 is off-screen!)
+    ts.maxTiles = 3;
     ts.update(
       [-50, 0, 50],
       Math.PI / 3,
@@ -161,17 +174,20 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
       (center) => center.x <= 0,
       { visibleCull: true, refineCull: true }
     );
-    expect(ts.nodes.has(c2.url)).toBe(false);
+    expect(ts.nodes.has(g2.url)).toBe(false);
+    expect(ts.nodes.has(c2.url)).toBe(true);
     expect(ts.nodes.has(c1.url)).toBe(true);
     expect(ts.nodes.has(root.url)).toBe(true);
+    expect(root.group.visible).toBe(false);
+    expect(c1.group.visible).toBe(true);
 
-    // Step 3: Pan back so both C1 & C2 are in view → R provides fallback AND re-enqueues C2!
+    // Step 3: Pan back so C2 re-enters view → C2 displays immediately & re-enqueues G2!
     requested.length = 0;
     ts.update([0, 0, 50], Math.PI / 3, 800, () => true, { visibleCull: true, refineCull: true });
-    expect(root.group.visible).toBe(true);
-    expect(requested).toContain(c2.url);
+    expect(c2.group.visible).toBe(true);
+    expect(requested).toContain(g2.url);
 
-    // Step 4: Pan away to another root (root2 in view, R and C1 both culled) → C1 evicted first, then R evicted as leaf & recycled
+    // Step 4: Pan away to another root (root2 in view, R/C1/C2 all culled) → C1/C2 evicted first, then R evicted as leaf & recycled
     ts.pending.clear();
     (ts as any)._queue.length = 0;
     (ts as any)._queueSet.clear();
@@ -191,6 +207,7 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
       { visibleCull: true, refineCull: true }
     );
     expect(ts.nodes.has(c1.url)).toBe(false);
+    expect(ts.nodes.has(c2.url)).toBe(false);
     expect(ts.nodes.has(root.url)).toBe(false);
     expect(ts.nodes.has(root2.url)).toBe(true);
     expect((ts as any)._rootCandidates.some((c: { url: string }) => c.url === root.url)).toBe(true);
@@ -489,5 +506,55 @@ describe('Tileset & Budget implicit invariants (Batch 1)', () => {
 
     const anchor = resolveAnchor({ position: { x: 116, y: 39, z: NaN } });
     expect(anchor).toEqual({ lon: 116, lat: 39, height: 0 });
+  });
+
+  it('INV-T7.1: rangeMode=2 (GeometricError) refines by SSE in pixels rather than radius/dist', () => {
+    const ts = new S3MTileset({ configUrl: 'http://localhost/cfg.scp', lazyRoots: true, lodRangeScale: 2.5 });
+    const node = makeNode('http://localhost/L1.s3mb', {
+      childUrls: ['http://localhost/L2.s3mb'],
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius: 100 },
+      rangeMode: 2,
+      rangeValue: 9, // 9m geometric error
+    });
+    (ts as any)._rootUrlSet.add(node.url);
+    ts.rootUrls.push(node.url);
+    ts.nodes.set(node.url, node);
+
+    // Far (d=3500m, screenHeight=800): SSE ≈ 966 * (9/3500) ≈ 2.48px < 15px (6*2.5) → must NOT refine
+    ts.update([0, 0, 3500], Math.PI / 4, 800);
+    expect(node.needRefine).toBe(false);
+
+    // Close (d=400m, screenHeight=800): SSE ≈ 966 * (9/400) ≈ 21.7px > 15px → MUST refine
+    ts.update([0, 0, 400], Math.PI / 4, 800);
+    expect(node.needRefine).toBe(true);
+    ts.dispose();
+  });
+
+  it('INV-T7.2: update() immediately prunes stale _queue entries and aborts culled in-flight requests', () => {
+    const ts = new S3MTileset({ configUrl: 'http://localhost/cfg.scp', lazyRoots: true, lodRangeScale: 2.5 });
+    const parent = makeNode('http://localhost/P.s3mb', {
+      childUrls: ['http://localhost/C1.s3mb', 'http://localhost/C2.s3mb'],
+      sphere: { center: { x: 0, y: 0, z: 0 }, radius: 50 },
+      rangeMode: 2,
+      rangeValue: 9,
+    });
+    (ts as any)._rootUrlSet.add(parent.url);
+    ts.rootUrls.push(parent.url);
+    ts.nodes.set(parent.url, parent);
+    (ts as any)._parentOf.set('http://localhost/C1.s3mb', parent.url);
+    (ts as any)._parentOf.set('http://localhost/C2.s3mb', parent.url);
+
+    // Seed C1 in _queue and C2 as in-flight AbortController
+    (ts as any)._queue.push('http://localhost/C1.s3mb');
+    (ts as any)._queueSet.add('http://localhost/C1.s3mb');
+    const ctrl = new AbortController();
+    (ts as any)._tileAborts.set('http://localhost/C2.s3mb', ctrl);
+
+    // Camera far away / culled → parent.needRefine becomes false
+    ts.update([0, 0, 4000], Math.PI / 4, 800, () => false);
+    expect(parent.needRefine).toBe(false);
+    expect((ts as any)._queue.length).toBe(0);
+    expect(ctrl.signal.aborted).toBe(true);
+    ts.dispose();
   });
 });

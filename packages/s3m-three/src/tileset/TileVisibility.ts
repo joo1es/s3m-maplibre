@@ -191,6 +191,12 @@ export interface TileVisibilityOptions {
    * 一帧之内全排进队列，接下来几秒主线程全是解析 / 建几何 / 传纹理 —— 体感就是
    * 「刚停下来反而更卡」。按帧限量之后峰值被摊平，代价是补细节慢一点。
    */
+  /**
+   * 可选：画面中心权重回调（返回 `(0, 1]`，屏幕正中 = 1，越靠近边缘/角落越小）。
+   * 倾斜俯视视角下，底部前景边缘瓦片虽然离相机更近，但用户视线集中在画面中心，
+   * 乘上该权重可让瓦片从画面中央向外圈辐射加载，而不是从底边和边角开始。
+   */
+  screenCenterWeight?: (center: { x: number; y: number; z: number }, node?: TileNode) => number;
   maxEnqueuePerFrame?: number;
 }
 
@@ -269,6 +275,7 @@ export class TileVisibility {
     // 单帧入队上限：给「镜头停住时几十块瓦片同时达标」封顶
     const enqueueCap = options?.maxEnqueuePerFrame;
     const maxEnqueue = typeof enqueueCap === 'number' && Number.isFinite(enqueueCap) ? Math.max(0, enqueueCap) : Infinity;
+    const centerWeightFn = options?.screenCenterWeight;
     let enqueuedThisFrame = 0;
 
     // 提纯循环不变量
@@ -304,18 +311,25 @@ export class TileVisibility {
 
       let metric: number;
       const byDistance = node.rangeMode === 0;
+      const byGeometricError = node.rangeMode === 2;
+      const rawRefineRange =
+        typeof node.childRangeValue === 'number' && node.childRangeValue > 0
+          ? node.childRangeValue
+          : node.rangeValue;
       if (byDistance) {
         metric = dist; // Distance_From_EyePoint：距离越小越该细化
+      } else if (byGeometricError) {
+        // GeometricError（S3M 3.0 / 3D Tiles 口径）：rangeValue 是以米为单位的几何误差，
+        // 投影到屏幕空间误差 SSE = (screenHeight / (2 * tan(fov/2))) * (geometricError / dist)
+        metric = screenFactor * 0.5 * (rawRefineRange / dist);
       } else {
         metric = screenFactor * (node.sphere.radius / dist);
       }
 
       // 在有效范围内（留一倍余量）的算「正在用」，淘汰时按这个帧号排优先级
-      const threshold = node.rangeValue * scale;
-      const refineThreshold =
-        (typeof node.childRangeValue === 'number' && node.childRangeValue > 0
-          ? node.childRangeValue
-          : node.rangeValue) * scale;
+      // GeometricError 模式下标准 SSE 阈值为 16~18px（默认 lodRangeScale=3.0 → 6*3=18px）
+      const threshold = byGeometricError ? 6 * scale : node.rangeValue * scale;
+      const refineThreshold = byGeometricError ? 6 * scale : rawRefineRange * scale;
       const inRange = byDistance ? dist < threshold * 2 : metric > threshold * 0.5;
       if (inRange) node.lastSeen = curFrame;
 
@@ -362,12 +376,16 @@ export class TileVisibility {
       }
 
       if (needRefine && !pauseRefine) {
-        // 屏幕空间误差比值作为加载优先级：离相机越近、投影误差超出阈值越多的瓦片越优先出队
-        const priority = splat
+        // 屏幕空间误差比值作为加载优先级：当前正在屏幕上显示的父瓦片严格优先于
+        // 尚未上屏的深层隐身节点（避免深层子瓦抢占队列饿死可见父瓦的兄弟，导致画面长期停在粗模）；
+        // 同级内离相机越近、投影误差超出阈值越多的瓦片越优先出队。
+        const basePriority = splat
           ? (node.sphere.radius > 0 ? (screenFactor * node.sphere.radius) / Math.max(dist, 1e-3) : 1)
           : byDistance
             ? refineThreshold / Math.max(metric, 1e-3)
             : metric / Math.max(refineThreshold, 1e-3);
+        const centerWeight = centerWeightFn && cullSphere ? centerWeightFn(cullSphere.center, node) : 1;
+        const priority = (node.group.visible ? 1e4 : 0) + basePriority * centerWeight;
         for (let i = 0; i < childUrls.length; i++) {
           // 单帧配额用完就收手：剩下的留到下一帧，别一次把队列灌满
           if (enqueuedThisFrame >= maxEnqueue) break;

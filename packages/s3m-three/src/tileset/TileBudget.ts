@@ -320,6 +320,37 @@ export class TileBudget {
     // 再次移回视锥出现永久缺块。只有等所有子孙都卸载（refined === false）且根瓦片自身
     // 不可见时，才允许作为普通叶子淘汰并回收到候选池。
     if (refined && this.host.rootUrls?.has(node.url)) return false;
+    if (!allowUncovered && refined) {
+      // 阻止无限拍平：如果把当前中间父瓦的子瓦合并给其父节点会使父节点子列表膨胀超过 16 个，
+      // 拒绝淘汰该中间父瓦，保持 LOD 四叉树层级完整（防止根瓦片攒出几百个扁平子瓦后任意一块缺失就整片退化）。
+      const pUrl = node.parentUrl ?? this.host.parentOf.get(node.url);
+      if (pUrl) {
+        const pn = this.host.nodes.get(pUrl);
+        if (pn && getNodeChildUrls(pn).length + childUrls.length > 16) return false;
+      }
+      if (node.needRefine === false && !node.group.visible) {
+        // 子树已出视锥（自身不可见、needRefine === false 且直接子瓦均不可见）时，应先自底向上淘汰叶子，
+        // 避免把视锥外深层叶子倒挂到更高层祖先上。
+        let anyChildVisible = false;
+        for (let i = 0; i < childUrls.length; i++) {
+          const c = this.host.nodes.get(childUrls[i]!);
+          if (c && c.group.visible) {
+            anyChildVisible = true;
+            break;
+          }
+        }
+        if (!anyChildVisible) return false;
+      }
+    }
+    // 父节点本帧仍在请求细化（needRefine === true）且保持正常层级扇出（<= 16）时，
+    // 绝不在常规预算下淘汰其直接子瓦：防止父节点粗模重新点亮盖住清晰子瓦或反复重下死循环。
+    if (!allowUncovered && !refined) {
+      const pUrl = node.parentUrl ?? this.host.parentOf.get(node.url);
+      if (pUrl) {
+        const pn = this.host.nodes.get(pUrl);
+        if (pn?.needRefine === true && getNodeChildUrls(pn).length <= 16) return false;
+      }
+    }
     if (!allowUncovered && node.group.visible) {
       if (this.host.lodTransition() === 'incremental' || this.host.fallbackNodes?.has(node.url)) {
         return false;
@@ -377,9 +408,52 @@ export class TileBudget {
     // 消除 K 次全表 O(N) pickVictim 的 O(K×N) 二次开销。
     // 只有遇到会改变父子拓扑的 refined 节点，或接近 hardCap 边界时，才走单步重扫。
     while (isOver() && guard <= iterationCap) {
-      const allowUncovered = this.host.nodes.size + this.host.pending.size > hardCap;
+      const allowUncovered = this.host.nodes.size + this.host.pending.size >= hardCap;
 
-      // 第一优先级：先淘汰所有当前安全的 refined 节点（有已加载子瓦的父瓦）
+      // 第一优先级：优先批量淘汰「不可见叶子」（视锥外/远端最重的叶节点）。
+      // 这样完全不破坏视口内正在使用的 LOD 树父子层级，避免过早淘汰中间父瓦并把
+      // 几十块深层子瓦拍平挂到根瓦片上（拍平后任意一块子瓦未就绪就会令整片根瓦片退回粗模）。
+      const invisibleLeaves: TileNode[] = [];
+      for (const node of this.host.nodes.values()) {
+        if (!node.group.visible && this._canEvict(node, false, allowUncovered)) {
+          invisibleLeaves.push(node);
+        }
+      }
+      if (invisibleLeaves.length > 0) {
+        invisibleLeaves.sort(TileBudget._cmpVictim);
+        let evictedAny = false;
+        for (let i = 0; i < invisibleLeaves.length && isOver() && guard <= iterationCap; i++) {
+          const nowAllowUncovered = this.host.nodes.size + this.host.pending.size >= hardCap;
+          if (nowAllowUncovered !== allowUncovered) break;
+
+          const leaf = invisibleLeaves[i]!;
+          if (!this.host.nodes.has(leaf.url)) continue;
+
+          const pUrl = leaf.parentUrl ?? this.host.parentOf.get(leaf.url);
+          this.evictAndRelink(leaf, onEvicted);
+          removed = true;
+          evictedAny = true;
+          guard++;
+
+          // 若该叶子是父节点最后一个已加载子瓦，父节点从 refined 降级成叶子，需重扫纳入候选
+          if (pUrl && this.host.nodes.has(pUrl)) {
+            const pn = this.host.nodes.get(pUrl)!;
+            const pChildren = getNodeChildUrls(pn);
+            let stillHasChild = false;
+            for (let j = 0; j < pChildren.length; j++) {
+              const cu = pChildren[j]!;
+              if (cu !== pn.url && this.host.nodes.has(cu)) {
+                stillHasChild = true;
+                break;
+              }
+            }
+            if (!stillHasChild) break;
+          }
+        }
+        if (evictedAny) continue;
+      }
+
+      // 第二优先级：无可淘汰的不可见叶子时，再淘汰已由子瓦接手的中间父瓦片
       let didRefined = false;
       const refined = this.pickVictim(true, allowUncovered);
       if (refined) {
@@ -390,7 +464,7 @@ export class TileBudget {
         continue;
       }
 
-      // 第二优先级：收集所有安全叶子候选并按完全相同的比较器排序，连续批量淘汰
+      // 第三优先级（仅 allowUncovered 硬上限兜底）：按优先级淘汰剩余叶子
       const leaves: TileNode[] = [];
       for (const node of this.host.nodes.values()) {
         if (this._canEvict(node, false, allowUncovered)) leaves.push(node);
@@ -402,7 +476,7 @@ export class TileBudget {
       let evictedAny = false;
       for (let i = 0; i < leaves.length && isOver() && guard <= iterationCap; i++) {
         // 如果从 allowUncovered=true 降到了 hardCap 以内，必须重新按 allowUncovered=false 筛选
-        const nowAllowUncovered = this.host.nodes.size + this.host.pending.size > hardCap;
+        const nowAllowUncovered = this.host.nodes.size + this.host.pending.size >= hardCap;
         if (nowAllowUncovered !== allowUncovered) break;
 
         const leaf = leaves[i]!;

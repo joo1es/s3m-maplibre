@@ -502,9 +502,10 @@ export class S3MLayer extends HostRenderer {
     return built.matrix;
   }
 
-  /** 获取宿主地图的 transform（兼容 MapLibre v5/v6 与 Mapbox） */
+  /** 获取宿主地图的 transform（兼容 MapLibre v5、v6.0 `_camera.transform`、v6.20+ `_camera.projectedCamera` 与 Mapbox） */
   private _getTransform(): any {
-    return (this.map as any)?._camera?.transform ?? this.map?.transform;
+    const cam = (this.map as any)?._camera;
+    return cam?.projectedCamera ?? cam?.transform ?? this.map?.transform;
   }
 
   /** 正交不可用只告警一次，不每帧刷屏 */

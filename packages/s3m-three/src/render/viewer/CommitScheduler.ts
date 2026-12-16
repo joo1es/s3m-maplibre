@@ -41,6 +41,7 @@ export class CommitScheduler {
   frameCostMs = 0;
   frameStartedAt = 0;
   lastMovingAt = 0;
+  private _lastFlushAt = 0;
 
   compilePending = false;
   private _lastSeenMeshes = -1;
@@ -137,11 +138,20 @@ export class CommitScheduler {
     }
     if (!pending) return;
 
-    if (now - this.lastMovingAt < 80 || this.frameCostMs > 16) {
+    if (now - this.lastMovingAt < 80) {
+      this.host.requestRepaint();
+      return;
+    }
+    // 防止高负载帧（frameCostMs > 16ms）永久饿死 _heldCommits：
+    // 若距离上次放闸已超过 100ms，强制放行 1 块，保证暂缓队列始终能收敛清空。
+    const starved = this._lastFlushAt > 0 && now - this._lastFlushAt >= 100;
+    if (this.frameCostMs > 16 && !starved) {
+      if (this._lastFlushAt === 0) this._lastFlushAt = now;
       this.host.requestRepaint();
       return;
     }
     let budget = 1;
+    this._lastFlushAt = now;
     for (const entry of this.host.datasets.values()) {
       if (budget <= 0) break;
       const ts = entry.tileset as

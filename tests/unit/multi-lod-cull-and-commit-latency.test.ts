@@ -248,4 +248,19 @@ describe('2. 镜头停止后的手势释放与提交冷却优化', () => {
     (layer as any)._toggleListeners(fakeMap, false);
     layer.dispose();
   });
+
+  test('S3MLayer._getTransform 兼容 MapLibre 6.20 的 _camera.projectedCamera', () => {
+    const layer = new S3MLayer({ id: 'test-ml620' });
+    const projectedCamera = {
+      center: { lng: 121.6, lat: 29.85 },
+      worldSize: 16777216,
+      cameraToCenterDistance: 900,
+      pitch: 50,
+      bearing: 0,
+      fovInRadians: 0.64,
+    };
+    (layer as any)._map = { _camera: { projectedCamera } };
+    expect((layer as any)._getTransform()).toBe(projectedCamera);
+    layer.dispose();
+  });
 });
