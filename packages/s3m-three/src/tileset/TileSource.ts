@@ -20,6 +20,7 @@ import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import type { ParsedTile } from '../core/types.js';
 import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
 import { getSharedS3MWorker, S3MWorkerClient, WorkerDeadError } from '../worker/S3MWorkerClient.js';
+import type { TileCache, TileCacheTier } from '../core/TileCache.js';
 import type { BuildTileFn } from './types.js';
 
 /**
@@ -63,6 +64,8 @@ export interface TileSourceHost {
   useWorker(): boolean;
   /** config 里声明的顶点属性语义，透传给解析器 */
   vertexAttributeDescript(): ParsedTile['vertexAttributeDescript'];
+  /** 可选本地持久化瓦片缓存（默认 null = 不启用） */
+  tileCache?(): TileCache | null;
   /**
    * 经典 `.s3mb` 解析入口，**由宿主回注**而不是直接调 `parseClassicTile`。
    *
@@ -99,7 +102,7 @@ export class TileSource {
    *
    * 不在这里补图集、不在这里建几何 —— 那两步要写宿主状态。
    */
-  async load(url: string, signal?: AbortSignal): Promise<LoadedTileSource> {
+  async load(url: string, signal?: AbortSignal, cacheTier: TileCacheTier = 0): Promise<LoadedTileSource> {
     // URL 里的 `#N` 表示「同一个 .s3mblock 文件里的第 N 个 LOD 组」。
     // 一个块文件打包的是一整棵 LOD 子树（6_01 → 6_0100 → 6_010000 → …），
     // 这些下层瓦片**不是独立文件**，用 `#N` 直接命中已缓存的组，不再发请求。
@@ -118,23 +121,34 @@ export class TileSource {
       };
     }
 
-    const res = await authFetch(
-      baseUrl,
-      this.host.authenticate,
-      'tile',
-      signal ? { signal } : undefined
-    );
-    if (!res.ok) {
-      const message = `HTTP ${res.status} 加载瓦片失败: ${baseUrl}`;
-      // 404 / 410 = 服务器明确说「没有这块」，退避重试不会把它变成 200。
-      // 其余状态码（5xx、429、401 过期刷新后的重试）仍按瞬时故障走退避。
-      throw res.status === 404 || res.status === 410 ? new MissingTileError(message) : new Error(message);
+    const tileCache = this.host.tileCache?.() ?? null;
+    let buffer: ArrayBuffer | null = null;
+    if (tileCache) {
+      buffer = await tileCache.get(baseUrl);
+      if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
     }
-    const ctype = (res.headers.get('content-type') || '').toLowerCase();
-    if (ctype.includes('text/html')) {
-      throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
+
+    if (!buffer) {
+      const res = await authFetch(
+        baseUrl,
+        this.host.authenticate,
+        'tile',
+        signal ? { signal } : undefined
+      );
+      if (!res.ok) {
+        const message = `HTTP ${res.status} 加载瓦片失败: ${baseUrl}`;
+        // 404 / 410 = 服务器明确说「没有这块」，退避重试不会把它变成 200。
+        // 其余状态码（5xx、429、401 过期刷新后的重试）仍按瞬时故障走退避。
+        throw res.status === 404 || res.status === 410 ? new MissingTileError(message) : new Error(message);
+      }
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      if (ctype.includes('text/html')) {
+        throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
+      }
+      buffer = await res.arrayBuffer();
+      // 异步 fire-and-forget 落盘：在下游 Worker transfer/detach 原 buffer 之前拷贝并交出
+      if (tileCache) tileCache.put(baseUrl, buffer, cacheTier);
     }
-    const buffer = await res.arrayBuffer();
     this._freshBuffers.add(buffer);
 
     // S3MBLOCK（TextureSharing / 单文件存储）走专用解析：容器 + 内嵌 v2 瓦片体 + 图集纹理

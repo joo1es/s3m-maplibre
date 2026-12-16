@@ -29,7 +29,10 @@ type OkResponse =
   | { id: number; ok: true; set: S3MBlockGroupSet }
   | { id: number; ok: true; images: Array<AtlasDecodeResult | null> }
   | { id: number; ok: true; order: Float32Array }
-  | { id: number; ok: true; unregistered: true };
+  | { id: number; ok: true; unregistered: true }
+  | { id: number; ok: true; cacheHit: ArrayBuffer | null }
+  | { id: number; ok: true; cacheWrote: boolean }
+  | { id: number; ok: true; cacheCleared: true };
 
 type Response = OkResponse | { id: number; ok: false; message: string; permanent: boolean };
 
@@ -92,6 +95,15 @@ export class S3MWorkerClient {
         this.verified = true;
         waiter.resolve(msg.order);
       } else if ('unregistered' in msg) {
+        this.verified = true;
+        waiter.resolve(true);
+      } else if ('cacheHit' in msg) {
+        this.verified = true;
+        waiter.resolve(msg.cacheHit);
+      } else if ('cacheWrote' in msg) {
+        this.verified = true;
+        waiter.resolve(msg.cacheWrote);
+      } else if ('cacheCleared' in msg) {
         this.verified = true;
         waiter.resolve(true);
       } else {
@@ -214,6 +226,21 @@ export class S3MWorkerClient {
   /** 瓦片卸载时通知 Worker 释放驻留的泼溅中心坐标 */
   unregisterSplats(meshId: number): Promise<boolean> {
     return this._call({ type: 'unregisterSplats', meshId });
+  }
+
+  /** Worker 侧读取 IndexedDB 瓦片缓存（零拷贝传回主线程） */
+  cacheGet(dbName: string, key: string): Promise<ArrayBuffer | null> {
+    return this._call({ type: 'cacheGet', dbName, key });
+  }
+
+  /** Worker 侧异步写入 IndexedDB 瓦片缓存（零拷贝转移 buffer 副本，主线程零阻塞） */
+  cachePut(dbName: string, key: string, buffer: ArrayBuffer, maxBytes: number, tier: 0 | 1 | 2): Promise<boolean> {
+    return this._call({ type: 'cachePut', dbName, key, buffer, maxBytes, tier }, [buffer]);
+  }
+
+  /** Worker 侧清空 IndexedDB 瓦片缓存 */
+  cacheClear(dbName: string): Promise<boolean> {
+    return this._call({ type: 'cacheClear', dbName });
   }
 
   dispose(): void {

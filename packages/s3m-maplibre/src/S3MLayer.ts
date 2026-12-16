@@ -101,7 +101,7 @@ const VIEWER_METHODS = [
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
   'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setMaxGlobalConcurrent', 'setAnisotropyCap', 'setMaxTextureSize',
   'setCalmWhileInteracting',
-  'getBounds', 'getDiagnostics',
+  'getBounds', 'getDiagnostics', 'clearTileCache',
 ] as const;
 
 const VIEWER_READONLY_PROPS = [

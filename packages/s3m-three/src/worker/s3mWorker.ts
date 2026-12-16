@@ -26,6 +26,7 @@ import { splatDepthOrderAxis } from '../core/SplatSort.js';
 import type { ParsedTile, S3MTexture } from '../core/types.js';
 import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
 import { collectTransferables, mergeTransfer } from './transferables.js';
+import { idbCacheClear, idbCacheGet, idbCachePut, type TileCacheTier } from '../core/idbTileStore.js';
 
 type ParseRequest = {
   type: 'parse';
@@ -78,6 +79,26 @@ type UnregisterSplatsRequest = {
   id: number;
   meshId: number;
 };
+type CacheGetRequest = {
+  type: 'cacheGet';
+  id: number;
+  dbName: string;
+  key: string;
+};
+type CachePutRequest = {
+  type: 'cachePut';
+  id: number;
+  dbName: string;
+  key: string;
+  buffer: ArrayBuffer;
+  maxBytes: number;
+  tier: TileCacheTier;
+};
+type CacheClearRequest = {
+  type: 'cacheClear';
+  id: number;
+  dbName: string;
+};
 type Request =
   | ParseRequest
   | BlockRequest
@@ -85,7 +106,10 @@ type Request =
   | AtlasRequest
   | AssembleRequest
   | SortSplatsRequest
-  | UnregisterSplatsRequest;
+  | UnregisterSplatsRequest
+  | CacheGetRequest
+  | CachePutRequest
+  | CacheClearRequest;
 
 type ParseResponse =
   | { id: number; ok: true; tile: ParsedTile; geometry?: TileGeometryData }
@@ -167,6 +191,16 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
     } else if (msg.type === 'unregisterSplats') {
       splatCenters.delete(msg.meshId);
       ctx.postMessage({ id, ok: true, unregistered: true });
+    } else if (msg.type === 'cacheGet') {
+      const hit = await idbCacheGet(msg.dbName, msg.key);
+      if (hit) ctx.postMessage({ id, ok: true, cacheHit: hit }, [hit]);
+      else ctx.postMessage({ id, ok: true, cacheHit: null });
+    } else if (msg.type === 'cachePut') {
+      const wrote = await idbCachePut(msg.dbName, msg.key, msg.buffer, msg.maxBytes, msg.tier);
+      ctx.postMessage({ id, ok: true, cacheWrote: wrote });
+    } else if (msg.type === 'cacheClear') {
+      await idbCacheClear(msg.dbName);
+      ctx.postMessage({ id, ok: true, cacheCleared: true });
     } else if (msg.type === 'atlas') {
       // 逐条解 DXT 图集：解出来的 RGBA 是新分配的缓冲，可以整块 transfer 回主线程
       const images: Array<{ rgba: Uint8Array; topDown: boolean } | null> = [];

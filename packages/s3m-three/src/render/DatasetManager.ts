@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import { S3MTileset, usableGeoBounds } from '../tileset/S3MTileset.js';
 import { GlobalConcurrencyPool } from '../tileset/concurrency.js';
+import type { TileCache, TileCacheOption } from '../core/TileCache.js';
 import type { AnchorOverride } from '../tileset/types.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
 import type { Anchor } from '../core/types.js';
@@ -71,6 +72,8 @@ export interface S3MDatasetOptions {
   maxImageCache?: number;
   /** 该数据集的 .s3mblock 块文件组缓存 LRU 上限（不传则默认 24） */
   maxGroupCache?: number;
+  /** 本数据集专属本地持久化瓦片缓存（不填则继承图层级 `tileCache`） */
+  tileCache?: TileCacheOption;
   lodRangeScale?: number;
   /**
    * 垂直对齐基准（默认 'origin'）：
@@ -192,6 +195,8 @@ export class DatasetManager {
   totalMaxTiles: number = 0;
   /** 跨数据集共享的全局并发调度池（默认 maxConcurrent = Infinity = 不限制） */
   readonly concurrencyPool = new GlobalConcurrencyPool(Infinity);
+  /** 图层级共享的本地持久化瓦片缓存（默认 null = 关闭） */
+  tileCache: TileCache | null = null;
   /**
    * 图层级默认光照模型档位（`undefined` = 跟随模块级默认）。
    * 数据集自己指定了 `materialQuality` 就用自己的。
@@ -360,6 +365,7 @@ export class DatasetManager {
       maxTiles: ds.maxTiles ?? maxTiles,
       maxConcurrent: maxConcurrent,
       concurrencyPool: this.concurrencyPool,
+      tileCache: ds.tileCache ?? this.tileCache ?? undefined,
       maxTriangles: ds.maxTriangles ?? maxTriangles,
       maxMemory: ds.maxMemory ?? maxMemory,
       maxImageCache: ds.maxImageCache ?? maxImageCache,

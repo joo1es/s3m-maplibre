@@ -40,6 +40,7 @@ import { dirOf, resolveUrl } from './url.js';
  * 这一层是纯搬运，不需要宿主参与控制流。
  */
 import { perf } from '../core/perf.js';
+import type { TileCache } from '../core/TileCache.js';
 
 export interface BlockAtlasHost {
   /** 原始图像 / leaf 记录缓存容量上限（`S3MTileset.maxImageCache`，运行时可调） */
@@ -58,6 +59,8 @@ export interface BlockAtlasHost {
   signal?(): AbortSignal | undefined;
   /** 单次 `.texblock` 请求超时（毫秒，默认 15000ms，防代理/弱网半开连接永久锁死 _leafPending） */
   timeoutMs?: number;
+  /** 可选本地持久化瓦片缓存（共享图集以 tier=1 写入，优先级高于深层叶子） */
+  tileCache?(): TileCache | null;
 }
 
 /** `.texblock` 的失败是不是「服务端明确说没有」 */
@@ -449,6 +452,13 @@ export class BlockAtlas {
   private async _fetchTexblockSegments(baseUrl: string, rel: string): Promise<{ url: string; segments: S3MBlockAtlasImage[][] }> {
     const url = resolveUrl(dirOf(baseUrl), rel);
     if (!url) throw new Error('无法拼出 URL');
+    const tileCache = this.host.tileCache?.() ?? null;
+    if (tileCache) {
+      const cached = await tileCache.get(url);
+      if (cached) {
+        return { url, segments: await parseTexblockSegments(cached) };
+      }
+    }
     const masterSig = this.host.signal?.();
     const reqCtrl = new AbortController();
     const onMasterAbort = (): void => reqCtrl.abort();
@@ -472,7 +482,10 @@ export class BlockAtlas {
         err.status = res.status;
         throw err;
       }
-      return { url, segments: await parseTexblockSegments(await res.arrayBuffer()) };
+      const rawBuf = await res.arrayBuffer();
+      // 共享图集复用率远高于单块深层叶子，以 tier=1 异步落盘
+      if (tileCache) tileCache.put(url, rawBuf, 1);
+      return { url, segments: await parseTexblockSegments(rawBuf) };
     } finally {
       clearTimeout(timer);
       masterSig?.removeEventListener('abort', onMasterAbort);

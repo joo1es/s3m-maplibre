@@ -136,6 +136,26 @@ export {
 export type { RotationMatrix9, GPUPathOptions } from './render/FeatureStyleManager.js';
 export { GPUPathManager, SAMPLES_PER_PATH } from './render/GPUPathManager.js';
 export type { GPUPathInfo } from './render/GPUPathManager.js';
+export {
+  IndexedDBTileCache,
+  normalizeCacheKey,
+  resolveTileCache,
+  selectEvictionKeys,
+  DEFAULT_CACHE_DB_NAME,
+  DEFAULT_CACHE_MAX_BYTES,
+  DEFAULT_CACHE_VERSION,
+  DEFAULT_STRIP_QUERY_PARAMS,
+} from './core/TileCache.js';
+export type {
+  EvictionCandidate,
+  IndexedDBTileCacheOptions,
+  TileCache,
+  TileCacheOption,
+  TileCacheStats,
+  TileCacheTier,
+} from './core/TileCache.js';
+export { GlobalConcurrencyPool } from './tileset/concurrency.js';
+export type { ConcurrencyPool } from './tileset/concurrency.js';
 export type {
   DatasetAlignment,
   S3MDatasetOptions,

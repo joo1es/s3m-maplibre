@@ -15,6 +15,7 @@ import type { Anchor, ParsedTile, Stats, StyleUniforms } from '../core/types.js'
 import type { TileGeometryData } from '../core/TileGeometry.js';
 import { BlockAtlas } from './BlockAtlas.js';
 import type { ConcurrencyPool } from './concurrency.js';
+import { resolveTileCache, type TileCache } from '../core/TileCache.js';
 import { TileBudget, estimateObjectGeometryBytes } from './TileBudget.js';
 import { TileVisibility, getNodeChildUrls, isLodTooFar, normalizeRenderOrder, unionPageLodSpheres } from './TileVisibility.js';
 import type { TileVisibilityOptions } from './TileVisibility.js';
@@ -626,6 +627,8 @@ export class S3MTileset {
   private _active = 0;
   /** 可选跨数据集全局共享并发池（由 DatasetManager 注入，默认 null = 独立并发） */
   private readonly _globalPool: ConcurrencyPool | null;
+  /** 可选本地持久化瓦片缓存（默认 null = 关闭） */
+  private readonly _tileCache: TileCache | null;
   private readonly _onGlobalSlotFree = (): void => {
     if (!this._disposed) this._pump();
   };
@@ -697,6 +700,7 @@ export class S3MTileset {
     // 并发与总量限制：iServer 公开服务上别把人家打爆
     this.maxConcurrent = options.maxConcurrent ?? 4;
     this._globalPool = options.concurrencyPool ?? null;
+    this._tileCache = resolveTileCache(options.tileCache);
     // 根瓦片按需加载（默认开）。离远了几公里外的整块瓦片在屏幕上不到一个像素，
     // 加载它没有意义 —— 这是 bug 修复，不是新增能力，所以默认就是按需。
     this._lazyRoots = options.lazyRoots !== false;
@@ -738,6 +742,7 @@ export class S3MTileset {
       atlasUpgraded: this.atlasUpgraded,
       atlasUpgradeSkipped: this.atlasUpgradeSkipped,
       signal: () => self._abortController.signal,
+      tileCache: () => self._tileCache,
     });
 
     this._budget = new TileBudget({
@@ -789,6 +794,7 @@ export class S3MTileset {
         groupCacheLimit: () => self._maxGroupCache,
         useWorker: () => self._useWorker,
         vertexAttributeDescript: () => self.config?.vertexAttributeDescript,
+        tileCache: () => self._tileCache,
         classicParser: (buffer) => self._parseClassicTile(buffer),
         blockParser: (buffer) => self._parseBlockGroups(buffer),
       },
@@ -1380,10 +1386,13 @@ export class S3MTileset {
       // 销毁或被远端回收主动中止后必须停手
       if (this._disposed || tileCtrl.signal.aborted) return;
 
-      // 取源与解析全在 tileset/TileSource.ts：`#N` 组引用、块缓存、Worker 降级都在那里
+      // 取源与解析全在 tileset/TileSource.ts：`#N` 组引用、块缓存、Worker 降级都在那里；
+      // Root 根瓦片以最高权重 tier=2 缓存，确保超限淘汰时优先保住首屏粗模轮廓。
+      const cacheTier = this._rootUrlSet.has(url) ? 2 : 0;
       let { tile, geometry: assembled, groupNames, baseUrl, isBlock } = await this._source.load(
         url,
-        tileCtrl.signal
+        tileCtrl.signal,
+        cacheTier
       );
       if (this._disposed || tileCtrl.signal.aborted) return;
       if (isBlock) {

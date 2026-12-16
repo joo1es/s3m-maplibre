@@ -67,6 +67,7 @@ import type {
   ViewerDiagnostics,
 } from './viewer/types.js';
 import { decodeTextureWithWorker, decodeAtlasesWithWorker } from '../worker/S3MWorkerClient.js';
+import { resolveTileCache } from '../core/TileCache.js';
 import {
   STYLE,
   DEFAULT_STYLE,
@@ -509,6 +510,7 @@ export class S3MViewer {
     if (options.maxGlobalConcurrent !== undefined) {
       this.setMaxGlobalConcurrent(options.maxGlobalConcurrent);
     }
+    this._datasetManager.tileCache = resolveTileCache(options.tileCache);
     this.lineShared = this._edges.lineShared;
     this.edgeMaterial = this._edges.edgeMaterial;
     this.selectionEdgeMaterial = this._edges.selectionEdgeMaterial;
@@ -2298,6 +2300,11 @@ export class S3MViewer {
     this.options.maxGlobalConcurrent = this._datasetManager.concurrencyPool.maxConcurrent;
   }
 
+  /** 清空图层级本地持久化瓦片缓存（未启用时安全无操作） */
+  async clearTileCache(): Promise<void> {
+    await this._datasetManager.tileCache?.clear();
+  }
+
   /**
    * 采集当前 Viewer 与各数据集的轻量只读运行态诊断快照（零热路径开销）。
    * 用于线上快速定位缺块、模糊、卡顿、超时、hardCap 拦截或提交闸门积压等根因。
@@ -2334,6 +2341,7 @@ export class S3MViewer {
       maxGlobalConcurrent: this._datasetManager.concurrencyPool.maxConcurrent,
       globalActive: this._datasetManager.concurrencyPool.active,
       datasets,
+      tileCache: this._datasetManager.tileCache?.getStats() ?? null,
     };
   }
 

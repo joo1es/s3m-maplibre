@@ -14,6 +14,7 @@ import type { ParsedTile, Stats, StyleUniforms } from '../core/types.js';
 import type { TextureCreateOptions } from '../render/TextureFactory.js';
 import type { WaterEffect } from './water.js';
 import type { ConcurrencyPool } from './concurrency.js';
+import type { TileCacheOption } from '../core/TileCache.js';
 
 /** 配置文件里的经纬度范围 */
 export interface GeoBounds {
@@ -174,6 +175,8 @@ export interface S3MTilesetOptions {
   maxConcurrent?: number;
   /** 可选：跨数据集共享的全局并发调度池（由 DatasetManager 注入；不传则各数据集独立并发） */
   concurrencyPool?: ConcurrencyPool;
+  /** 可选：本地持久化瓦片缓存（默认关闭；传 true 或配置启用 IndexedDB + Worker 异步落盘 + Root 保护分层 LRU） */
+  tileCache?: TileCacheOption;
   /**
    * 根瓦片是否按相机距离按需加载，**默认开**。
    *

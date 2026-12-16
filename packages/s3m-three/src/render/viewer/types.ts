@@ -15,6 +15,7 @@ import type { UnsupportedPolicy } from '../../core/degradations.js';
 import type { AnchorOverride } from '../../tileset/types.js';
 import type { AttributeQueryOptions } from '../../core/AttributeQuery.js';
 import type { AuthenticateFn } from '../../core/AuthFetch.js';
+import type { TileCacheOption, TileCacheStats } from '../../core/TileCache.js';
 import type { LightingPreset } from '../lightingPreset.js';
 import type { MotionBlurOptions } from '../MotionBlurPass.js';
 import type { S3MStyle } from '../StyleMaterial.js';
@@ -133,6 +134,8 @@ export interface ViewerDiagnostics {
   globalActive: number;
   /** 各数据集运行态诊断明细 */
   datasets: DatasetDiagnostics[];
+  /** 本地持久化瓦片缓存运行态（未启用时为 null） */
+  tileCache: TileCacheStats | null;
 }
 
 export type DepthMode = 'scene' | 'clear' | 'auto';
@@ -197,6 +200,13 @@ export interface S3MViewerOptions {
    * 超出上限时按画面中心优先级跨数据集排队出队。运行时可用 `setMaxGlobalConcurrent()` 调整。
    */
   maxGlobalConcurrent?: number;
+  /**
+   * 可选的本地持久化瓦片缓存（默认关闭，不产生磁盘占用与额外开销）。
+   * 传 `true` 或配置对象开启内置 IndexedDB + Worker 异步落盘缓存（自动剥离动态 token，
+   * Root 根瓦片以最高权重 tier=2 保护、共享图集 tier=1、深层叶子 tier=0 按 LRU 淘汰）；
+   * 也可传入自定义 `TileCache` 实现。状态可通过 `getDiagnostics().tileCache` 实时观测。
+   */
+  tileCache?: TileCacheOption;
   /**
    * 图层级默认的降级处置策略（默认 `'warn'`），数据集可用 `unsupported` 单独覆盖。
    * 见 `S3MTilesetOptions.unsupported`。

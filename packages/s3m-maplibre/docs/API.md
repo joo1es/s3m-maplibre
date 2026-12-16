@@ -156,6 +156,7 @@ new S3MLayer(options?: S3MLayerOptions)
 | `maxTriangles` | `number` | `Infinity` | 每个数据集驻留三角形总数的软上限（不限制）。`maxTiles` 管不住的场景用来做刹车，见[s3m-three 性能调优](../s3m-three/docs/API.md#移动端--差设备) |
 | `maxMemory` | `number` | `Infinity` | 每个数据集驻留显存/内存字节数的软上限（不限制）。几何+纹理显存超限触发 make-before-break 主动淘汰 |
 | `maxGlobalConcurrent` | `number` | `Infinity` | 跨数据集共享的全局总并发下载上限（不限制）。多服务同屏建议设为 `6~8` 防打满浏览器连接池 |
+| `tileCache` | `boolean \| IndexedDBTileCacheOptions \| TileCache` | `undefined` | 本地持久化瓦片缓存（默认关闭）。开启后在 Worker 线程异步落盘 IndexedDB，自动去 token 并按「叶子 → 图集 → Root 根瓦片」分层加权 LRU 淘汰 |
 | `totalMaxTiles` | `number` | — | 多数据集全局瓦片总预算，在可见数据集间动态均衡分配配额，防止多图层叠合爆显存 |
 | `light` | `LightOptions` | — | 场景光照配置（环境光、主光、方位角、高度角及 headlamp/fixed 模式） |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
@@ -388,7 +389,8 @@ readonly animation: S3MViewer['animator']                 // 动画调度器，�
 readonly overlay: S3MViewer['overlay']                    // 三维覆盖物容器，见[三维覆盖物](#三维覆盖物)
 isIdle(): boolean                                         // 联合判定底图 loaded / 相机静止 与 S3M 内核空闲
 waitForIdle(options?: WaitForIdleOptions): Promise<WaitForIdleResult> // 等瓦片、纹理上传、淡入与底图全就绪（支持 onInteract: 'reset' | 'abort'）
-getDiagnostics(): ViewerDiagnostics                           // 轻量只读运行态排障快照（含各数据集并发、排队、超时、hardCap 拦截、提交闸门积压等）
+getDiagnostics(): ViewerDiagnostics                           // 轻量只读运行态排障快照（含各数据集并发、排队、超时、hardCap 拦截、提交闸门积压及本地缓存命中率）
+clearTileCache(): Promise<void>                               // 一键清空本地持久化瓦片缓存
 dispose(): void
 ```
 
