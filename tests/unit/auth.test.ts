@@ -11,8 +11,15 @@
  *   7. AttributeQuery 的自定义 fetchImpl 传输不被绕过，鉴权仍生效。
  */
 import { describe, expect, test, afterEach } from 'bun:test';
-import { authFetch, resolveAuthRequest, type AuthenticateFn } from '../../packages/s3m-three/src/core/AuthFetch';
+import * as THREE from 'three';
+import {
+  authFetch,
+  resolveAuthRequest,
+  type AuthenticateFn,
+  type AuthRequestContext,
+} from '../../packages/s3m-three/src/core/AuthFetch';
 import { S3MTileset } from '../../packages/s3m-three/src/tileset/S3MTileset';
+import { BlockAtlas } from '../../packages/s3m-three/src/tileset/BlockAtlas';
 import { DatasetManager } from '../../packages/s3m-three/src/render/DatasetManager';
 import { AttributeQuery } from '../../packages/s3m-three/src/core/AttributeQuery';
 
@@ -217,5 +224,181 @@ describe('AttributeQuery 鉴权（自定义传输不被绕过）', () => {
     });
     await aq.loadSchema();
     expect(calls[0]!.init).toBeUndefined();
+  });
+});
+
+describe('authenticate 401/403 续期上下文（attempt / lastStatus）', () => {
+  test('10. authFetch 默认传 { attempt: 0 }，显式传入 context 原样透传', async () => {
+    const seen: Array<AuthRequestContext | undefined> = [];
+    const auth: AuthenticateFn = (url, _kind, ctx) => {
+      seen.push(ctx);
+      return url;
+    };
+    const { restore } = installFetchMock(() => new Response('ok', { status: 200 }));
+    try {
+      await authFetch('https://gw/a', auth, 'tile');
+      await authFetch('https://gw/a', auth, 'tile', undefined, fetch, { attempt: 1, lastStatus: 401 });
+      expect(seen).toEqual([{ attempt: 0 }, { attempt: 1, lastStatus: 401 }]);
+    } finally {
+      restore();
+    }
+  });
+
+  test('11. S3MTileset 瓦片 401 失败后重试，authenticate 收到 { attempt: 1, lastStatus: 401 } 并换新 token 成功', async () => {
+    const seen: Array<{ url: string; ctx: AuthRequestContext | undefined }> = [];
+    let token = 'expired';
+    const auth: AuthenticateFn = (url, _kind, ctx) => {
+      seen.push({ url, ctx });
+      if (ctx?.lastStatus === 401) token = 'refreshed';
+      return `${url}?token=${token}`;
+    };
+    const { restore } = installFetchMock((url) => {
+      if (url.includes('token=expired')) return new Response('unauthorized', { status: 401 });
+      return new Response(new Uint8Array([1, 2, 3, 4]).buffer, { status: 200 });
+    });
+
+    try {
+      const ts = new S3MTileset({
+        configUrl: 'https://gw.example.com/data/a.scp',
+        authenticate: auth,
+        maxRetries: 2,
+        useWorker: false,
+        onError: () => {},
+      });
+      (ts as any)._parseClassicTile = async () => ({
+        tile: { groupNode: { pageLods: [] }, meshes: [], textures: {} },
+      });
+      (ts as any)._source._buildTile = () => ({
+        group: new THREE.Group(),
+        stats: { meshes: 0, vertices: 0, triangles: 0, memory: 0 },
+      });
+
+      // 第 1 次尝试：token=expired → 401
+      await (ts as any)._load('https://gw.example.com/data/tile0.s3mb');
+      expect(ts.nodes.size).toBe(0);
+
+      // 第 2 次尝试（模拟退避到期重试）：收到 lastStatus === 401 → 刷新 token → 200 成功
+      await (ts as any)._load('https://gw.example.com/data/tile0.s3mb');
+      expect(ts.nodes.size).toBe(1);
+      expect(seen).toEqual([
+        { url: 'https://gw.example.com/data/tile0.s3mb', ctx: { attempt: 0 } },
+        { url: 'https://gw.example.com/data/tile0.s3mb', ctx: { attempt: 1, lastStatus: 401 } },
+      ]);
+      ts.dispose();
+    } finally {
+      restore();
+    }
+  });
+
+  test('12. BlockAtlas .texblock 401 后重试，authenticate 收到 { attempt: 1, lastStatus: 401 }', async () => {
+    const seen: Array<AuthRequestContext | undefined> = [];
+    let token = 'old';
+    const auth: AuthenticateFn = (url, _kind, ctx) => {
+      seen.push(ctx);
+      if (ctx?.lastStatus === 401) token = 'new';
+      return `${url}?token=${token}`;
+    };
+    const { calls, restore } = installFetchMock((url) => {
+      if (url.includes('token=old')) return new Response('unauthorized', { status: 401 });
+      return new Response(new Uint8Array(4).buffer, { status: 200 });
+    });
+
+    try {
+      const atlas = new BlockAtlas({
+        imageCacheLimit: () => 16,
+        authenticate: auth,
+        externalAtlasCache: new Map(),
+        leafRequestCache: new Map(),
+        atlasUpgraded: new Set(),
+        atlasUpgradeSkipped: new Map(),
+      });
+      await atlas.fetchLeafFile('https://gw.example.com/0.s3mblock', 'leaf_a');
+      expect(atlas.getLeafRecords('leaf_a')).toBeUndefined();
+
+      // 跳过冷却窗口后再次请求：应带着 { attempt: 1, lastStatus: 401 } 刷新成 token=new
+      (atlas as any)._leafCooldown.clear();
+      await atlas.fetchLeafFile('https://gw.example.com/0.s3mblock', 'leaf_a');
+      expect(calls.map((c) => c.url)).toEqual([
+        'https://gw.example.com/leaf_a.texblock?token=old',
+        'https://gw.example.com/leaf_a.texblock?token=new',
+      ]);
+      expect(seen).toEqual([{ attempt: 0 }, { attempt: 1, lastStatus: 401 }]);
+    } finally {
+      restore();
+    }
+  });
+
+  test('13. S3MTileset.init() 配置请求 401 时（有 authenticate）自动带 { attempt: 1, lastStatus: 401 } 重试一次', async () => {
+    const seen: Array<AuthRequestContext | undefined> = [];
+    let token = 'expired';
+    const auth: AuthenticateFn = (url, kind, ctx) => {
+      if (kind === 'config') {
+        seen.push(ctx);
+        if (ctx?.lastStatus === 401) token = 'fresh';
+      }
+      return `${url}?token=${token}`;
+    };
+    const { restore } = installFetchMock((url) => {
+      if (url.includes('.scp') && url.includes('token=expired')) {
+        return new Response('unauthorized', { status: 401 });
+      }
+      if (url.includes('.scp')) {
+        return new Response(JSON.stringify({ rootTiles: [{ url: 't.s3mb' }] }), { status: 200 });
+      }
+      return null;
+    });
+
+    try {
+      const ts = new S3MTileset({
+        configUrl: 'https://gw.example.com/data/a.scp',
+        authenticate: auth,
+        nonBlockingInit: true,
+        onError: () => {},
+      });
+      await ts.init();
+      expect(ts.config).not.toBeNull();
+      expect(seen).toEqual([{ attempt: 0 }, { attempt: 1, lastStatus: 401 }]);
+      ts.dispose();
+    } finally {
+      restore();
+    }
+  });
+
+  test('14. AttributeQuery 遇到 401 时（有 authenticate）带 { attempt: 1, lastStatus: 401 } 重试一次；403 不盲目重试', async () => {
+    const seen401: Array<AuthRequestContext | undefined> = [];
+    let tok = 'expired';
+    const fetch401 = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('token=expired')) return new Response('unauthorized', { status: 401 });
+      return new Response(JSON.stringify({ fieldNames: ['SmID'] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const aq = new AttributeQuery({
+      dataServiceUrl: 'https://gw.example.com/rest/data',
+      datasetName: 'DS:build',
+      fetchImpl: fetch401,
+      authenticate: (url, _kind, ctx) => {
+        seen401.push(ctx);
+        if (ctx?.lastStatus === 401) tok = 'fresh';
+        return `${url}?token=${tok}`;
+      },
+    });
+    const fields = await aq.loadSchema();
+    expect(fields.map((f) => f.name)).toEqual(['SmID']);
+    expect(seen401).toEqual([{ attempt: 0 }, { attempt: 1, lastStatus: 401 }]);
+
+    // 403 不自动原地重试，只发 1 次请求
+    let calls403 = 0;
+    const aq403 = new AttributeQuery({
+      dataServiceUrl: 'https://gw.example.com/rest/data',
+      datasetName: 'DS:build',
+      fetchImpl: (async () => {
+        calls403++;
+        return new Response('forbidden', { status: 403 });
+      }) as unknown as typeof fetch,
+      authenticate: (url) => `${url}?token=ok`,
+    });
+    await expect(aq403.loadSchema()).rejects.toThrow('403');
+    expect(calls403).toBe(1);
   });
 });

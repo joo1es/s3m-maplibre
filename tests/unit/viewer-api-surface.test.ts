@@ -46,6 +46,8 @@ const PUBLIC_METHODS = [
   'isIdle', 'waitForIdle',
   // getDiagnostics / maxGlobalConcurrent / setMaxGlobalConcurrent / clearTileCache：运行态排障快照、全局并发池与本地瓦片缓存（新增能力）
   'clearTileCache', 'getDiagnostics', 'maxGlobalConcurrent', 'setMaxGlobalConcurrent',
+  // tileTimeoutMs / setTileTimeoutMs / evictHidden / trimMemory：单瓦片超时配置与隐藏态显存回收（新增能力）
+  'evictHidden', 'setTileTimeoutMs', 'tileTimeoutMs', 'trimMemory',
   'registerGPUPath', 'removeDataset', 'removeFeatureStyle', 'renderFrame', 'resolveDepthMode', 'restoreContext',
   'rotateFeature', 'rotateFeatureBy', 'sceneAnchor', 'select',   'setAnisotropyCap', 'setAttributeSource', 'setColorPipeline', 'setCullRefine', 'setDatasetAlign', 'setDatasetHeight', 'setDatasetVisible', 'setDatasetRenderOrder', 'setDepthMode', 'setEdges',
   'setClipping', 'setEnvironment', 'setExcavationBounds', 'setFeatureStyle', 'setFeaturesStyle', 'setFilter',

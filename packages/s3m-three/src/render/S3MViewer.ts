@@ -507,8 +507,14 @@ export class S3MViewer {
       authenticate: this._authenticate,
       requestRepaint: repaint,
     });
+    if (options.concurrencyPool) {
+      this._datasetManager.concurrencyPool = options.concurrencyPool;
+    }
     if (options.maxGlobalConcurrent !== undefined) {
       this.setMaxGlobalConcurrent(options.maxGlobalConcurrent);
+    }
+    if (options.tileTimeoutMs !== undefined) {
+      this.setTileTimeoutMs(options.tileTimeoutMs);
     }
     this._datasetManager.tileCache = resolveTileCache(options.tileCache);
     this.lineShared = this._edges.lineShared;
@@ -2300,9 +2306,89 @@ export class S3MViewer {
     this.options.maxGlobalConcurrent = this._datasetManager.concurrencyPool.maxConcurrent;
   }
 
+  /** 当前图层级单瓦片/子图集防半开连接超时（毫秒，默认 15000） */
+  get tileTimeoutMs(): number {
+    return this._datasetManager.defaultTileTimeoutMs ?? 15_000;
+  }
+
+  /**
+   * 调整单瓦片/子图集防半开连接超时（毫秒，默认 15000）。
+   * 传 `<= 0` 或非有限值归一为默认 15000；不传 `datasetId` 时同步到未单独覆盖的数据集。
+   */
+  setTileTimeoutMs(ms: number, datasetId?: string): void {
+    const next = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : 15_000;
+    if (!datasetId) {
+      this.options.tileTimeoutMs = next;
+      this._datasetManager.defaultTileTimeoutMs = next;
+      for (const entry of this.datasets.values()) {
+        if (entry.options.tileTimeoutMs !== undefined) continue;
+        entry.tileset?.setTileTimeoutMs(next);
+      }
+      return;
+    }
+    const entry = this.datasets.get(datasetId);
+    if (entry) {
+      entry.options.tileTimeoutMs = next;
+      entry.tileset?.setTileTimeoutMs(next);
+    }
+  }
+
   /** 清空图层级本地持久化瓦片缓存（未启用时安全无操作） */
   async clearTileCache(): Promise<void> {
     await this._datasetManager.tileCache?.clear();
+  }
+
+  /**
+   * 回收全部当前不可见（`visible === false`）数据集的瓦片显存与块/图集缓存。
+   * 适合主地图切换隐藏图层或离屏取景器隐藏后的显存瘦身；再次 `setDatasetVisible(id, true)` 会自动重新拉取。
+   *
+   * - 默认 `keepRoots = false`：彻底释放全部瓦片（含根瓦片）；
+   * - 传 `{ keepRoots: true }`：保留根瓦片轮廓并释放全部精细子瓦片，再次显示秒出粗模。
+   *
+   * @returns 累计回收的瓦片节点数
+   */
+  evictHidden(options?: { keepRoots?: boolean }): number {
+    let evicted = 0;
+    for (const entry of this._datasetManager.datasets.values()) {
+      if (entry.visible || !entry.tileset) continue;
+      evicted += entry.tileset.evictAll(options);
+    }
+    if (evicted > 0) {
+      this.onStats(this.stats);
+      this._requestRepaint();
+    }
+    return evicted;
+  }
+
+  /**
+   * 主动显存/内存瘦身入口：
+   * - 指定 `datasetId`：定向回收该数据集的已加载瓦片与缓存（无论当前是否可见）；
+   * - 不传 `datasetId`：先回收全部隐藏数据集（同 `evictHidden`），若 `includeVisible: true`
+   *   再对可见数据集执行一次安全预算裁剪并清空可重建的 CPU 块/图集缓存（不在画面上开洞）。
+   *
+   * @returns 累计回收的瓦片节点数
+   */
+  trimMemory(options?: { datasetId?: string; includeVisible?: boolean; keepRoots?: boolean }): number {
+    let evicted = 0;
+    if (options?.datasetId) {
+      const entry = this._datasetManager.datasets.get(options.datasetId);
+      if (entry?.tileset) {
+        evicted += entry.tileset.evictAll({ keepRoots: options.keepRoots });
+      }
+    } else {
+      evicted += this.evictHidden({ keepRoots: options?.keepRoots });
+      if (options?.includeVisible) {
+        for (const entry of this._datasetManager.datasets.values()) {
+          if (!entry.visible || !entry.tileset) continue;
+          evicted += entry.tileset._trimCachesAndBudget();
+        }
+      }
+    }
+    if (evicted > 0) {
+      this.onStats(this.stats);
+      this._requestRepaint();
+    }
+    return evicted;
   }
 
   /**

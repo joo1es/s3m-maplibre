@@ -74,9 +74,9 @@ iServer / 本地目录  →  .scp 配置 + .s3mb 瓦片
 | 实例化几何 | ✅ | `instanceMode` 16 / 17 |
 | 正交投影 | ✅ | 可选开关（`projection: 'orthographic'`），默认透视；兼容 MapLibre v5/v6 与 Mapbox 3.x，正交时底图 / 地形 / marker 需 App 退出，见[正交投影](#正交投影) |
 | 可调光照 | ✅ | `setLight()` / `getLight()` 支持动态调整环境光与主平行光的颜色、强度、方位角与高度角，支持 `headlamp`（跟随视角）与 `fixed`（太阳固定世界方位）模式 |
-| 服务鉴权 | ✅ | `authenticate` 钩子：内核发出的全部请求（配置 / 瓦片 / 子图集 / 棱线缓存 / 属性查询）统一改写 URL（加 `?token=`）或附加请求头，支持异步换 token，见[服务鉴权](#服务鉴权authenticate) |
-| 显存与多图层优化 | ✅ | 全局瓦片预算 `totalMaxTiles` 动态分配、纹理引用计数淘汰自动释放 GPU 显存、递归深度释放几何/材质/点云/线框，防止长时间漫游或多图层堆叠爆显存 |
-| 生产级调度与排障诊断 | ✅ | `maxGlobalConcurrent`（跨数据集共享全局并发池，防多图层打满浏览器连接）、`tileCache`（可选 IndexedDB + Worker 异步落盘缓存，Root 根瓦片最高权重保护、自动剥离动态 token）、`getDiagnostics()`（运行态排障快照）与 `clearTileCache()` |
+| 服务鉴权 | ✅ | `authenticate` 钩子：内核发出的全部请求（配置 / 瓦片 / 子图集 / 棱线缓存 / 属性查询）统一改写 URL（加 `?token=`）或附加请求头，支持异步换 token 与 401/403 续期上下文 `{ attempt, lastStatus }`，见[服务鉴权](#服务鉴权authenticate) |
+| 显存与多图层优化 | ✅ | 全局瓦片预算 `totalMaxTiles` 动态分配、纹理引用计数淘汰自动释放 GPU 显存、递归深度释放几何/材质/点云/线框，支持 `evictHidden()` / `trimMemory()` 主动回收隐藏数据集与缓存显存，防止长时间漫游或多图层堆叠爆显存 |
+| 生产级调度与排障诊断 | ✅ | `maxGlobalConcurrent` 与可外部注入的共享 `concurrencyPool`（跨 `S3MLayer` / 数据集共用并发池）、`tileTimeoutMs`（可配单瓦片防半开超时，默认 15s）、`tileCache`（可选双表 IndexedDB + Worker 异步落盘缓存，touch 零写放大、裁剪零反序列化、低配额 `QuotaExceededError` 紧急裁剪、Root 最高权重保护）、`getDiagnostics()` 与 `clearTileCache()` |
 | 瓦片同材质合批 | ✅ | 倾斜摄影大瓦片自动合批，大幅降低 DrawCall |
 | 瓦片级放置（切平面尺度校正） | ✅ | `perTilePlacement`（默认开启）：逐瓦片按自身中心纬度计算墨卡托尺度并自动反解拾取坐标，消除大跨度（跨数十至数百公里）下单一切平面带来的米级至公里级尺度累积误差；支持传 `false` 回退旧版行为 |
 | 全球精确墨卡托烘焙 | ✅ | `bakeMercator`：逐顶点烘焙精确 Web 墨卡托偏移，消除全球大尺度（跨数十至数百公里单瓦片）内部视差游动（呼吸效应）。根半径 > 25 km 自动开启，<= 25 km 保持旧版逐字节一致 |
@@ -588,15 +588,20 @@ S3M 服务挂在带鉴权的网关后面时（要求 URL 带 `?token=`、或请�
 ```js
 const layer = new S3MLayer({
   configUrl: 'https://gw.example.com/data/a.scp',
-  authenticate: (url, kind) => ({
-    url: `${url}${url.includes('?') ? '&' : '?'}token=${getToken()}`,
-    headers: { 'X-Token': getToken() },
-  }),
+  authenticate: async (url, kind, ctx) => {
+    // 401 时触发一次强制刷新（建议业务侧用单飞 Promise 合并并发 401），正常请求直接走内存缓存
+    const token = ctx?.lastStatus === 401 ? await refreshTokenOnce() : getCachedToken();
+    return {
+      url: `${url}${url.includes('?') ? '&' : '?'}token=${token}`,
+      headers: { 'X-Token': token },
+    };
+  },
 });
 ```
 
 - 返回 `string`：只改写 URL（最简形式）；返回 `{ url, headers }`：改 URL 并加请求头；返回 `Promise` 也行（比如先向认证服务换新 token）。
 - `kind` 标明请求类别：`'config'`（配置 scp）| `'tile'`（瓦片）| `'texblock'`（子图集）| `'creases'`（棱线缓存）| `'attributes'`（属性查询），可按类别走不同网关。
+- 第 3 个可选参数 `ctx?: { attempt: number; lastStatus?: number }`：首次请求 `attempt === 0`、`lastStatus === undefined`；瓦片/子图集退避重试以及配置/属性查询遇到 401 自动续期重试时传入 `attempt >= 1` 与上次 HTTP 状态码 `lastStatus`（兼容旧的 2 参签名）。
 - 鉴权只作用于**发到网络上的请求**，不参与瓦片缓存键——token 轮换不会导致同一块瓦片重复加载；失败重试时每次重新过钩子，刷新后的 token 天然带上。
 - 多数据集走不同网关时，给单个数据集传 `authenticate` 覆盖全局：`layer.addDataset({ id, configUrl, authenticate })`；属性查询同理（`attributes.authenticate`）。
 - **不传 = 行为与旧版完全一致**，一个字节都不多发。

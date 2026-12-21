@@ -238,6 +238,12 @@ export interface S3MTilesetOptions {
   onError?: (error: unknown) => void;
   /** 单块瓦片加载失败后的重试次数，默认 2（退避 0.8s / 1.6s） */
   maxRetries?: number;
+  /**
+   * 单块瓦片（含 `.texblock` 子图集）下载防半开连接超时（毫秒），默认 15000。
+   * 局内 HTTP/1.1 代理偶发半开连接时可调小（如 6000~8000）以更快熔断重试并释放并发槽位。
+   * `<= 0` 或非有限值归一为默认 15000（避免无限挂起破坏防半开连接保护）。
+   */
+  tileTimeoutMs?: number;
   /** LOD 切换范围缩放系数（默认 1.0），> 1 更倾向保留粗模，< 1 提前换细模 */
   lodRangeScale?: number;
   /**

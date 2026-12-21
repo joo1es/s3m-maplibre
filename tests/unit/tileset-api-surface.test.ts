@@ -37,6 +37,8 @@ const PUBLIC_METHODS = [
   // 进场景（纹理上传、program 首次编译）不可切分，手势期间先排队、抬手后逐帧放闸；
   // 见 `tile-commit-gate.test.ts` 与 S3MViewer 的 `_flushHeldCommits`。
   'setCommitGate', 'heldCommits', 'flushHeldCommits',
+  // 0.4.x：tileTimeoutMs / setTileTimeoutMs / evictAll（单瓦片防半开超时配置与隐藏态主动显存回收）
+  'evictAll', 'setTileTimeoutMs', 'tileTimeoutMs',
   'shouldBakeMercator', 'spatialRef', 'update', 'waterEffect',
 ].sort();
 

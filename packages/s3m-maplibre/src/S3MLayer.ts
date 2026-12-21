@@ -99,15 +99,15 @@ const VIEWER_METHODS = [
   'setGroundMode', 'setGroundOpacity', 'setExcavationBounds', 'setGroundOcclude',
   'getAllMeshes', 'flushOverrides', '_applyOverridesToMesh',
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
-  'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setMaxGlobalConcurrent', 'setAnisotropyCap', 'setMaxTextureSize',
+  'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setMaxGlobalConcurrent', 'setTileTimeoutMs', 'setAnisotropyCap', 'setMaxTextureSize',
   'setCalmWhileInteracting',
-  'getBounds', 'getDiagnostics', 'clearTileCache',
+  'getBounds', 'getDiagnostics', 'clearTileCache', 'evictHidden', 'trimMemory',
 ] as const;
 
 const VIEWER_READONLY_PROPS = [
   'lodTransition', 'materialQuality', 'colorPipeline', 'depthMode', 'motionBlur', 'presenter',
   'overlay', 'clipping', 'groundManager',
-  'lodRangeScale', 'lodPixelRatioCap', 'maxImageCache', 'maxTriangles', 'maxMemory', 'maxGlobalConcurrent',
+  'lodRangeScale', 'lodPixelRatioCap', 'maxImageCache', 'maxTriangles', 'maxMemory', 'maxGlobalConcurrent', 'tileTimeoutMs',
   'anisotropyCap', 'maxTextureSize',
   'renderer', 'scene', 'camera', 'picker', 'uniforms', 'style',
   'outlineMaterial', 'lineShared', 'edgeMaterial', 'selectionEdgeMaterial',

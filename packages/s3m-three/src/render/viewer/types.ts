@@ -16,6 +16,7 @@ import type { AnchorOverride } from '../../tileset/types.js';
 import type { AttributeQueryOptions } from '../../core/AttributeQuery.js';
 import type { AuthenticateFn } from '../../core/AuthFetch.js';
 import type { TileCacheOption, TileCacheStats } from '../../core/TileCache.js';
+import type { ConcurrencyPool } from '../../tileset/concurrency.js';
 import type { LightingPreset } from '../lightingPreset.js';
 import type { MotionBlurOptions } from '../MotionBlurPass.js';
 import type { S3MStyle } from '../StyleMaterial.js';
@@ -200,6 +201,18 @@ export interface S3MViewerOptions {
    * 超出上限时按画面中心优先级跨数据集排队出队。运行时可用 `setMaxGlobalConcurrent()` 调整。
    */
   maxGlobalConcurrent?: number;
+  /**
+   * 可选：外部注入的跨实例共享并发调度池（如 `new GlobalConcurrencyPool(6)`）。
+   * 主地图与离屏取景/多 `S3MLayer` 传入同一实例即可共用全局并发额度，避免各自建池打满浏览器同域连接上限；
+   * 单实例 `dispose()` 只注销自身等待者，不销毁外部池。未显式传 `maxGlobalConcurrent` 时保留外部池原有上限。
+   */
+  concurrencyPool?: ConcurrencyPool;
+  /**
+   * 单块瓦片（含 `.texblock` 子图集）防半开连接超时（毫秒），默认 15000。
+   * 内网/代理偶发半开连接时可设为 6000~8000 快速熔断重试并释放并发槽位；
+   * `<= 0` 或非有限值归一为默认 15000。运行时可用 `setTileTimeoutMs()` 调整。
+   */
+  tileTimeoutMs?: number;
   /**
    * 可选的本地持久化瓦片缓存（默认关闭，不产生磁盘占用与额外开销）。
    * 传 `true` 或配置对象开启内置 IndexedDB + Worker 异步落盘缓存（自动剥离动态 token，
