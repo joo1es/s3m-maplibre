@@ -150,7 +150,7 @@ export interface WorldCoordinateResult {
   meterInMercatorEast: number;
   /** 北向：1 米 = 多少世界单位 (Web Mercator 南北向尺度 1 / (2π M cosφ)) */
   meterInMercatorNorth: number;
-  /** 竖向（高程）：1 米 = 多少世界单位（当前取东向尺度 meterInMercatorEast，以保持局部长方体水平与竖直比例） */
+  /** 竖向（高程）：1 米 = 多少世界单位（默认与宿主 pixelsPerMeter 同口径，走球面 3857：1 / (2π R cosφ)，R = 6378137） */
   meterInMercatorUp: number;
   /** 兼容旧代码：等同于 meterInMercatorEast。注意：从原先的正球近似更新为更精准的 WGS84 椭球东向尺度 */
   meterInMercator: number;

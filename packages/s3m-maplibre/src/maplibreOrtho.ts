@@ -214,13 +214,14 @@ function unprojectCamera(invViewProj: Matrix4): [number, number, number] {
  * `setProjection()` 会重建 transform，之后需要调用它补上 patch。
  */
 export function enableMapLibreOrtho(
-  map: { transform?: unknown; _camera?: { transform?: unknown } },
+  map: { transform?: unknown; _camera?: { projectedCamera?: unknown; transform?: unknown } },
   options: MapLibreOrthoOptions = {}
 ): { setEnabled: (on: boolean) => void; reinstall: () => void; dispose: () => void } {
   let enabled = options.enabled ?? true;
 
   const getTransform = (): AnyTransform | null => {
-    return ((map as any)._camera?.transform ?? (map as any).transform) as AnyTransform | null;
+    const cam = (map as any)._camera;
+    return (cam?.projectedCamera ?? cam?.transform ?? (map as any).transform) as AnyTransform | null;
   };
 
   /**
