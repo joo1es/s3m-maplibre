@@ -42,8 +42,8 @@ export interface MapLike {
   off(type: string, listener: (e: MapMouseEventLike) => void): unknown;
   getBearing?(): number;
   getFreeCameraOptions?(): { position?: { x: number; y: number; z: number } | null } | null;
-  /** MapLibre v6 将 transform 移到了 _camera.transform */
-  _camera?: { transform?: MapTransformShape };
+  /** MapLibre v6 将 transform 移到了 _camera.transform，v6.20+ 进一步拆出 _camera.projectedCamera */
+  _camera?: { projectedCamera?: MapTransformShape; transform?: MapTransformShape };
   transform?: MapTransformShape;
   style?: { projection?: { worldCoordinateHelper?: unknown } };
   getProjection?(): unknown;
@@ -63,6 +63,7 @@ export interface MapMouseEventLike {
  */
 export function extractWorldCoordinateHelper(map: unknown): WorldCoordinateHelperLike | null {
   const m = map as Partial<MapLike> | null | undefined;
+  const projectedCamera = m?._camera?.projectedCamera;
   const transform = m?._camera?.transform ?? m?.transform;
 
   // `map.getProjection()` 在 style 尚未就绪时（图层 onAdd 早于 style.load）会
@@ -79,6 +80,8 @@ export function extractWorldCoordinateHelper(map: unknown): WorldCoordinateHelpe
   }
 
   const helper = (
+    projectedCamera?.worldCoordinateHelper ??
+    projectedCamera?.projection?.worldCoordinateHelper ??
     transform?.worldCoordinateHelper ??
     transform?.projection?.worldCoordinateHelper ??
     m?.style?.projection?.worldCoordinateHelper ??

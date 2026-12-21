@@ -57,6 +57,34 @@ describe('Issue #53: 宿主兼容性矩阵 (MapLibre v6 & Mapbox)', () => {
       expect(extractWorldCoordinateHelper(map)).toBe(mockHelper as any);
     });
 
+    it('MapLibre v6.20+ 路径：通过 map._camera.projectedCamera 提取', () => {
+      const map = {
+        _camera: {
+          projectedCamera: { worldCoordinateHelper: mockHelper },
+        },
+      };
+      expect(extractWorldCoordinateHelper(map)).toBe(mockHelper as any);
+    });
+
+    it('MapLibre v6.20+ 路径：通过 map._camera.projectedCamera.projection 提取', () => {
+      const map = {
+        _camera: {
+          projectedCamera: { projection: { worldCoordinateHelper: mockHelper } },
+        },
+      };
+      expect(extractWorldCoordinateHelper(map)).toBe(mockHelper as any);
+    });
+
+    it('MapLibre v6.20+ 路径：projectedCamera 无 helper 时继续回落到 _camera.transform', () => {
+      const map = {
+        _camera: {
+          projectedCamera: {},
+          transform: { worldCoordinateHelper: mockHelper },
+        },
+      };
+      expect(extractWorldCoordinateHelper(map)).toBe(mockHelper as any);
+    });
+
     it('MapLibre v6 路径：通过 map.style.projection.worldCoordinateHelper 提取', () => {
       const map = {
         _camera: { transform: {} },
@@ -72,6 +100,7 @@ describe('Issue #53: 宿主兼容性矩阵 (MapLibre v6 & Mapbox)', () => {
       expect(extractWorldCoordinateHelper(null)).toBeNull();
       expect(extractWorldCoordinateHelper({ transform: {} })).toBeNull();
       expect(extractWorldCoordinateHelper({ _camera: { transform: {} } })).toBeNull();
+      expect(extractWorldCoordinateHelper({ _camera: { projectedCamera: {} } })).toBeNull();
     });
   });
 
@@ -432,6 +461,43 @@ describe('Issue #53: 宿主兼容性矩阵 (MapLibre v6 & Mapbox)', () => {
       // dispose 恢复原始函数
       ctl.dispose();
       expect((transform as any).__s3mOrtho).toBeUndefined();
+    });
+
+    it('MapLibre v6.20+ 结构：enableMapLibreOrtho 支持 map._camera.projectedCamera', () => {
+      let calcCount = 0;
+      const projectedCamera: any = {
+        _calcMatrices() {
+          calcCount++;
+        },
+        center: { lng: 116.5, lat: 39.9 },
+        worldSize: WORLD_SIZE,
+        clipSpaceToPixelsMatrix: new Matrix4().elements,
+        nearZ: 0.1,
+        farZ: 1000,
+        _cameraState: {
+          width: W,
+          height: H,
+          cameraToCenterDistance: CAM_DIST,
+          pixelsPerMeter: WORLD_SIZE / 111320,
+        },
+      };
+
+      const map = {
+        _camera: { projectedCamera },
+        triggerRepaint() {},
+      };
+
+      const ctl = enableMapLibreOrtho(map as any);
+      projectedCamera._calcMatrices();
+      expect(calcCount).toBe(1);
+      expect(projectedCamera._viewProjMatrix).toBeDefined();
+
+      ctl.setEnabled(false);
+      projectedCamera._calcMatrices();
+      expect(calcCount).toBe(3);
+
+      ctl.dispose();
+      expect((projectedCamera as any).__s3mOrtho).toBeUndefined();
     });
   });
 
