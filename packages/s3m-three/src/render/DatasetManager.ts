@@ -9,7 +9,7 @@
  */
 import * as THREE from 'three';
 import { S3MTileset, usableGeoBounds } from '../tileset/S3MTileset.js';
-import { GlobalConcurrencyPool } from '../tileset/concurrency.js';
+import { GlobalConcurrencyPool, type ConcurrencyPool } from '../tileset/concurrency.js';
 import type { TileCache, TileCacheOption } from '../core/TileCache.js';
 import type { AnchorOverride } from '../tileset/types.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
@@ -74,6 +74,8 @@ export interface S3MDatasetOptions {
   maxGroupCache?: number;
   /** 本数据集专属本地持久化瓦片缓存（不填则继承图层级 `tileCache`） */
   tileCache?: TileCacheOption;
+  /** 本数据集专属单瓦片/子图集超时（毫秒，不填则继承图层级 `tileTimeoutMs`，默认 15000） */
+  tileTimeoutMs?: number;
   lodRangeScale?: number;
   /**
    * 垂直对齐基准（默认 'origin'）：
@@ -193,10 +195,12 @@ export class DatasetManager {
   readonly datasets = new Map<string, S3MDatasetEntry>();
   sceneAnchor: SceneAnchorLike | null = null;
   totalMaxTiles: number = 0;
-  /** 跨数据集共享的全局并发调度池（默认 maxConcurrent = Infinity = 不限制） */
-  readonly concurrencyPool = new GlobalConcurrencyPool(Infinity);
+  /** 跨数据集共享的全局并发调度池（默认新建 maxConcurrent = Infinity；支持外部注入跨 S3MViewer 共享） */
+  concurrencyPool: ConcurrencyPool = new GlobalConcurrencyPool(Infinity);
   /** 图层级共享的本地持久化瓦片缓存（默认 null = 关闭） */
   tileCache: TileCache | null = null;
+  /** 图层级默认单瓦片/子图集超时（毫秒，undefined = 跟随 S3MTileset 默认 15000） */
+  defaultTileTimeoutMs: number | undefined = undefined;
   /**
    * 图层级默认光照模型档位（`undefined` = 跟随模块级默认）。
    * 数据集自己指定了 `materialQuality` 就用自己的。
@@ -366,6 +370,11 @@ export class DatasetManager {
       maxConcurrent: maxConcurrent,
       concurrencyPool: this.concurrencyPool,
       tileCache: ds.tileCache ?? this.tileCache ?? undefined,
+      ...(ds.tileTimeoutMs !== undefined
+        ? { tileTimeoutMs: ds.tileTimeoutMs }
+        : this.defaultTileTimeoutMs !== undefined
+          ? { tileTimeoutMs: this.defaultTileTimeoutMs }
+          : {}),
       maxTriangles: ds.maxTriangles ?? maxTriangles,
       maxMemory: ds.maxMemory ?? maxMemory,
       maxImageCache: ds.maxImageCache ?? maxImageCache,

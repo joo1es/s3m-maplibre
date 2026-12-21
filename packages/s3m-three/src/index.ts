@@ -31,7 +31,7 @@ export type {
   AttributeField,
   AttributeRow,
 } from './core/AttributeQuery.js';
-export type { AuthRequestKind, AuthResolvedRequest, AuthenticateFn } from './core/AuthFetch.js';
+export type { AuthRequestKind, AuthRequestContext, AuthResolvedRequest, AuthenticateFn } from './core/AuthFetch.js';
 export { resolveAuthRequest, authFetch } from './core/AuthFetch.js';
 
 // —— 公共类型
@@ -140,6 +140,7 @@ export {
   IndexedDBTileCache,
   normalizeCacheKey,
   resolveTileCache,
+  selectEmergencyEvictionKeys,
   selectEvictionKeys,
   DEFAULT_CACHE_DB_NAME,
   DEFAULT_CACHE_MAX_BYTES,

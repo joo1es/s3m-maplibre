@@ -172,7 +172,9 @@ new S3MViewer(options?: S3MViewerOptions)
 | `maxTriangles` | `number` | `Infinity` | 每个数据集**驻留三角形总数**的软上限（不限制）。`maxTiles` 数不了「一块精模几十万面」，这条按实际面数做刹车，走同一套 make-before-break 淘汰，不开洞 |
 | `maxMemory` | `number` | `Infinity` | 每个数据集**驻留显存/内存字节数**的软上限（不限制）。包含几何缓冲精确字节与纹理显存估计，超限走同一套 make-before-break 淘汰，不开洞 |
 | `maxGlobalConcurrent` | `number` | `Infinity` | 跨数据集共享的**全局总并发下载上限**（不限制，各数据集独立用 `maxConcurrent`）。多图层同屏建议设为 `6~8` 防打满浏览器连接池，按画面中心优先级跨图层出队 |
-| `tileCache` | `boolean \| IndexedDBTileCacheOptions \| TileCache` | `undefined` | 本地持久化瓦片缓存（默认关闭）。传 `true` 或配置对象开启内置 IndexedDB + Worker 异步落盘缓存（自动剥离动态 token，按「叶子 0 → 共享图集 1 → Root 根瓦片 2」分层加权 LRU 淘汰，优先保住首屏轮廓） |
+| `concurrencyPool` | `ConcurrencyPool` | 内部新建 | 可选外部注入的跨实例共享并发调度池（如 `new GlobalConcurrencyPool(6)`）。主地图与离屏取景/多 `S3MViewer` 传入同一实例即可共用并发额度；单实例 `dispose()` 不销毁外部池 |
+| `tileTimeoutMs` | `number` | `15000` | 单块瓦片与 `.texblock` 子图集下载防半开连接超时（毫秒）。内网代理卡尾包时可设 `6000~8000` 快速熔断重试；`<= 0` 或非有限值归一为 `15000` |
+| `tileCache` | `boolean \| IndexedDBTileCacheOptions \| TileCache` | `undefined` | 本地持久化瓦片缓存（默认关闭）。传 `true` 或配置对象开启内置双表 IndexedDB（`tiles` + `meta`，touch 零写放大、裁剪零反序列化、遇 `QuotaExceededError` 紧急裁掉最旧 50% 叶子并重试）+ Worker 异步落盘缓存（自动剥离动态 token，按「叶子 0 → 共享图集 1 → Root 根瓦片 2」分层加权 LRU 淘汰） |
 | `totalMaxTiles` | `number` | — | 多数据集全局驻留瓦片总预算；开启后在可见数据集间动态均衡分配，防止叠加爆显存 |
 | `light` | `LightOptions` | — | 场景光照配置，可配环境光与主平行光的颜色、强度、模式与方位角/高度角 |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
@@ -572,8 +574,12 @@ setMaxMemory(bytes: number, datasetId?: string): void  // 显存字节上限，I
 readonly maxMemory: number
 setMaxGlobalConcurrent(limit: number): void            // 跨数据集全局总并发上限，Infinity = 不限制（默认）
 readonly maxGlobalConcurrent: number
+setTileTimeoutMs(ms: number, datasetId?: string): void // 单瓦片/子图集防半开超时（ms），默认 15000
+readonly tileTimeoutMs: number
 getDiagnostics(): ViewerDiagnostics                    // 轻量只读运行态诊断快照（active/queued/heldCommits/timedOut/prunedStale/hardCapBlocked/tileCache）
 clearTileCache(): Promise<void>                        // 一键清空本地持久化瓦片缓存（未启用时无操作）
+evictHidden(options?: { keepRoots?: boolean }): number // 回收全部隐藏数据集的瓦片显存与缓存（keepRoots=true 保留根瓦片轮廓）
+trimMemory(options?: { datasetId?: string; includeVisible?: boolean; keepRoots?: boolean }): number // 主动显存/内存瘦身入口
 setAnisotropyCap(cap: number): void           // Infinity = 取 GPU 最大值（默认）；即时应用到已上传纹理
 readonly anisotropyCap: number
 setMaxTextureSize(n: number): void            // Infinity = 不限制（默认）

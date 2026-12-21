@@ -81,6 +81,9 @@ export class BlockAtlas {
    * 窗口外自然重试。
    */
   private readonly _leafCooldown = new Map<string, number>();
+  /** 各 `.texblock` 请求的重试次数与最近一次 HTTP 状态码（供冷却后重试透传给 authenticate 触发 401/403 续期） */
+  private readonly _leafAttempts = new Map<string, number>();
+  private readonly _leafLastStatus = new Map<string, number>();
   /** 瞬时失败的重试间隔（毫秒） */
   private static readonly LEAF_RETRY_MS = 30_000;
   /**
@@ -473,8 +476,19 @@ export class BlockAtlas {
       if (!reqCtrl.signal.aborted) reqCtrl.abort();
     }, timeoutMs);
 
+    const attempt = this._leafAttempts.get(rel) ?? 0;
+    const lastStatus = this._leafLastStatus.get(rel);
+    const authCtx = lastStatus !== undefined ? { attempt, lastStatus } : { attempt };
+
     try {
-      const res = await authFetch(url, this.host.authenticate, 'texblock', { signal: reqCtrl.signal });
+      const res = await authFetch(
+        url,
+        this.host.authenticate,
+        'texblock',
+        { signal: reqCtrl.signal },
+        undefined,
+        authCtx
+      );
       if (!res.ok) {
         // 带上状态码：404 / 410 是「服务端明确说没有这个文件」，可以判永久；
         // 其余（5xx / 429 / 断网）是瞬时故障，只进冷却窗口，别写永久结论。
@@ -483,9 +497,19 @@ export class BlockAtlas {
         throw err;
       }
       const rawBuf = await res.arrayBuffer();
+      this._leafAttempts.delete(rel);
+      this._leafLastStatus.delete(rel);
       // 共享图集复用率远高于单块深层叶子，以 tier=1 异步落盘
       if (tileCache) tileCache.put(url, rawBuf, 1);
       return { url, segments: await parseTexblockSegments(rawBuf) };
+    } catch (e) {
+      if (!this.host.signal?.()?.aborted) {
+        this._leafAttempts.set(rel, attempt + 1);
+        const st = (e as { status?: number } | null)?.status;
+        if (typeof st === 'number') this._leafLastStatus.set(rel, st);
+        else this._leafLastStatus.delete(rel);
+      }
+      throw e;
     } finally {
       clearTimeout(timer);
       masterSig?.removeEventListener('abort', onMasterAbort);

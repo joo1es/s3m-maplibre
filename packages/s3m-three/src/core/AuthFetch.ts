@@ -18,6 +18,18 @@
 /** 请求类别，钩子按类别区分处理（比如属性查询走另一个网关） */
 export type AuthRequestKind = 'config' | 'tile' | 'texblock' | 'creases' | 'attributes';
 
+/**
+ * 鉴权钩子调用上下文（可选第 3 参数，兼容旧的 2 参签名）。
+ * 业务方可在 `lastStatus === 401` 时触发强制刷新 token（建议配合单飞 Promise 合并并发 401），
+ * 正常请求（`attempt === 0`）直接走内存缓存，实现长会话无感续期。
+ */
+export interface AuthRequestContext {
+  /** 本次请求是第几次尝试（首次为 0，第 1 次重试为 1，以此类推） */
+  attempt: number;
+  /** 上一次失败返回的 HTTP 状态码（如 401 / 403 / 502；首次或非 HTTP 错误如超时/断网时为 undefined） */
+  lastStatus?: number;
+}
+
 /** 改写后的请求：实际请求的 URL + 需要附加的请求头 */
 export interface AuthResolvedRequest {
   /** 实际发到网络上的 URL（可追加 `?token=...` 等鉴权参数） */
@@ -45,17 +57,20 @@ export interface AuthResolvedRequest {
  */
 export type AuthenticateFn = (
   url: string,
-  kind: AuthRequestKind
+  kind: AuthRequestKind,
+  context?: AuthRequestContext
 ) => string | AuthResolvedRequest | Promise<string | AuthResolvedRequest>;
 
 /** 把钩子返回值归一成 `{ url, headers }`；返回值异常时兜底用原 URL */
 export async function resolveAuthRequest(
   url: string,
   auth: AuthenticateFn | undefined,
-  kind: AuthRequestKind
+  kind: AuthRequestKind,
+  context?: AuthRequestContext
 ): Promise<AuthResolvedRequest> {
   if (!auth) return { url };
-  const out = await auth(url, kind);
+  const ctx: AuthRequestContext = context ?? { attempt: 0 };
+  const out = await auth(url, kind, ctx);
   if (typeof out === 'string') return { url: out || url };
   if (!out || typeof out !== 'object') return { url };
   return { url: out.url || url, headers: out.headers };
@@ -71,10 +86,11 @@ export async function authFetch(
   auth: AuthenticateFn | undefined,
   kind: AuthRequestKind,
   init?: RequestInit,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  context?: AuthRequestContext
 ): Promise<Response> {
   if (!auth) return init === undefined ? fetchImpl(url) : fetchImpl(url, init);
-  const resolved = await resolveAuthRequest(url, auth, kind);
+  const resolved = await resolveAuthRequest(url, auth, kind, context);
   const hookHeaders = resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : null;
   if (!hookHeaders) return init === undefined ? fetchImpl(resolved.url) : fetchImpl(resolved.url, init);
   // 合并必须按 HeadersInit 的三种形态分别展开，不能对象展开：

@@ -575,6 +575,9 @@ export class S3MTileset {
     return null;
   }
 
+  /** 单瓦片/子图集防半开连接默认超时（ms），默认 15s 保持兼容 */
+  private static readonly DEFAULT_TILE_TIMEOUT_MS = 15_000;
+  private _tileTimeoutMs: number;
   private readonly _onTile: (node: TileNode) => void;
   private readonly _onTileRemoved: (node: TileNode) => void;
   private readonly _onError: (error: unknown) => void;
@@ -587,6 +590,8 @@ export class S3MTileset {
   /** 失败重试计数与下次可用时间，退避期间 _enqueue 会直接跳过 */
   private readonly _retryCount = new Map<string, number>();
   private readonly _retryAt = new Map<string, number>();
+  /** 最近一次瓦片请求失败的 HTTP 状态码（供退避重试时透传给 authenticate 触发 401/403 续期） */
+  private readonly _lastStatus = new Map<string, number>();
   /** 子瓦片 URL → 父瓦片 URL，用于淘汰后补洞 */
   private readonly _parentOf = new Map<string, string>();
   /** 非根瓦片 URL → 所属根瓦片 URL，用于避免已细分根被淘汰后在子瓦仍驻留时无限重下 */
@@ -681,6 +686,10 @@ export class S3MTileset {
     this._onError = options.onError ?? ((e) => console.warn(e));
     this._onProgress = options.onProgress ?? (() => {});
     this._maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this._tileTimeoutMs =
+      typeof options.tileTimeoutMs === 'number' && Number.isFinite(options.tileTimeoutMs) && options.tileTimeoutMs > 0
+        ? options.tileTimeoutMs
+        : S3MTileset.DEFAULT_TILE_TIMEOUT_MS;
     this.authenticate = options.authenticate;
     this._unsupported = options.unsupported ?? 'warn';
 
@@ -743,6 +752,9 @@ export class S3MTileset {
       atlasUpgradeSkipped: this.atlasUpgradeSkipped,
       signal: () => self._abortController.signal,
       tileCache: () => self._tileCache,
+      get timeoutMs() {
+        return self._tileTimeoutMs;
+      },
     });
 
     this._budget = new TileBudget({
@@ -804,10 +816,22 @@ export class S3MTileset {
 
   async init(): Promise<this> {
     this.configUrl = toAbsolute(this.configUrl);
-    const res = await authFetch(this.configUrl, this.authenticate, 'config', {
+    let res = await authFetch(this.configUrl, this.authenticate, 'config', {
       signal: this._abortController.signal,
     });
     if (this._disposed) return this;
+    // 长会话新挂数据集遇到 401 且配置了 authenticate：给钩子一次带 lastStatus=401 的即时续期机会
+    if (res.status === 401 && this.authenticate && !this._abortController.signal.aborted) {
+      res = await authFetch(
+        this.configUrl,
+        this.authenticate,
+        'config',
+        { signal: this._abortController.signal },
+        undefined,
+        { attempt: 1, lastStatus: 401 }
+      );
+      if (this._disposed) return this;
+    }
     if (!res.ok) throw new Error(`配置读取失败 ${res.status} ${this.configUrl}`);
     const text = await res.text();
     if (this._disposed) return this;
@@ -1147,6 +1171,7 @@ export class S3MTileset {
     this.failed.clear();
     this._retryCount.clear();
     this._retryAt.clear();
+    this._lastStatus.clear();
     return count;
   }
 
@@ -1371,14 +1396,14 @@ export class S3MTileset {
     if (this._abortController.signal.aborted) tileCtrl.abort();
     else this._abortController.signal.addEventListener('abort', onMasterAbort, { once: true });
     this._tileAborts.set(url, tileCtrl);
-    // 防半开连接/代理静默卡死占满并发槽位：单块瓦片取源超过 15s 自动中止并走退避重试，立即释放 _active
+    // 防半开连接/代理静默卡死占满并发槽位：单块瓦片取源超过 tileTimeoutMs（默认 15s）自动中止并走退避重试，立即释放 _active
     const loadTimeout = setTimeout(() => {
       if (!this._disposed && !tileCtrl.signal.aborted) {
         timedOut = true;
         this._timedOutCount++;
         tileCtrl.abort();
       }
-    }, 15_000);
+    }, this._tileTimeoutMs);
     try {
       // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
       // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
@@ -1389,10 +1414,14 @@ export class S3MTileset {
       // 取源与解析全在 tileset/TileSource.ts：`#N` 组引用、块缓存、Worker 降级都在那里；
       // Root 根瓦片以最高权重 tier=2 缓存，确保超限淘汰时优先保住首屏粗模轮廓。
       const cacheTier = this._rootUrlSet.has(url) ? 2 : 0;
+      const attempt = this._retryCount.get(url) ?? 0;
+      const lastStatus = this._lastStatus.get(url);
+      const authCtx = lastStatus !== undefined ? { attempt, lastStatus } : { attempt };
       let { tile, geometry: assembled, groupNames, baseUrl, isBlock } = await this._source.load(
         url,
         tileCtrl.signal,
-        cacheTier
+        cacheTier,
+        authCtx
       );
       if (this._disposed || tileCtrl.signal.aborted) return;
       if (isBlock) {
@@ -1534,6 +1563,7 @@ export class S3MTileset {
       // `_retryCount` 不归零还会跨小时累计，把正常瓦片误判成永久失败。
       this._retryAt.delete(url);
       this._retryCount.delete(url);
+      this._lastStatus.delete(url);
       this.stats.tiles++;
       this.stats.meshes += stats.meshes ?? 0;
       this.stats.vertices += stats.vertices ?? 0;
@@ -1547,6 +1577,9 @@ export class S3MTileset {
       // 格式层面的永久错误（例如 S3M 1.x 容器）重试一万次也不会变好，
       // 直接判失败，免得反复重下一整块瓦片还拖慢首屏
       const permanent = (e as { permanent?: boolean } | null)?.permanent === true;
+      const errStatus = (e as { status?: number } | null)?.status;
+      if (typeof errStatus === 'number') this._lastStatus.set(url, errStatus);
+      else this._lastStatus.delete(url);
       const attempts = (this._retryCount.get(url) ?? 0) + 1;
       this._retryCount.set(url, attempts);
       if (!permanent && attempts <= this._maxRetries) {
@@ -1558,6 +1591,7 @@ export class S3MTileset {
         this.stats.failed++;
         this.failed.add(url);
         this._retryAt.delete(url);
+        this._lastStatus.delete(url);
         // 从父瓦片的子列表里摘掉：S3MBLOCK 里有些 pageLOD 的 childTile 在服务器上根本不存在
         // （实测 64_0000 / 65_0200 全是 404）。留着会让父瓦片永远「子未全就绪」→ 永不细化，
         // 症状就是贴着看也一直渲染最粗一级。
@@ -1721,7 +1755,7 @@ export class S3MTileset {
         continue;
       }
       // 视锥外的留到池里：转身之前不请求，这是唯一该省的部分
-      if (isVisible && !isVisible(c.center, c.radius)) {
+      if (Number.isFinite(c.radius) && isVisible && !isVisible(c.center, c.radius)) {
         keep.push(c);
         continue;
       }
@@ -1881,6 +1915,113 @@ export class S3MTileset {
     if (mode === 'binary') this._visibility.restoreAllPolygonOffsets();
   }
 
+  /** 当前单瓦片/子图集防半开连接超时（毫秒，默认 15000） */
+  get tileTimeoutMs(): number {
+    return this._tileTimeoutMs;
+  }
+
+  /** 运行时调整单瓦片/子图集防半开连接超时（毫秒）；`<= 0` 或非有限值归一为默认 15000 */
+  setTileTimeoutMs(ms: number): void {
+    this._tileTimeoutMs =
+      typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : S3MTileset.DEFAULT_TILE_TIMEOUT_MS;
+  }
+
+  /**
+   * 主动回收本数据集已加载瓦片显存与 CPU 块/图集缓存（常用于隐藏数据集或低显存兜底）。
+   *
+   * - 中止当前在途下载并清空排队/退避记录（不记为永久失败）；
+   * - 默认 `keepRoots = false`：连根瓦片一并释放并全部回收入根候选池，再次可见后首帧 `update()` 自动重拉；
+   * - `keepRoots = true`：保留已加载的根瓦片轮廓并释放全部子瓦片，再次显示时秒出粗模轮廓。
+   *
+   * @returns 实际回收的瓦片节点数
+   */
+  evictAll(options?: { keepRoots?: boolean }): number {
+    if (this._disposed) return 0;
+    const keepRoots = options?.keepRoots === true;
+
+    // 1. 中止所有在途瓦片下载并清空排队与退避状态（_load 看到主动取消会静默释放并发槽位，不计失败）
+    for (const ctrl of this._tileAborts.values()) ctrl.abort();
+    this._tileAborts.clear();
+    this._queue.length = 0;
+    this._queueSet.clear();
+    this._queuePriority.clear();
+    this._retryAt.clear();
+    this._retryCount.clear();
+    this._lastStatus.clear();
+
+    // 2. 淘汰节点：keepRoots 时保留根瓦片并恢复其完整子节点声明，其余全部经由标准 _evictTileNode 释放显存与拾取表
+    let evicted = 0;
+    const snapshot = Array.from(this.nodes.values());
+    for (let i = 0; i < snapshot.length; i++) {
+      const node = snapshot[i]!;
+      if (keepRoots && this._rootUrlSet.has(node.url)) {
+        node.group.visible = true;
+        if (node.declaredChildUrls) {
+          node.childUrls = [...node.declaredChildUrls];
+          node.childUrl = node.childUrls[0] ?? null;
+        }
+        continue;
+      }
+      this._evictTileNode(node);
+      evicted++;
+    }
+
+    // 3. 全清时兜底释放可能残留的无主纹理，并确保每块根瓦片都在候选池中以便下次可见时自动重拉
+    if (!keepRoots) {
+      if (this.nodes.size === 0 && this.textureCache.size > 0) {
+        for (const tex of this.textureCache.values()) tex.dispose?.();
+        this.textureCache.clear();
+      }
+      for (let i = 0; i < this.rootUrls.length; i++) {
+        const rootUrl = this.rootUrls[i]!;
+        if (this.nodes.has(rootUrl) || this._rootCandidates.some((c) => c.url === rootUrl)) continue;
+        const fallback = this._rootVolumeMap.get(rootUrl);
+        if (fallback) {
+          this._rootCandidates.push({
+            url: fallback.url,
+            center: { ...fallback.center },
+            radius: fallback.radius,
+            rangeValue: fallback.rangeValue,
+          });
+        } else {
+          // 无包围体快照的简单根瓦片给 Infinity 半径，保证下次 update() 必过视锥判定并重载
+          this._rootCandidates.push({
+            url: rootUrl,
+            center: { x: 0, y: 0, z: 0 },
+            radius: Infinity,
+            rangeValue: 0,
+          });
+        }
+      }
+    }
+
+    // 4. 清理可重建的 CPU 侧块文件与外部图集缓存、同步显示职责集合
+    this._groupCache.clear();
+    this.externalAtlasCache.clear();
+    this.leafRequestCache.clear();
+    for (const u of Array.from(this.primaryNodes)) {
+      if (!this.nodes.has(u)) this.primaryNodes.delete(u);
+    }
+    for (const u of Array.from(this.fallbackNodes)) {
+      if (!this.nodes.has(u)) this.fallbackNodes.delete(u);
+    }
+    this._refreshProgress();
+    this._onProgress(this.stats);
+    return evicted;
+  }
+
+  /** 清理可重建的 CPU 块/图集缓存并执行一次安全预算裁剪（不破坏正在显示的瓦片） */
+  _trimCachesAndBudget(): number {
+    if (this._disposed) return 0;
+    const before = this.nodes.size;
+    this._budget.trimBudget();
+    this._groupCache.clear();
+    this.externalAtlasCache.clear();
+    this.leafRequestCache.clear();
+    this._refreshProgress();
+    return Math.max(0, before - this.nodes.size);
+  }
+
   /** 供 S3MViewer.getDiagnostics() 汇总的单数据集运行态诊断快照 */
   _getDiagnostics(): {
     nodes: number;
@@ -1931,6 +2072,7 @@ export class S3MTileset {
     this._rootCandidates.length = 0;
     this._retryAt.clear();
     this._retryCount.clear();
+    this._lastStatus.clear();
     this._rootOf.clear();
     this._source.dispose();
     for (const node of this.nodes.values()) disposeSubtree(node.group);

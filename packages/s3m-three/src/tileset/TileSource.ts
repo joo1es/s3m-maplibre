@@ -14,7 +14,7 @@
  */
 import { parseS3MB } from '../core/S3MBParser.js';
 import { authFetch } from '../core/AuthFetch.js';
-import type { AuthenticateFn } from '../core/AuthFetch.js';
+import type { AuthenticateFn, AuthRequestContext } from '../core/AuthFetch.js';
 import { parseS3MBlockGroups } from '../core/S3MBlockParser.js';
 import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import type { ParsedTile } from '../core/types.js';
@@ -102,7 +102,12 @@ export class TileSource {
    *
    * 不在这里补图集、不在这里建几何 —— 那两步要写宿主状态。
    */
-  async load(url: string, signal?: AbortSignal, cacheTier: TileCacheTier = 0): Promise<LoadedTileSource> {
+  async load(
+    url: string,
+    signal?: AbortSignal,
+    cacheTier: TileCacheTier = 0,
+    authContext?: AuthRequestContext
+  ): Promise<LoadedTileSource> {
     // URL 里的 `#N` 表示「同一个 .s3mblock 文件里的第 N 个 LOD 组」。
     // 一个块文件打包的是一整棵 LOD 子树（6_01 → 6_0100 → 6_010000 → …），
     // 这些下层瓦片**不是独立文件**，用 `#N` 直接命中已缓存的组，不再发请求。
@@ -133,13 +138,19 @@ export class TileSource {
         baseUrl,
         this.host.authenticate,
         'tile',
-        signal ? { signal } : undefined
+        signal ? { signal } : undefined,
+        undefined,
+        authContext
       );
       if (!res.ok) {
         const message = `HTTP ${res.status} 加载瓦片失败: ${baseUrl}`;
         // 404 / 410 = 服务器明确说「没有这块」，退避重试不会把它变成 200。
-        // 其余状态码（5xx、429、401 过期刷新后的重试）仍按瞬时故障走退避。
-        throw res.status === 404 || res.status === 410 ? new MissingTileError(message) : new Error(message);
+        // 其余状态码（5xx、429、401 过期刷新后的重试）仍按瞬时故障走退避，并附带 status 供重试时传给 authenticate。
+        const err = (res.status === 404 || res.status === 410 ? new MissingTileError(message) : new Error(message)) as Error & {
+          status?: number;
+        };
+        err.status = res.status;
+        throw err;
       }
       const ctype = (res.headers.get('content-type') || '').toLowerCase();
       if (ctype.includes('text/html')) {
