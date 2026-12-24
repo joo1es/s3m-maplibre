@@ -161,6 +161,16 @@ describe('纹理路径矩阵', () => {
     expect(isBandedUploadPending(compressed!)).toBe(false);
   });
 
+  test('DXT5 块级直拼的 leaf 画布（composed=true）+ 支持 s3tc → 压缩直传，跳过分带', async () => {
+    setCompressedTexturesSupported(true);
+    const leafDxt = { ...dxt(14, PixelFormat.DXT5, true), composed: true };
+    const { texture } = await createTexture(leafDxt);
+    expect(texture).toBeInstanceOf(THREE.CompressedTexture);
+    expect(texture!.userData.s3mHasAlpha).toBe(true);
+    expect(texture!.generateMipmaps).toBe(false);
+    expect(isBandedUploadPending(texture!)).toBe(false);
+  });
+
   test('fipY=true 的 DXT：块序与 RGBA 上传逐像素一致（压缩直传不需要任何镜像）', async () => {
     const tex = dxt(33779, PixelFormat.DXT5, true);
     tex.data = dxt5Gradient(W, H);

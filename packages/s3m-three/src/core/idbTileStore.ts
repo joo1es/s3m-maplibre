@@ -371,83 +371,98 @@ export async function idbCachePut(
   return true;
 }
 
-/** 仅沿 `meta` 表的 `by_tier_atime` 索引扫描元数据（零 `ArrayBuffer` 反序列化）并同步删除双表淘汰项 */
-async function idbCacheTrim(db: IDBDatabase, maxBytes: number): Promise<void> {
-  const targetBytes = Math.max(0, Math.floor(maxBytes * 0.85));
-  await new Promise<void>((resolve) => {
+/** 按 `by_tier_atime` 索引顺序一次性读取全部轻量元数据（优先单次 `getAll()` 省去逐条游标 IPC，缺省时回退 `openCursor()`） */
+function readAllMetaOrdered(db: IDBDatabase): Promise<EvictionCandidate[]> {
+  return new Promise<EvictionCandidate[]>((resolve) => {
     try {
-      const tx = db.transaction([STORE_META, STORE_TILES], 'readwrite');
-      const metaStore = tx.objectStore(STORE_META);
-      const tilesStore = tx.objectStore(STORE_TILES);
-      const index = metaStore.index(INDEX_TIER_ATIME);
-      const entries: EvictionCandidate[] = [];
-      let total = 0;
+      const tx = db.transaction(STORE_META, 'readonly');
+      const index = tx.objectStore(STORE_META).index(INDEX_TIER_ATIME);
+      const toCandidate = (rec: StoredTileMetaRecord): EvictionCandidate => ({
+        key: rec.key,
+        size: typeof rec.size === 'number' && rec.size > 0 ? rec.size : 0,
+        tier: rec.tier ?? 0,
+        atime: rec.atime ?? 0,
+      });
 
+      if (typeof index.getAll === 'function') {
+        const req = index.getAll();
+        req.onsuccess = () => {
+          const rows = (req.result as StoredTileMetaRecord[] | undefined) ?? [];
+          const out = new Array<EvictionCandidate>(rows.length);
+          for (let i = 0; i < rows.length; i++) out[i] = toCandidate(rows[i]!);
+          resolve(out);
+        };
+        req.onerror = () => resolve([]);
+        return;
+      }
+
+      const entries: EvictionCandidate[] = [];
       const cursorReq = index.openCursor();
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (cursor) {
-          const rec = cursor.value as StoredTileMetaRecord;
-          const sz = typeof rec.size === 'number' && rec.size > 0 ? rec.size : 0;
-          total += sz;
-          entries.push({ key: rec.key, size: sz, tier: rec.tier ?? 0, atime: rec.atime ?? 0 });
+          entries.push(toCandidate(cursor.value as StoredTileMetaRecord));
           cursor.continue();
           return;
         }
-        if (total > maxBytes) {
-          for (let i = 0; i < entries.length && total > targetBytes; i++) {
-            const victim = entries[i]!;
-            metaStore.delete(victim.key);
-            tilesStore.delete(victim.key);
-            total -= victim.size;
-          }
-        }
+        resolve(entries);
       };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      cursorReq.onerror = () => resolve([]);
     } catch {
-      resolve();
+      resolve([]);
     }
   });
 }
 
-/** 低配额紧急裁剪：仅扫 `meta` 表选出最旧 50% `tier=0` 叶子（不足顺延 `tier=1`），同步删双表 */
-async function idbCacheEmergencyTrim(db: IDBDatabase, minBytesToFree: number): Promise<number> {
+/** 同步删除双表中指定 key 列表，返回实际提交删除的条数 */
+function deleteDualKeys(db: IDBDatabase, keys: readonly string[]): Promise<number> {
+  if (keys.length === 0) return Promise.resolve(0);
   return new Promise<number>((resolve) => {
-    let deleted = 0;
     try {
       const tx = db.transaction([STORE_META, STORE_TILES], 'readwrite');
       const metaStore = tx.objectStore(STORE_META);
       const tilesStore = tx.objectStore(STORE_TILES);
-      const index = metaStore.index(INDEX_TIER_ATIME);
-      const entries: EvictionCandidate[] = [];
-
-      const cursorReq = index.openCursor();
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor) {
-          const rec = cursor.value as StoredTileMetaRecord;
-          const sz = typeof rec.size === 'number' && rec.size > 0 ? rec.size : 0;
-          entries.push({ key: rec.key, size: sz, tier: rec.tier ?? 0, atime: rec.atime ?? 0 });
-          cursor.continue();
-          return;
-        }
-        const victims = selectEmergencyEvictionKeys(entries, minBytesToFree);
-        deleted = victims.length;
-        for (let i = 0; i < victims.length; i++) {
-          const k = victims[i]!;
-          metaStore.delete(k);
-          tilesStore.delete(k);
-        }
-      };
-      tx.oncomplete = () => resolve(deleted);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        metaStore.delete(k);
+        tilesStore.delete(k);
+      }
+      tx.oncomplete = () => resolve(keys.length);
       tx.onerror = () => resolve(0);
       tx.onabort = () => resolve(0);
     } catch {
       resolve(0);
     }
   });
+}
+
+/**
+ * 仅沿 `meta` 表的 `by_tier_atime` 索引以 `readonly` 批量读取元数据（零 `ArrayBuffer` 反序列化、
+ * 未超限时完全不锁 `tiles` 表）；仅在超过 `maxBytes` 时才开 `readwrite` 事务同步删双表淘汰项。
+ */
+async function idbCacheTrim(db: IDBDatabase, maxBytes: number): Promise<void> {
+  const entries = await readAllMetaOrdered(db);
+  if (entries.length === 0) return;
+  let total = 0;
+  for (let i = 0; i < entries.length; i++) total += entries[i]!.size;
+  if (total <= maxBytes) return;
+
+  const targetBytes = Math.max(0, Math.floor(maxBytes * 0.85));
+  const victims: string[] = [];
+  for (let i = 0; i < entries.length && total > targetBytes; i++) {
+    const victim = entries[i]!;
+    victims.push(victim.key);
+    total -= victim.size;
+  }
+  await deleteDualKeys(db, victims);
+}
+
+/** 低配额紧急裁剪：仅以 `readonly` 读 `meta` 选出最旧 50% `tier=0` 叶子（不足顺延 `tier=1`），再同步删双表 */
+async function idbCacheEmergencyTrim(db: IDBDatabase, minBytesToFree: number): Promise<number> {
+  const entries = await readAllMetaOrdered(db);
+  if (entries.length === 0) return 0;
+  const victims = selectEmergencyEvictionKeys(entries, minBytesToFree);
+  return deleteDualKeys(db, victims);
 }
 
 /** 清空指定 IndexedDB 瓦片缓存库（双表原子清空） */

@@ -74,7 +74,7 @@ import { packAtlases, decodeAtlasImage, blitRgba } from './AtlasPack.js';
 import type { PackedAtlases } from './AtlasPack.js';
 import { transcodeCRN } from './CRNDecode.js';
 import { parseGroupNodeEntries, parseSkeletonEntries, parsePickInfoEntries } from './S3MBParser.js';
-import { resolveTextureKind, PixelFormat, TextureCompress } from './TextureFormat.js';
+import { dxtPixelFormatOf, resolveTextureKind, PixelFormat, TextureCompress } from './TextureFormat.js';
 
 /** 图集子区域，以及它绑定的几何顶点区间 */
 export interface S3MSubTextureBinding {
@@ -334,8 +334,9 @@ export function unpackBlockTextures(tile: S3MBlockTile): boolean {
     tex.pixelFormat = t.origin.pixelFormat;
     tex.compressType = t.origin.compressType;
     tex.data = t.origin.data;
-    // 原始 DXT 图集退回时是底朝上（flipY=true）；leaf 组合画布退回时本来就是自上而下
-    t.flipY = t.composed ? false : true;
+    // 退回 origin 的行序：RGBA8 画布自上而下（flipY=false），原始或块直拼 DXT 一律 flipY=true
+    const isOriginRgba = (t.origin.compressType ?? 0) === 0 && t.origin.pixelFormat === 28;
+    t.flipY = !isOriginRgba;
     t.packed = false;
     // 退回 origin 里存的 rectScale（高清升级过的瓦片是 2，普通瓦片是 1）。
     // 无条件写 1 会让「升级 → 拼图 → 退回 → 从 _groupCache 重载」的瓦片把
@@ -380,8 +381,9 @@ function buildTextureTable(texturePackage: Record<string, S3MBlockTexture>): Rec
     // （块里只有一张图集时 packAtlases 返回 null，拼不拼的行序要求是一样的）。
     const isPacked = tex.packed === true;
     const composed = tex.composed === true;
-    // RGBA 拼图 / leaf 组合画布自上而下（flipY=false）；DXT 块级直拼与原始 DXT 图集一致（flipY=true）
-    const topDown = (isPacked && (tex.compressType ?? 0) === 0) || composed;
+    // RGBA 拼图 / RGBA leaf 组合画布自上而下（flipY=false）；DXT 块级直拼与原始 DXT 图集一致（flipY=true）
+    const isRgba = (tex.compressType ?? 0) === 0 && tex.pixelFormat === 28;
+    const topDown = (isPacked || composed) && isRgba;
     textures[tex.id] = {
       code: tex.id,
       level: tex.level,
@@ -788,7 +790,7 @@ export interface LeafSprite {
 export interface ComposedLeafAtlas {
   width: number;
   height: number;
-  /** 自上而下 RGBA（v=0 顶行）；compressType=0 / pixelFormat=28 由调用方写回 */
+  /** 像素或 4×4 DXT 块字节：RGBA 路径自上而下（compressType=0/pf=28），DXT 直拼路径为原始块流 */
   data: Uint8Array;
   /** 贴上了像素的 subName（按 subTexInfos 顺序） */
   matched: string[];
@@ -798,6 +800,63 @@ export interface ComposedLeafAtlas {
   mismatched: string[];
   /** 内容签名：`源#记录名` 排序拼接，拼图 packKey 用它区分「同 id 不同内容」 */
   sig: string;
+  /** 块级直拼保留的压缩格式（0 / undefined = RGBA8） */
+  compressType?: number;
+  /** 像素/块格式（28 = RGBA8，17 = DXT1，21 = DXT5） */
+  pixelFormat?: number;
+  /** 是否为 DXT 块级直拼产物 */
+  compressed?: boolean;
+}
+
+/** 检测 leaf 精灵集合是否满足 DXT1/DXT5 同格式且 4×4 块对齐直拼条件 */
+function checkLeafDxtDirect(
+  W: number,
+  H: number,
+  placed: ReadonlyArray<{ sub: S3MSubTexture; sprite: LeafSprite }>
+): { kind: 'dxt1' | 'dxt5'; blockBytes: number; compressType: number; pixelFormat: number } | null {
+  if (!placed.length || W % 4 !== 0 || H % 4 !== 0) return null;
+  const firstImg = placed[0]!.sprite.image;
+  const firstKind = resolveTextureKind(firstImg.compressType ?? 0, firstImg.pixelFormat);
+  if (firstKind !== 'dxt1' && firstKind !== 'dxt5') return null;
+  const blockBytes = firstKind === 'dxt1' ? 8 : 16;
+
+  for (const { sub, sprite } of placed) {
+    const img = sprite.image;
+    if (sub.offsetX < 0 || sub.offsetY < 0 || sub.offsetX % 4 !== 0 || sub.offsetY % 4 !== 0) return null;
+    if (img.width <= 0 || img.height <= 0 || img.width % 4 !== 0 || img.height % 4 !== 0) return null;
+    if (resolveTextureKind(img.compressType ?? 0, img.pixelFormat) !== firstKind) return null;
+    const copyW = Math.max(0, Math.min(img.width, sub.width, W - sub.offsetX));
+    const copyH = Math.max(0, Math.min(img.height, sub.height, H - sub.offsetY));
+    if (copyW % 4 !== 0 || copyH % 4 !== 0) return null;
+    if (!img.data || img.data.length < (img.width >> 2) * (img.height >> 2) * blockBytes) return null;
+  }
+  return {
+    kind: firstKind,
+    blockBytes,
+    compressType: firstImg.compressType || (firstKind === 'dxt1' ? TextureCompress.DXT1_RGBA : 14),
+    pixelFormat: dxtPixelFormatOf(firstKind),
+  };
+}
+
+/** 供调用方预判该 leaf 图集是否能走 DXT 块级直拼（可跳过无谓的 Worker RGBA 预解码） */
+export function canComposeLeafAtlasCompressed(
+  tex: Pick<S3MBlockTexture, 'width' | 'height' | 'subTexInfos'>,
+  sprites: ReadonlyMap<string, LeafSprite>
+): boolean {
+  const subs = tex.subTexInfos ?? [];
+  if (!subs.length || !tex.width || !tex.height) return false;
+  const placed: { sub: S3MSubTexture; sprite: LeafSprite }[] = [];
+  let W = tex.width;
+  let H = tex.height;
+  for (const sub of subs) {
+    const sprite = sprites.get(sub.subName);
+    if (!sprite) continue;
+    placed.push({ sub, sprite });
+    W = Math.max(W, sub.offsetX + sprite.image.width);
+    H = Math.max(H, sub.offsetY + sprite.image.height);
+  }
+  if (!placed.length || !isSaneImageSize(W, H)) return false;
+  return checkLeafDxtDirect(W, H, placed) !== null;
 }
 
 /**
@@ -842,6 +901,57 @@ export function composeLeafAtlas(
     return null;
   }
 
+  // 1) 优先走 DXT 块级直拼：全员同格式 DXT1/DXT5 且画布/偏移/裁剪尺寸均为 4×4 对齐，
+  //    零 CPU 解压，显存与 GPU 上传带宽降为 RGBA 的 1/4~1/8。
+  const dxtDirect = checkLeafDxtDirect(W, H, placed);
+  if (dxtDirect) {
+    const { blockBytes, compressType, pixelFormat } = dxtDirect;
+    const outBW = W >> 2;
+    const outBH = H >> 2;
+    const data = new Uint8Array(outBW * outBH * blockBytes);
+    const matched: string[] = [];
+    const missing: string[] = [];
+    const mismatched: string[] = [];
+    const sigs: string[] = [];
+    for (const sub of subs) {
+      const sprite = sprites.get(sub.subName);
+      if (!sprite) {
+        missing.push(sub.subName);
+        continue;
+      }
+      const img = sprite.image;
+      if (img.width !== sub.width || img.height !== sub.height) mismatched.push(sub.subName);
+      const bx = sub.offsetX >> 2;
+      const by = sub.offsetY >> 2;
+      const copyW = Math.max(0, Math.min(img.width, sub.width, W - sub.offsetX));
+      const copyH = Math.max(0, Math.min(img.height, sub.height, H - sub.offsetY));
+      const copyBW = copyW >> 2;
+      const copyBH = copyH >> 2;
+      const srcRowBytes = (img.width >> 2) * blockBytes;
+      const copyRowBytes = copyBW * blockBytes;
+      const src = img.data;
+      for (let r = 0; r < copyBH; r++) {
+        const srcOff = r * srcRowBytes;
+        data.set(src.subarray(srcOff, srcOff + copyRowBytes), ((by + r) * outBW + bx) * blockBytes);
+      }
+      matched.push(sub.subName);
+      sigs.push(`${sprite.source}#${sub.subName}`);
+    }
+    return {
+      width: W,
+      height: H,
+      data,
+      matched,
+      missing,
+      mismatched,
+      sig: sigs.sort().join(','),
+      compressType,
+      pixelFormat,
+      compressed: true,
+    };
+  }
+
+  // 2) 回退 RGBA 合成（混排格式 / 非 4×4 对齐 / 含 RGBA 精灵）
   const data = new Uint8Array(W * H * 4);
   const matched: string[] = [];
   const missing: string[] = [];

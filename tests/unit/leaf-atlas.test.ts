@@ -23,6 +23,7 @@ import {
 } from '../../packages/s3m-three/src/core/S3MBlockParser';
 import type { LeafSprite, S3MBlockAtlasImage } from '../../packages/s3m-three/src/core/S3MBlockParser';
 import { decodeAtlasImage, packAtlases } from '../../packages/s3m-three/src/core/AtlasPack';
+import { decodeTextureData } from '../../packages/s3m-three/src/core/TextureDecode';
 import { S3MTileset } from '../../packages/s3m-three/src/tileset/S3MTileset';
 
 const zlibInflate = (b: Uint8Array): Uint8Array => new Uint8Array(inflateSync(b));
@@ -319,6 +320,73 @@ describe('composeLeafAtlas：按 subTexInfos 贴精灵，画布自上而下', ()
     );
     expect(out).toBeNull(); // painted=0
   });
+
+  test('DXT5 同格式 4×4 对齐精灵走块级直拼（体积 1/4，经 flipY=true 解码与 RGBA 逐像素一致）', async () => {
+    const aligned = {
+      width: 8,
+      height: 8,
+      subTexInfos: [
+        { subName: 's0', offsetX: 0, offsetY: 0, width: 4, height: 4, bindings: [] },
+        { subName: 's1', offsetX: 4, offsetY: 4, width: 4, height: 4, bindings: [] },
+      ],
+    };
+    const sprites = new Map<string, LeafSprite>([
+      ['s0', { source: 'A', image: dxtSprite('s0') }],
+      ['s1', { source: 'B', image: dxtSprite('s1') }],
+    ]);
+    const out = composeLeafAtlas(aligned, sprites)!;
+    expect(out.compressed).toBe(true);
+    expect(out.pixelFormat).toBe(21);
+    expect(out.compressType).toBe(14);
+    expect(out.data.length).toBe(4 * 16); // 8×8 DXT5 = 4 blocks × 16B = 64B（RGBA 为 256B）
+
+    const decoded = await decodeTextureData(
+      {
+        code: 'leaf',
+        level: 0,
+        width: out.width,
+        height: out.height,
+        compressType: out.compressType!,
+        pixelFormat: out.pixelFormat!,
+        flipY: true,
+        data: out.data,
+      },
+      { compressed: false }
+    );
+    const rgba = decoded.rgba!;
+    expect(px(rgba, 8, 0, 0)).toEqual([255, 0, 0, 255]); // s0 顶行 = 红
+    expect(px(rgba, 8, 3, 3)).toEqual([0, 0, 255, 255]); // s0 底行 = 蓝
+    expect(px(rgba, 8, 4, 4)).toEqual([255, 0, 0, 255]); // s1 顶行 = 红
+    expect(px(rgba, 8, 7, 7)).toEqual([0, 0, 255, 255]); // s1 底行 = 蓝
+    expect(px(rgba, 8, 4, 0)).toEqual([0, 0, 0, 0]); // 未贴区保持透明
+  });
+
+  test('DXT1 同格式 4×4 对齐精灵走块级直拼（体积 1/8，pixelFormat=17）', () => {
+    const DXT1_RED_BLUE = new Uint8Array([0x00, 0xf8, 0x1f, 0x00, 0x00, 0x00, 0x55, 0x55]);
+    const aligned = {
+      width: 8,
+      height: 8,
+      subTexInfos: [{ subName: 's0', offsetX: 4, offsetY: 0, width: 4, height: 4, bindings: [] }],
+    };
+    const out = composeLeafAtlas(
+      aligned,
+      new Map([['s0', { source: 'A', image: { id: 's0', width: 4, height: 4, compressType: 12, pixelFormat: 17, data: DXT1_RED_BLUE } }]])
+    )!;
+    expect(out.compressed).toBe(true);
+    expect(out.pixelFormat).toBe(17);
+    expect(out.data.length).toBe(4 * 8); // 8×8 DXT1 = 32B（RGBA 为 256B）
+  });
+
+  test('非 4×4 对齐或裁剪后不对齐自动回退 RGBA 路径', () => {
+    const unaligned = {
+      width: 8,
+      height: 8,
+      subTexInfos: [{ subName: 's0', offsetX: 2, offsetY: 0, width: 4, height: 4, bindings: [] }],
+    };
+    const out = composeLeafAtlas(unaligned, new Map([['s0', { source: 'A', image: dxtSprite('s0') }]]))!;
+    expect(out.compressed).toBeFalsy();
+    expect(out.data.length).toBe(8 * 8 * 4);
+  });
 });
 
 /* ------------------------------------------------------------------ 4. AtlasPack 行序透传 */
@@ -428,25 +496,27 @@ describe('_fillExternalAtlases：leaf 请求计划 + 组合 + 重建（mock fetc
       expect(tileset.leafRequestCache.get('Tex_0_009')!.map((r) => r.id)).toEqual(['s1']);
       expect(tileset.leafRequestCache.get('Tile_X')!.map((r) => r.id)).toEqual(['zzz']);
 
-      // 组合画布写回 + 状态旗标
+      // 组合画布写回 + 状态旗标（同格式 4×4 对齐 DXT5 精灵走块级直拼）
       const tp = (tile as never as { texturePackage: Record<string, Record<string, unknown>> }).texturePackage['A.texblock']!;
       expect(tp.data).toBeInstanceOf(Uint8Array);
-      expect((tp.data as Uint8Array).length).toBe(8 * 8 * 4);
+      expect((tp.data as Uint8Array).length).toBe(4 * 16);
       expect(tp.composed).toBe(true);
-      expect(tp.pixelFormat).toBe(28);
+      expect(tp.compressType).toBe(14);
+      expect(tp.pixelFormat).toBe(21);
       expect(tp.rectScale).toBe(1);
       expect(tileset.atlasUpgraded.has('A.texblock')).toBe(true);
       expect(tileset.atlasUpgradeSkipped.size).toBe(0);
 
-      // 纹理表（单图集不拼图，但 composed 必须透传 → 关 GPU mip、flipY=false）
+      // 纹理表（单图集不拼图，composed 透传 → 关 GPU mip；DXT 块直拼 flipY=true）
       const t = (tile as never as { textures: Record<string, Record<string, unknown>> }).textures['A.texblock']!;
       expect(t.width).toBe(8);
       expect(t.composed).toBe(true);
       expect(t.packed).toBeFalsy();
-      expect(t.flipY).toBe(false);
+      expect(t.flipY).toBe(true);
 
-      // 像素端到端：按记录名落位 —— s1 在 (0,0)、s2 在 (4,4)，行 0 = 源顶行（红）
-      const data = t.data as Uint8Array;
+      // 像素端到端：按记录名落位 —— s1 在 (0,0)、s2 在 (4,4)，经 flipY=true 解码后行 0 = 源顶行（红）
+      const decoded = await decodeTextureData(t as never, { compressed: false });
+      const data = decoded.rgba!;
       expect(px(data, 8, 0, 0)).toEqual([255, 0, 0, 255]); // s1 行 0 = 红（源顶行）
       expect(px(data, 8, 3, 3)).toEqual([0, 0, 255, 255]); // s1 行 3 = 蓝
       expect(px(data, 8, 4, 4)).toEqual([255, 0, 0, 255]); // s2 行 0 = 红
@@ -592,5 +662,33 @@ describe('unpackBlockTextures：组合画布退回后 flipY 保持 false', () =>
     const o2 = (t2 as never as { textures: Record<string, Record<string, unknown>> }).textures['A.texblock']!;
     expect(o2.flipY).toBe(true); // 解码时翻行
     expect(o2.composed).toBe(false);
+
+    // —— DXT 块级直拼的 leaf 组合画布（composed=true 且 origin 为 DXT5）——
+    const t3 = {
+      texturePackage: {
+        'A.texblock': {
+          id: 'A.texblock',
+          level: 0,
+          width: 16,
+          height: 16,
+          compressType: 14,
+          pixelFormat: 21,
+          data: new Uint8Array(16 * 16),
+          composed: true,
+          packed: true,
+          packKey: 'k',
+          origin: { width: 8, height: 8, compressType: 14, pixelFormat: 21, data: new Uint8Array(64) },
+          subTexInfos: [],
+        },
+      },
+    } as never;
+    unpackBlockTextures(t3);
+    const a3 = (t3 as never as { texturePackage: Record<string, Record<string, unknown>> }).texturePackage['A.texblock']!;
+    expect(a3.flipY).toBe(true);
+    expect(a3.composed).toBe(true);
+    rebuildBlockTextureState(t3);
+    const o3 = (t3 as never as { textures: Record<string, Record<string, unknown>> }).textures['A.texblock']!;
+    expect(o3.flipY).toBe(true);
+    expect(o3.composed).toBe(true);
   });
 });

@@ -35,6 +35,7 @@
  */
 
 import DXTTextureDecode from './DXTTextureDecode.js';
+import { takePredecodedAtlas } from './atlasDecodeCache.js';
 import { isSaneImageSize } from './imageLimits.js';
 import { dxtPixelFormatOf, resolveTextureKind } from './TextureFormat.js';
 
@@ -62,48 +63,89 @@ export const DEFAULT_MAX_ASPECT_DELTA = 0.02;
 export const DEFAULT_MAX_MEAN_ERROR = 24;
 
 /**
- * 解成 RGBA，**统一成自上而下**（第 0 行是图像顶部）。
- * 非 DXT / 解不出来返回 null。
- *
- * 方向必须显式统一：RGBA 分支拿到的是原始字节（第 0 行 = 顶部），而
- * `DXTTextureDecode.decode` 内部写像素时**已经无条件翻过一次行**
- * （`height - 1 - sy`，见 `TextureDecode.decodeDXT` 的注释）。
- * 两条路不统一的话，同一张图的高清版与低清版会上下镜像着比 ——
- * 平均误差直接爆表，`canUpgrade` 判 false，「该升级的图集永远不升级」，
- * 画面一直停在低清代理上。
+ * 解成 RGBA 并附带行序标记（`topDown`）：
+ * - 优先命中 Worker 预解码缓存（`atlasDecodeCache`），避免主线程重复解 DXT 与 16MB 临时分配；
+ * - 不再对整张缓冲做原地 `flipRowsInPlace`，行序统一在采样阶段按 `topDown` 索引换算。
  */
-function decodeRgba(tex: AtlasPixels): Uint8Array | null {
+function decodeRgba(tex: AtlasPixels): { rgba: Uint8Array; topDown: boolean } | null {
   if (!tex.data?.length || !tex.width || !tex.height) return null;
   if (!isSaneImageSize(tex.width, tex.height)) return null;
-  // 已经是 RGBA（AtlasPack 拼图、或某些服务端直接给 RGBA 的 .texblock）
   const need = tex.width * tex.height * 4;
+  const pre = takePredecodedAtlas(tex.data);
+  if (pre && pre.rgba.length >= need) return pre;
+  // 已经是 RGBA（AtlasPack 拼图、或某些服务端直接给 RGBA 的 .texblock）
   if (tex.compressType === 0 && tex.pixelFormat === 28 && tex.data.length >= need) {
-    return tex.data.subarray(0, need);
+    return { rgba: tex.data.subarray(0, need), topDown: true };
   }
   const kind = resolveTextureKind(tex.compressType, tex.pixelFormat);
   if (!kind.startsWith('dxt')) return null;
-  const out = new Uint8Array(tex.width * tex.height * 4);
+  const out = new Uint8Array(need);
   try {
     DXTTextureDecode.decode(out, tex.width, tex.height, tex.data, dxtPixelFormatOf(kind as 'dxt1'));
   } catch {
     return null;
   }
-  flipRowsInPlace(out, tex.width, tex.height);
-  return out;
+  return { rgba: out, topDown: false };
 }
 
-/** 就地按行翻转（把 DXT 解码器翻过的行序翻回来，与原始 RGBA 对齐） */
-function flipRowsInPlace(rgba: Uint8Array, width: number, height: number): void {
-  const rowBytes = width * 4;
-  if (rowBytes <= 0 || height < 2) return;
-  const tmp = new Uint8Array(rowBytes);
-  for (let y = 0; y < height >> 1; y++) {
-    const top = y * rowBytes;
-    const bottom = (height - 1 - y) * rowBytes;
-    tmp.set(rgba.subarray(top, top + rowBytes));
-    rgba.copyWithin(top, bottom, bottom + rowBytes);
-    rgba.set(tmp, bottom);
+/** 固定粗网格上限：每轴最多采 32 点（≤1024 个 lo 像素），小图自动退化为全扫 */
+const UPGRADE_SAMPLE_AXIS = 32;
+
+/**
+ * 按步长 `(stepX, stepY)` 直接计算 `lo` 与 `hi` 对应 `scale×scale` 块面积均值的 RGB 平均绝对误差。
+ * 零中间缓冲分配，且按 `topDown` 直接换算行号，无需整图翻行。
+ */
+function sampleUpgradeError(
+  loPx: Uint8Array,
+  loTopDown: boolean,
+  loW: number,
+  loH: number,
+  hiPx: Uint8Array,
+  hiTopDown: boolean,
+  hiW: number,
+  hiH: number,
+  scale: number,
+  stepX: number,
+  stepY: number
+): { err: number; n: number } {
+  // scale <= 4 时块内全采（精确面积平均）；scale > 4 时块内等距取 ≤4×4 点封顶复杂度
+  const innerStep = Math.max(1, scale >> 2);
+  let err = 0;
+  let n = 0;
+  for (let ly = 0; ly < loH; ly += stepY) {
+    const loRow = (loTopDown ? ly : loH - 1 - ly) * loW;
+    const hy0 = ly * scale;
+    const hy1 = hy0 + scale;
+    for (let lx = 0; lx < loW; lx += stepX) {
+      const loOff = (loRow + lx) * 4;
+      // 只比不透明区域：透明填充的色值没有意义
+      if (loPx[loOff + 3]! < 8) continue;
+
+      const hx0 = lx * scale;
+      const hx1 = hx0 + scale;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let cnt = 0;
+      for (let hy = hy0; hy < hy1; hy += innerStep) {
+        const hiRow = (hiTopDown ? hy : hiH - 1 - hy) * hiW;
+        for (let hx = hx0; hx < hx1; hx += innerStep) {
+          const hiOff = (hiRow + hx) * 4;
+          r += hiPx[hiOff]!;
+          g += hiPx[hiOff + 1]!;
+          b += hiPx[hiOff + 2]!;
+          cnt++;
+        }
+      }
+      const inv = 1 / cnt;
+      err +=
+        Math.abs(loPx[loOff]! - r * inv) +
+        Math.abs(loPx[loOff + 1]! - g * inv) +
+        Math.abs(loPx[loOff + 2]! - b * inv);
+      n += 3;
+    }
   }
+  return { err, n };
 }
 
 /** 面积平均缩小到 dw×dh（最近邻会在比较时引入大量假误差，必须用面积平均） */
@@ -197,22 +239,44 @@ export function evaluateAtlasUpgrade(
   // ★ 必须整数等比：subTexInfos 像素坐标按单一 rectScale 换算，非整数倍会导致平铺漂移
   if (geom.failReason === 'scale' || !Number.isInteger(geom.scale)) return fail('scale');
 
-  const loPx = decodeRgba(lo);
-  const hiPx = decodeRgba(hi);
-  if (!loPx || !hiPx) return fail('undecodable');
+  const loImg = decodeRgba(lo);
+  const hiImg = decodeRgba(hi);
+  if (!loImg || !hiImg) return fail('undecodable');
 
-  const down = boxDownsample(hiPx, hi.width, hi.height, lo.width, lo.height);
-  let err = 0;
-  let n = 0;
-  for (let i = 0; i < lo.width * lo.height; i++) {
-    // 只比不透明区域：透明填充的色值没有意义
-    if (loPx[i * 4 + 3]! < 8) continue;
-    for (let c = 0; c < 3; c++) err += Math.abs(loPx[i * 4 + c]! - down[i * 4 + c]!);
-    n += 3;
+  const stepX = Math.max(1, Math.floor(lo.width / UPGRADE_SAMPLE_AXIS));
+  const stepY = Math.max(1, Math.floor(lo.height / UPGRADE_SAMPLE_AXIS));
+  let res = sampleUpgradeError(
+    loImg.rgba,
+    loImg.topDown,
+    lo.width,
+    lo.height,
+    hiImg.rgba,
+    hiImg.topDown,
+    hi.width,
+    hi.height,
+    geom.scale,
+    stepX,
+    stepY
+  );
+  // 稀疏不透明图集兜底：粗网格若全部落在透明区，补扫一次逐像素确认是否真的全透明
+  if (res.n === 0 && (stepX > 1 || stepY > 1)) {
+    res = sampleUpgradeError(
+      loImg.rgba,
+      loImg.topDown,
+      lo.width,
+      lo.height,
+      hiImg.rgba,
+      hiImg.topDown,
+      hi.width,
+      hi.height,
+      geom.scale,
+      1,
+      1
+    );
   }
-  if (n === 0) return fail('empty');
+  if (res.n === 0) return fail('empty');
 
-  const meanAbsError = err / n;
+  const meanAbsError = res.err / res.n;
   return {
     ok: meanAbsError <= maxErr,
     reason: meanAbsError <= maxErr ? 'ok' : 'content',

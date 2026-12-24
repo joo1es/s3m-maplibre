@@ -13,6 +13,12 @@ import {
   evaluateAtlasUpgrade,
   type AtlasPixels,
 } from '../../packages/s3m-three/src/core/AtlasUpgrade';
+import {
+  predecodeAtlases,
+  releasePredecodedAtlases,
+  resetAtlasDecodeCache,
+  setAtlasOffThreadDecode,
+} from '../../packages/s3m-three/src/core/atlasDecodeCache';
 
 /** 造一张 RGBA 图：用 (x,y) 的函数填充，保证图案可复现 */
 function make(w: number, h: number, fn: (x: number, y: number) => [number, number, number, number]): AtlasPixels {
@@ -152,5 +158,80 @@ describe('evaluateAtlasUpgrade：什么时候允许换图', () => {
     const v = evaluateAtlasUpgrade(lo, hi);
     expect(v.ok).toBe(false);
     expect(v.reason).toBe('undecodable');
+  });
+
+  test('大图集（256×256 → 1024×1024）粗网格采样：等比放大通过、平移错位拒绝', () => {
+    const grad = (x: number, y: number): [number, number, number, number] => [
+      x & 0xff,
+      y & 0xff,
+      ((x + y) >> 1) & 0xff,
+      255,
+    ];
+    const lo = make(256, 256, grad);
+    const hiOk = upscale(lo, 4);
+    const vOk = evaluateAtlasUpgrade(lo, hiOk);
+    expect(vOk.ok).toBe(true);
+    expect(vOk.meanAbsError).toBeLessThan(1);
+
+    // 平移 64px 后放大：长宽比一致但内容错位 → 必须拒绝
+    const hiBad = make(1024, 1024, (x, y) => {
+      const sx = ((x >> 2) + 64) & 0xff;
+      const sy = ((y >> 2) + 64) & 0xff;
+      return grad(sx, sy);
+    });
+    const vBad = evaluateAtlasUpgrade(lo, hiBad);
+    expect(vBad.ok).toBe(false);
+    expect(vBad.reason).toBe('content');
+    expect(vBad.meanAbsError).toBeGreaterThan(DEFAULT_MAX_MEAN_ERROR);
+  });
+
+  test('稀疏不透明区域（仅局部 3×3 不透明）不得因粗网格漏采误判为 empty', () => {
+    // 128×128 中只在 (3, 3)..(5, 5) 有不透明像素（避开步长 4 的网格点 0,4,8... 中的部分区域，这里放 (1,1)..(3,3) 完全避开 4 的倍数）
+    const sparse = (x: number, y: number): [number, number, number, number] =>
+      x >= 1 && x <= 3 && y >= 1 && y <= 3 ? [200, 80, 40, 255] : [0, 0, 0, 0];
+    const lo = make(128, 128, sparse);
+    const hi = upscale(lo, 2);
+    const v = evaluateAtlasUpgrade(lo, hi);
+    expect(v.ok).toBe(true);
+    expect(v.reason).toBe('ok');
+    expect(v.meanAbsError).toBeLessThan(1);
+  });
+
+  test('复用 atlasDecodeCache 预解码缓冲（含 topDown=false）且不原地翻转源缓冲', async () => {
+    // 构造上下不同色的图像（行 0 红、其余蓝），放入 topDown=false 的预解码缓冲（即底行红、顶行蓝）
+    const flipCopy = (src: Uint8Array, w: number, h: number): Uint8Array => {
+      const out = new Uint8Array(src.length);
+      const row = w * 4;
+      for (let y = 0; y < h; y++) out.set(src.subarray(y * row, (y + 1) * row), (h - 1 - y) * row);
+      return out;
+    };
+    const loTopDown = make(16, 16, (_x, y) => (y < 8 ? [240, 20, 20, 255] : [20, 20, 240, 255]));
+    const hiTopDown = upscale(loTopDown, 2);
+    const loBottomUp = flipCopy(loTopDown.data, 16, 16);
+    const hiBottomUp = flipCopy(hiTopDown.data, 32, 32);
+
+    // 原始 data 放不可直接解码的占位字节，强制验证必须命中 atlasDecodeCache 才能通过
+    const lo: AtlasPixels = { width: 16, height: 16, compressType: 99, pixelFormat: 17, data: new Uint8Array([1, 2, 3]) };
+    const hi: AtlasPixels = { width: 32, height: 32, compressType: 99, pixelFormat: 17, data: new Uint8Array([4, 5, 6]) };
+
+    const items = [lo, hi];
+    setAtlasOffThreadDecode(async () => [
+      { rgba: loBottomUp, topDown: false },
+      { rgba: hiBottomUp, topDown: false },
+    ]);
+    try {
+      const hit = await predecodeAtlases(items);
+      expect(hit).toBe(2);
+      const beforeFirstPixel = Array.from(hiBottomUp.subarray(0, 4));
+      const v = evaluateAtlasUpgrade(lo, hi);
+      expect(v.ok).toBe(true);
+      expect(v.meanAbsError).toBeLessThan(1);
+      // 源预解码缓冲不得被原地翻行修改
+      expect(Array.from(hiBottomUp.subarray(0, 4))).toEqual(beforeFirstPixel);
+    } finally {
+      releasePredecodedAtlases(items);
+      setAtlasOffThreadDecode(null);
+      resetAtlasDecodeCache();
+    }
   });
 });

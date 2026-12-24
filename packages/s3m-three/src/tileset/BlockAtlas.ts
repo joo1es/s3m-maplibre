@@ -11,6 +11,7 @@
  * 是对外可见字段，单测会直接读写），这里只操作同一份引用。
  */
 import {
+  canComposeLeafAtlasCompressed,
   composeLeafAtlas,
   expandTexblockRequestNames,
   parseTexblockSegments,
@@ -247,7 +248,17 @@ export class BlockAtlas {
         data: img.data,
       });
     };
-    for (const { tex, plan } of plans.values()) {
+    const spritesByAtlas = new Map<string, Map<string, LeafSprite>>();
+    for (const [id, { tex, plan }] of plans) {
+      const sprites = new Map<string, LeafSprite>();
+      for (const n of plan.names) {
+        const recs = this.getLeafRecords(n);
+        if (!recs) continue;
+        for (const r of recs) sprites.set(r.id, { source: n, image: r });
+      }
+      spritesByAtlas.set(id, sprites);
+      // 同格式且 4×4 对齐的 DXT leaf 图集直接走块级直拼，无需送 Worker 解成 RGBA
+      if (canComposeLeafAtlasCompressed(tex, sprites)) continue;
       addItem(tex as never);
       for (const n of plan.names) {
         const recs = this.getLeafRecords(n);
@@ -261,24 +272,20 @@ export class BlockAtlas {
     try {
     // ③ 逐图集：leaf 组合优先；没匹配上任何精灵就退回「整图替换 + 验证」
     for (const [id, { tex, plan }] of plans) {
-      const sprites = new Map<string, LeafSprite>();
-      for (const n of plan.names) {
-        const recs = this.getLeafRecords(n);
-        if (!recs) continue;
-        for (const r of recs) sprites.set(r.id, { source: n, image: r });
-      }
+      const sprites = spritesByAtlas.get(id)!;
 
       const composeStarted = perf.t0();
       const composed = composeLeafAtlas(tex, sprites);
       perf.noteCompose(perf.t0() - composeStarted);
       if (composed) {
         const t = tex as S3MBlockTexture & { composed?: boolean; leafSig?: string };
+        const isCompressed = composed.compressed === true;
         t.composed = true;
         t.leafSig = composed.sig;
-        t.flipY = false; // 画布自上而下（语义见 S3MBlockTexture.flipY 注释）
+        t.flipY = isCompressed; // DXT 块直拼同原始 DXT（flipY=true）；RGBA 回退自上而下（flipY=false）
         tex.data = composed.data;
-        tex.compressType = 0;
-        tex.pixelFormat = 28; // RGBA
+        tex.compressType = isCompressed ? composed.compressType! : 0;
+        tex.pixelFormat = isCompressed ? (composed.pixelFormat ?? 21) : 28; // DXT 块或 RGBA
         tex.width = composed.width;
         tex.height = composed.height;
         tex.rectScale = 1; // 画布与 subTexInfos 同一像素空间，rect 原样、不缩放
