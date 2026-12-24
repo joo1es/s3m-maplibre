@@ -160,16 +160,21 @@ function withDepthPass<T>(
   }
 }
 
-/** 回读并把像素翻成正序（行 0 = 画面顶部） */
+/** 回读并原地把像素翻成正序（行 0 = 画面顶部），仅分配单行暂存缓冲避免双倍峰值内存 */
 function readFlipped(r: THREE.WebGLRenderer, rt: THREE.WebGLRenderTarget, width: number, height: number): Uint8Array {
-  const raw = new Uint8Array(width * height * 4);
-  r.readRenderTargetPixels(rt, 0, 0, width, height, raw);
-  const out = new Uint8Array(raw.length);
+  const buf = new Uint8Array(width * height * 4);
+  r.readRenderTargetPixels(rt, 0, 0, width, height, buf);
   const rowBytes = width * 4;
-  for (let y = 0; y < height; y++) {
-    out.set(raw.subarray((height - 1 - y) * rowBytes, (height - y) * rowBytes), y * rowBytes);
+  const tmp = new Uint8Array(rowBytes);
+  const half = height >> 1;
+  for (let y = 0; y < half; y++) {
+    const topOff = y * rowBytes;
+    const botOff = (height - 1 - y) * rowBytes;
+    tmp.set(buf.subarray(topOff, topOff + rowBytes));
+    buf.copyWithin(topOff, botOff, botOff + rowBytes);
+    buf.set(tmp, botOff);
   }
-  return out;
+  return buf;
 }
 
 function makeTarget(w: number, h: number): THREE.WebGLRenderTarget {
@@ -299,12 +304,77 @@ export function captureRadialCube(
   const far = Number.isFinite(maxDist) && maxDist > 1 ? maxDist : 1;
   const near = Math.min(0.1, far * 0.01);
   const pool = getPassResources(r);
-  const rt = (pool.radialRt = ensurePooledTarget(pool.radialRt, s, s));
   const mat = pool.radialMat;
   (mat.uniforms.uOrigin.value as THREE.Vector3).set(origin[0], origin[1], origin[2]);
   mat.uniforms.uMaxDist.value = far;
 
   const cameras = buildCubeCameras(origin, near, far);
+  const maxTex = (r.capabilities as { maxTextureSize?: number } | undefined)?.maxTextureSize ?? 4096;
+  // 优先把 6 个面打包进单张 3×2 离屏图集，只做 1 次同步 readRenderTargetPixels（消除 5 次 GPU 管线停顿）；
+  // 超出最大纹理边长或精简桩渲染器缺少 scissor 接口时无缝回退单面循环。
+  const canAtlas =
+    typeof r.setScissor === 'function' &&
+    typeof r.setScissorTest === 'function' &&
+    s * 3 <= maxTex &&
+    s * 2 <= maxTex;
+
+  if (canAtlas) {
+    const atlasW = s * 3;
+    const atlasH = s * 2;
+    const rt = (pool.radialRt = ensurePooledTarget(pool.radialRt, atlasW, atlasH));
+    return withDepthPass(
+      r,
+      scene,
+      rt,
+      mat,
+      { mode: 'radial', radial: { origin, maxDist: far } },
+      include,
+      () => {
+        const prevScissor =
+          typeof r.getScissor === 'function' ? r.getScissor(new THREE.Vector4()) : null;
+        const prevScissorTest =
+          typeof r.getScissorTest === 'function' ? r.getScissorTest() : false;
+        try {
+          r.setViewport(0, 0, atlasW, atlasH);
+          r.setScissorTest(false);
+          r.clear();
+          r.autoClear = false;
+          for (let i = 0; i < 6; i++) {
+            const col = i % 3;
+            const row = i < 3 ? 0 : 1;
+            const vx = col * s;
+            const vy = row * s;
+            r.setViewport(vx, vy, s, s);
+            r.setScissor(vx, vy, s, s);
+            r.setScissorTest(true);
+            r.render(scene, cameras[i]!);
+          }
+          const rawAtlas = new Uint8Array(atlasW * atlasH * 4);
+          r.readRenderTargetPixels(rt, 0, 0, atlasW, atlasH, rawAtlas);
+          const faces: Uint8Array[] = new Array(6);
+          const faceRowBytes = s * 4;
+          const atlasRowBytes = atlasW * 4;
+          for (let i = 0; i < 6; i++) {
+            const col = i % 3;
+            const row = i < 3 ? 0 : 1;
+            const colOff = col * faceRowBytes;
+            const face = new Uint8Array(s * faceRowBytes);
+            for (let y = 0; y < s; y++) {
+              const srcOff = (row * s + (s - 1 - y)) * atlasRowBytes + colOff;
+              face.set(rawAtlas.subarray(srcOff, srcOff + faceRowBytes), y * faceRowBytes);
+            }
+            faces[i] = face;
+          }
+          return faces;
+        } finally {
+          r.setScissorTest(prevScissorTest);
+          if (prevScissor) r.setScissor(prevScissor.x, prevScissor.y, prevScissor.z, prevScissor.w);
+        }
+      }
+    );
+  }
+
+  const rt = (pool.radialRt = ensurePooledTarget(pool.radialRt, s, s));
   return withDepthPass(
     r,
     scene,

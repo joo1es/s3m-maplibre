@@ -812,7 +812,7 @@ n = ortho(-w/2, w/2, -h/2, h/2, …)        // 改成这个
 
 - **验证支持 maplibre-gl 5.24 与 6.x**。它依赖 `_calcMatrices`，并在 v5（`_helper._nearZ`、`_viewProjMatrix` 等）与 v6（`_cameraState`、`_projection.currentTransform`）双路径下完成兼容适配。这也是它默认不启用、且放在独立函数而不是 `S3MLayer` 选项里的原因。
 - **正交视角本来就不自然**。没有灭点，pitch 一大画面就没有纵深感，斜视下看着"扁"。实践里它适合 `pitch = 0` 的俯视量测、规划图、工程图；不适合当常规漫游视图（这也是 deck.gl 把 `OrthographicView` 归到非地理视图的原因）。
-- **标签避让、地形高程、fog 仍按透视语义推导**。符号层用的是另一套 `labelPlaneMatrix` 系，正交下会有位置/避让偏差；地形（`terrain`）没有验证，建议正交时关掉。`queryRenderedFeatures` 的拾取已经一起重算，基本可用。
+- **地形高程、fog 仍按透视语义推导**。注记着色器（`symbol_sdf` / `symbol_icon` / `circle`）与 CPU 避让（`CollisionIndex`）已通过正交矩阵齐次乘 `cameraToCenterDistance` 令 `clip.w ≡ cameraToCenterDistance`，恢复正常 1:1 尺寸与避让；地形（`terrain`）没有验证，建议正交时关掉。`queryRenderedFeatures` 的拾取已经一起重算，基本可用。
 - `map.setProjection()`（含 `vertical-perspective` / `globe`）会重建 transform 实例，patch 会丢，需要 `reinstall()`。监听 `projectiontransition` 事件后补装即可。
 - 切换开关时不会自动触发重算（MapLibre 的矩阵是惰性的），`setEnabled()` 内部已经主动调了一次 `_calcMatrices`，你不需要再手动 `triggerRepaint`。
 

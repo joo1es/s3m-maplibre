@@ -29,7 +29,8 @@ let _scratch = new Uint32Array(0);
 let _depthsF32 = new Float32Array(0);
 let _depthsU32 = new Uint32Array(0);
 const _counts = new Uint32Array(256);
-let _counts16: Uint32Array | null = null;
+let _counts16Lo: Uint32Array | null = null;
+let _counts16Hi: Uint32Array | null = null;
 
 export function splatDepthOrder(
   positions: Float32Array,
@@ -89,41 +90,45 @@ function splatDepthOrderInner(
   for (let i = 0, p = 0; i < count; i++, p += 3) {
     depthsF32[i] = r0 * positions[p]! + r1 * positions[p + 1]! + r2 * positions[p + 2]! + r3;
   }
+
+  // 大瓦片（>=4096 点）走 2 遍 × 16 位基数排序，并在键生成单趟融合统计低/高 16 位双直方图，
+  // 消除第 2 遍按 scratch 随机间接寻址（keys[scratch[i]]）的缓存未命中与 idx 初始化扫描。
+  if (count >= 4096) {
+    const cLo = (_counts16Lo ??= new Uint32Array(65536));
+    const cHi = (_counts16Hi ??= new Uint32Array(65536));
+    cLo.fill(0);
+    cHi.fill(0);
+    for (let i = 0; i < count; i++) {
+      const u = depthsU32[i]!;
+      const k = (u & 0x80000000 ? ~u : u | 0x80000000) >>> 0;
+      keys[i] = k;
+      cLo[k & 0xffff]!++;
+      cHi[k >>> 16]!++;
+    }
+    let sum0 = 0;
+    let sum1 = 0;
+    for (let b = 0; b < 65536; b++) {
+      const lo = cLo[b]!;
+      cLo[b] = sum0;
+      sum0 += lo;
+      const hi = cHi[b]!;
+      cHi[b] = sum1;
+      sum1 += hi;
+    }
+    for (let i = 0; i < count; i++) {
+      scratch[cLo[keys[i]! & 0xffff]!++] = i;
+    }
+    for (let i = 0; i < count; i++) {
+      const v = scratch[i]!;
+      idx[cHi[keys[v]! >>> 16]!++] = v;
+    }
+    return idx;
+  }
+
   for (let i = 0; i < count; i++) {
     const u = depthsU32[i]!;
     keys[i] = (u & 0x80000000 ? ~u : u | 0x80000000) >>> 0;
     idx[i] = i;
-  }
-
-  // 大瓦片（>=4096 点）走 2 遍 × 16 位基数排序，内存扫描次数从 8 遍降到 4 遍
-  if (count >= 4096) {
-    const c16 = (_counts16 ??= new Uint32Array(65536));
-    c16.fill(0);
-    for (let i = 0; i < count; i++) c16[keys[i]! & 0xffff]!++;
-    let sum0 = 0;
-    for (let b = 0; b < 65536; b++) {
-      const c = c16[b]!;
-      c16[b] = sum0;
-      sum0 += c;
-    }
-    for (let i = 0; i < count; i++) {
-      const v = idx[i]!;
-      scratch[c16[keys[v]! & 0xffff]!++] = v;
-    }
-
-    c16.fill(0);
-    for (let i = 0; i < count; i++) c16[keys[scratch[i]!]! >>> 16]!++;
-    let sum1 = 0;
-    for (let b = 0; b < 65536; b++) {
-      const c = c16[b]!;
-      c16[b] = sum1;
-      sum1 += c;
-    }
-    for (let i = 0; i < count; i++) {
-      const v = scratch[i]!;
-      idx[c16[keys[v]! >>> 16]!++] = v;
-    }
-    return idx;
   }
 
   // 4 遍 × 8 位。偶数遍 → 结果一定回到 idx，不用再拷一次

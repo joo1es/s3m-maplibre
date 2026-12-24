@@ -11,7 +11,7 @@
 import type { ParsedTile, S3MTexture } from '../core/types.js';
 import type { DecodedTextureData } from '../core/TextureDecode.js';
 import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
-import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
+import type { S3MBlockAtlasImage, S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import type { AtlasDecodeItem, AtlasDecodeResult } from '../core/atlasDecodeCache.js';
 
 /** Worker 崩溃 / 不可用 —— 与「瓦片数据本身有问题」区分开，调用方据此决定降级还是重试 */
@@ -27,6 +27,7 @@ type OkResponse =
   | { id: number; ok: true; geometry: TileGeometryData }
   | { id: number; ok: true; data: DecodedTextureData }
   | { id: number; ok: true; set: S3MBlockGroupSet }
+  | { id: number; ok: true; segments: S3MBlockAtlasImage[][] }
   | { id: number; ok: true; images: Array<AtlasDecodeResult | null> }
   | { id: number; ok: true; order: Float32Array }
   | { id: number; ok: true; unregistered: true }
@@ -88,6 +89,9 @@ export class S3MWorkerClient {
       } else if ('set' in msg) {
         this.verified = true;
         waiter.resolve(msg.set);
+      } else if ('segments' in msg) {
+        this.verified = true;
+        waiter.resolve(msg.segments);
       } else if ('images' in msg) {
         this.verified = true;
         waiter.resolve(msg.images);
@@ -159,6 +163,13 @@ export class S3MWorkerClient {
    */
   parseBlock(buffer: ArrayBuffer, transfer = false): Promise<S3MBlockGroupSet> {
     return this._call({ type: 'block', buffer }, transfer ? [buffer] : undefined);
+  }
+
+  /**
+   * 离线解析 `.texblock`（含 zlib 解压与 CRN WASM 转码），避免在主线程阻塞渲染帧。
+   */
+  parseTexblock(buffer: ArrayBuffer, transfer = false): Promise<S3MBlockAtlasImage[][]> {
+    return this._call({ type: 'texblock', buffer }, transfer ? [buffer] : undefined);
   }
 
   /**
@@ -372,6 +383,10 @@ export class S3MWorkerPool {
     return this._dispatch((w) => w.parseBlock(buffer, transfer && w.verified));
   }
 
+  parseTexblock(buffer: ArrayBuffer, transfer = false): Promise<S3MBlockAtlasImage[][]> {
+    return this._dispatch((w) => w.parseTexblock(buffer, transfer && w.verified));
+  }
+
   assembleTile(tile: ParsedTile, options?: AssembleOptions): Promise<TileGeometryData> {
     return this._dispatch((w) => w.assembleTile(tile, options));
   }
@@ -477,4 +492,12 @@ export function decodeAtlasesWithWorker(
   items: AtlasDecodeItem[]
 ): Promise<Array<AtlasDecodeResult | null> | null> {
   return withSharedWorker((c) => c.decodeAtlases(items));
+}
+
+/** `.texblock` 容器解析与 CRN 转码的「Worker 优先」入口（永不 reject，失败返回 null 由主线程兜底） */
+export function parseTexblockWithWorker(
+  buffer: ArrayBuffer,
+  transfer = false
+): Promise<S3MBlockAtlasImage[][] | null> {
+  return withSharedWorker((c) => c.parseTexblock(buffer, transfer));
 }

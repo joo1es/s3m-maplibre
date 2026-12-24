@@ -362,10 +362,9 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
 /**
  * 1×1 的四边形，所有实例共用。
  *
- * ⚠️ 必须是 **6 个顶点（两个三角形）**，不能写成 4 顶点 TRIANGLE_STRIP 那样省两个点：
- * three 的 renderBufferDirect 对 `object.isMesh` 一律 `gl.TRIANGLES`，不看
- * drawMode / 是不是 strip。4 顶点只会画出前 3 个组成的一个三角形 —— 表现就是
- * 满屏三角片、沿对角线的拉丝，而且每个高斯只覆盖了一半面积（叠加起来又是空洞）。
+ * 使用 **4 个角顶点 + 6 元素索引 `[0,1,2, 2,1,3]`**（仍是 `gl.TRIANGLES` 两三角形拼满 `[-1,1]²`）：
+ * 相比非索引 6 顶点，每个高斯的顶点着色器（含 EWA 协方差、特征分解与 4 次 `uSplatTex` 采样）
+ * 执行次数从 6 次降至 4 次（-33% 顶点阶段与纹理采样开销）。
  */
 export function createQuadGeometry(): THREE.InstancedBufferGeometry {
   const geo = new THREE.InstancedBufferGeometry();
@@ -375,14 +374,16 @@ export function createQuadGeometry(): THREE.InstancedBufferGeometry {
   geo.setAttribute(
     'position',
     new THREE.BufferAttribute(
-      // 左下→右下→左上 | 左上→右下→右上，两个三角形拼满 [-1,1]²
       new Float32Array([
-        -1, -1, 0, 1, -1, 0, -1, 1, 0,
-        -1, 1, 0, 1, -1, 0, 1, 1, 0,
+        -1, -1, 0, // 0: 左下
+         1, -1, 0, // 1: 右下
+        -1,  1, 0, // 2: 左上
+         1,  1, 0, // 3: 右上
       ]),
       3
     )
   );
+  geo.setIndex(new THREE.BufferAttribute(new Uint16Array([0, 1, 2, 2, 1, 3]), 1));
   // 顶点着色器完全用实例属性定位，包围球无意义；关掉剔除免得整块被误裁
   geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
   return geo;

@@ -48,12 +48,17 @@ export class CommitScheduler {
   private _lastCompileAt = -Infinity;
   private _frameCount = 0;
   private readonly _gateBound = new WeakSet<object>();
+  /** 仅编译新落地的瓦片子树（避免每次新瓦片落地都全场景遍历 compileAsync） */
+  private readonly _pendingCompileGroups = new Set<THREE.Object3D>();
+  private _compileWholeScene = false;
 
   /** 卸载/重置场景时复位交互与编译调度态，避免重挂载后提交闸门或 isIdle 永久卡死 */
   reset(): void {
     this.interacting = false;
     this.cameraMoving = false;
     this.compilePending = false;
+    this._pendingCompileGroups.clear();
+    this._compileWholeScene = false;
     this._lastSeenMeshes = -1;
     this._lastCompileAt = -Infinity;
     this.lastMovingAt = 0;
@@ -128,9 +133,20 @@ export class CommitScheduler {
     this.syncCommitGates();
   }
 
-  /** 标记新瓦片已落地，下一帧可安排异步着色器预编译 */
-  markCompilePending(): void {
+  /** 标记新瓦片已落地，下一帧可安排异步着色器预编译；传入子树时按子树增量编译 */
+  markCompilePending(group?: THREE.Object3D): void {
     this.compilePending = true;
+    if (group && !this._compileWholeScene) {
+      if (this._pendingCompileGroups.size < 32) {
+        this._pendingCompileGroups.add(group);
+      } else {
+        this._pendingCompileGroups.clear();
+        this._compileWholeScene = true;
+      }
+    } else {
+      this._pendingCompileGroups.clear();
+      this._compileWholeScene = true;
+    }
   }
 
   /** 每帧放闸：停稳 80ms 且上一帧自身耗时 <= 16ms 时放行 1 块暂缓瓦片 */
@@ -189,19 +205,34 @@ export class CommitScheduler {
       const meshes = this.host.meshCount();
       if (meshes !== this._lastSeenMeshes) {
         this._lastSeenMeshes = meshes;
-        this.compilePending = true;
+        if (!this.compilePending) {
+          this.compilePending = true;
+          this._compileWholeScene = true;
+        }
       }
     }
     if (this.compilePending && frameNow - this._lastCompileAt > 400) {
       this.compilePending = false;
       this._lastCompileAt = frameNow;
+      const whole = this._compileWholeScene;
+      this._compileWholeScene = false;
       const r = this.host.renderer() as unknown as {
-        compileAsync?: (s: THREE.Object3D, c: THREE.Camera) => Promise<unknown>;
+        compileAsync?: (s: THREE.Object3D, c: THREE.Camera, targetScene?: THREE.Scene) => Promise<unknown>;
       } | null;
       const scene = this.host.scene();
       const camera = this.host.camera();
       if (r && scene && camera && typeof r.compileAsync === 'function') {
-        void r.compileAsync(scene, camera).catch(() => {});
+        if (!whole && this._pendingCompileGroups.size > 0 && r.compileAsync.length >= 3) {
+          for (const g of this._pendingCompileGroups) {
+            if (g.parent) void r.compileAsync(g, camera, scene).catch(() => {});
+          }
+          this._pendingCompileGroups.clear();
+        } else {
+          this._pendingCompileGroups.clear();
+          void r.compileAsync(scene, camera).catch(() => {});
+        }
+      } else {
+        this._pendingCompileGroups.clear();
       }
     }
   }

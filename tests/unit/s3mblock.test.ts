@@ -144,9 +144,20 @@ describe('S3MBLOCK 容器与内嵌瓦片', () => {
     for (const v of [0, 952, 953, 1093]) inAtlas(rectAt(v));
     // 同一个绑定组（同一张精灵）覆盖的顶点必须拿到同一个 rect，
     // 否则一段墙面会被拆成好几块精灵；不同组则允许不同（可能来自不同图集）。
-    const grp = rects.group!;
-    if (grp[0] === grp[952]) expect(rectAt(0)).toEqual(rectAt(952));
-    if (grp[953] === grp[1093]) expect(rectAt(953)).toEqual(rectAt(1093));
+    const bindingAt = (v: number): string | null => {
+      for (const [texId, tex] of Object.entries(tile.texturePackage)) {
+        for (const sub of tex.subTexInfos) {
+          for (const b of sub.bindings) {
+            if (b.geoName === geoName && b.texUnitIndex === 0 && v >= b.vertexOffset && v < b.vertexOffset + b.vertexCount) {
+              return `${texId}#${sub.subName}`;
+            }
+          }
+        }
+      }
+      return null;
+    };
+    if (bindingAt(0) === bindingAt(952)) expect(rectAt(0)).toEqual(rectAt(952));
+    if (bindingAt(953) === bindingAt(1093)) expect(rectAt(953)).toEqual(rectAt(1093));
 
     // uv2 同样只要求落在图集内、不退化
     expect(rects.uv2!.length).toBe(1094 * 4);

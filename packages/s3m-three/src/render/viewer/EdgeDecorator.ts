@@ -44,6 +44,7 @@ import { mergeVerticesByPosition } from '../MergeVertices.js';
 import { GpuEdgePass } from '../GpuEdgePass.js';
 import type { S3MDatasetEntry } from '../DatasetManager.js';
 import { clampOpacity, isPointCloudObject as isPointCloud, styledMaterialOf } from './materialHelpers.js';
+import { yieldToBrowser } from '../../tileset/slicing.js';
 
 /** 地形 / 绿地 / 道路 / 地面铺装等不参与自动描边（数据自带棱线包另说） */
 const EDGE_SKIP_KEYWORDS = [
@@ -127,11 +128,12 @@ export class EdgeDecorator {
   private _autoSpentMs = 0;
   private _autoResetScheduled = false;
   private readonly _autoQueue: THREE.Mesh[] = [];
+  private _autoHead = 0;
   private _autoTimerScheduled = false;
 
   /** 是否仍有未建完的 8ms 异步分帧棱线任务（供 S3MViewer.isIdle() 判定） */
   get hasPendingEdges(): boolean {
-    return this._autoQueue.length > 0 || this._autoTimerScheduled;
+    return this._autoHead < this._autoQueue.length || this._autoTimerScheduled;
   }
 
   constructor(private readonly host: EdgeHost) {
@@ -209,7 +211,7 @@ export class EdgeDecorator {
     }
 
     // 本轮预算尚余（单瓦片/小瓦片同步建完，保持既有行为与单测零延迟）；多瓦片突发超 8ms 时延后到下一帧分片建
-    if (this._autoSpentMs < 8 && this._autoQueue.length === 0) {
+    if (this._autoSpentMs < 8 && this._autoHead >= this._autoQueue.length) {
       const t0 = performance.now();
       this._decorateForAuto(mesh);
       this._autoSpentMs += performance.now() - t0;
@@ -232,23 +234,26 @@ export class EdgeDecorator {
       this._autoTimerScheduled = false;
       if (epoch !== this._edgeEpoch) {
         this._autoQueue.length = 0;
+        this._autoHead = 0;
         return;
       }
       const t0 = performance.now();
-      while (this._autoQueue.length > 0 && performance.now() - t0 < 8) {
-        const m = this._autoQueue.shift()!;
+      while (this._autoHead < this._autoQueue.length && performance.now() - t0 < 8) {
+        const m = this._autoQueue[this._autoHead++]!;
         const ud = m.userData as { pickId?: number; s3mEvicted?: boolean } | undefined;
         if (ud?.s3mEvicted || (ud?.pickId != null && !this.host.pickables.has(ud.pickId))) continue;
         this._decorateForAuto(m);
       }
-      if (this._autoQueue.length > 0) {
+      if (this._autoHead < this._autoQueue.length) {
         this._autoTimerScheduled = true;
-        setTimeout(drain, 0);
+        void yieldToBrowser().then(drain);
       } else {
+        this._autoQueue.length = 0;
+        this._autoHead = 0;
         this.host.requestRepaint();
       }
     };
-    setTimeout(drain, 0);
+    void yieldToBrowser().then(drain);
   }
 
   /** @internal GPU 描边实例，单测会替换成假对象观察 dispose */
@@ -438,7 +443,7 @@ export class EdgeDecorator {
         if (ud?.s3mEvicted || (ud?.pickId != null && !this.host.pickables.has(ud.pickId))) continue;
         this._ensureEdgeDecoration(m);
       }
-      if (i < pending.length) setTimeout(step, 0);
+      if (i < pending.length) void yieldToBrowser().then(step);
       else this.host.requestRepaint();
     };
     step();
@@ -456,6 +461,7 @@ export class EdgeDecorator {
     // （可能已经被淘汰的）网格上挂新棱线，而那一趟没人再负责释放
     this._edgeEpoch++;
     this._autoQueue.length = 0;
+    this._autoHead = 0;
     for (const p of this.host.pickables.values()) this.removeEdges(p.mesh);
   }
 
@@ -642,25 +648,30 @@ export class EdgeDecorator {
     const thresholdAngle = this.host.style.edgeThreshold ?? 55;
 
     // 统一走无字符串分配的整型边哈希提取（消除 THREE.EdgesGeometry 的数十万次模板字符串拼接）；
-    // 'offset' 画法额外收集相邻面平均法线，普通 'line' 画法不收法线（保持 aNormal 全 0 口径一致）。
+    // 'offset' 画法额外收集相邻面平均法线，普通 'line' 画法不收法线（保持 aNormal 全 0 口径一致）；
+    // `mergeVerticesByPosition` 已透传 `aBatchId`，这里一步顺带产出每段 batchId，省掉二次全网格空间哈希回查。
+    const hasBatchAttr = !!mesh.geometry.getAttribute('aBatchId');
     const raw: number[] | undefined = this._modes.offset ? [] : undefined;
-    const segments = buildFeatureEdgeSegments(welded, null, thresholdAngle, raw);
+    const rawBatchIds: number[] | undefined = hasBatchAttr ? [] : undefined;
+    const segments = buildFeatureEdgeSegments(welded, null, thresholdAngle, raw, rawBatchIds);
     const normals = raw && raw.length > 0 ? new Float32Array(raw) : undefined;
     welded.dispose();
     if (!segments || segments.length < 6) return;
 
-    // 3. 回填每段棱线所属的单体 batchId。
-    //    EdgesGeometry 只输出坐标不输出顶点号，只能拿端点坐标去查「位置 → batchId」表。
-    //    没有这张表，单体一动棱线就留在原地——这正是「棱线跟随」的关键一环。
-    const TOL = 0.005;
-    const batchLookup = buildPositionBatchLookup(mesh.geometry, TOL);
+    // 3. 回填每段棱线所属的单体 batchId（优先复用一步产出结果，缺省时才回退位置查找表）。
     let batchIds: Float32Array | undefined;
-    if (batchLookup) {
-      const segCount = segments.length / 6;
-      batchIds = new Float32Array(segCount);
-      for (let i = 0; i < segCount; i++) {
-        const s = i * 6;
-        batchIds[i] = batchLookup.get(segments[s]!, segments[s + 1]!, segments[s + 2]!) ?? -1;
+    if (rawBatchIds && rawBatchIds.length === segments.length / 6) {
+      batchIds = new Float32Array(rawBatchIds);
+    } else if (hasBatchAttr) {
+      const TOL = 0.005;
+      const batchLookup = buildPositionBatchLookup(mesh.geometry, TOL);
+      if (batchLookup) {
+        const segCount = segments.length / 6;
+        batchIds = new Float32Array(segCount);
+        for (let i = 0; i < segCount; i++) {
+          const s = i * 6;
+          batchIds[i] = batchLookup.get(segments[s]!, segments[s + 1]!, segments[s + 2]!) ?? -1;
+        }
       }
     }
 

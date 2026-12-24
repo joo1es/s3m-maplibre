@@ -48,6 +48,20 @@ export interface OrthoMVP {
 
 const EPS = 1e-4;
 
+// 模块级中间矩阵复用（仅存中间计算量，返回值始终为独立实例避免调用方同时持有两份结果时互相覆盖）
+const _pMat = new THREE.Matrix4();
+const _pInv = new THREE.Matrix4();
+const _mvpMat = new THREE.Matrix4();
+const _checkMat = new THREE.Matrix4();
+const _orthoMat = new THREE.Matrix4();
+const _scaledMat = new THREE.Matrix4();
+
+function loadMat4(dst: THREE.Matrix4, src: ArrayLike<number>): THREE.Matrix4 {
+  const e = dst.elements;
+  for (let i = 0; i < 16; i++) e[i] = src[i]!;
+  return dst;
+}
+
 function closeTo(a: THREE.Matrix4, b: ArrayLike<number>): boolean {
   const e = a.elements;
   for (let i = 0; i < 16; i++) {
@@ -82,13 +96,14 @@ function isAffine(v: THREE.Matrix4): boolean {
 }
 
 /**
- * 校验拿到的投影矩阵和本帧 fov 对得上。标准透视的 `m[5] = 1/tan(fov/2)`
- * （列主序 elements[5]），与宽高比无关，所以只查这一项。
- * 不同源的两个矩阵有时仍能凑出仿射结果（比如只换了 fov 的透视矩阵），
- * 靠这一道拦。
+ * 校验拿到的投影矩阵是标准透视矩阵且和本帧 fov 对得上。
+ * - 标准透视的 `m[11] = -1`（齐次 w = -z_view），可拦住已按 camDist 齐次缩放的正交矩阵
+ *   （其 `m[5]` 恰好也等于 `1/tan(fov/2)`，但 `m[11] = 0`）；
+ * - `m[5] = 1/tan(fov/2)` 与宽高比无关，拦住只换了 fov 的不同源透视矩阵。
  */
 function matchesFov(p: THREE.Matrix4, fov: number): boolean {
   if (!(fov > 0)) return false;
+  if (Math.abs((p.elements[11] as number) + 1) > 1e-6) return false;
   return Math.abs(p.elements[5] * Math.tan(fov / 2) - 1) < 1e-3;
 }
 
@@ -187,8 +202,9 @@ export function buildNearScaledMVP(input: OrthoInput, scale: number): THREE.Matr
   const p = input.projectionMatrix;
   if (!p || p.length < 16) return null;
 
-  const P = new THREE.Matrix4().fromArray(Array.from(p));
-  if (!Number.isFinite(P.determinant()) || P.determinant() === 0) return null;
+  const P = loadMat4(_pMat, p);
+  const det = P.determinant();
+  if (!Number.isFinite(det) || det === 0) return null;
   // 只对标准透视投影生效：makePerspective 的 e[11] 恒为 -1，正交矩阵不是
   if (Math.abs((P.elements[11] as number) + 1) > 1e-6) return null;
 
@@ -207,12 +223,14 @@ export function buildNearScaledMVP(input: OrthoInput, scale: number): THREE.Matr
   const near2 = near * scale;
   if (!(near2 > 0) || !(near2 < far)) return null;
 
-  const scaled = P.clone();
+  const scaled = _scaledMat.copy(P);
   scaled.elements[10] = -(far + near2) / (far - near2);
   scaled.elements[14] = (-2 * far * near2) / (far - near2);
 
   // MVP' = P' × P⁻¹ × MVP：等价于「同一视图矩阵换个投影」，不需要显式解 V
-  const out = scaled.multiply(P.clone().invert()).multiply(new THREE.Matrix4().fromArray(Array.from(input.mvp)));
+  _pInv.copy(P).invert();
+  loadMat4(_mvpMat, input.mvp);
+  const out = new THREE.Matrix4().multiplyMatrices(scaled, _pInv).multiply(_mvpMat);
   for (let i = 0; i < 16; i++) {
     if (!Number.isFinite(out.elements[i] as number)) return null;
   }
@@ -231,18 +249,18 @@ export function buildBlendedMVP(input: OrthoInput, params: OrthoParams, t: numbe
   // Infinity 钳到 1 尚可，NaN 直接判不可用，让调用方保持透视。
   if (!Number.isFinite(t)) return null;
 
-  const pMat = new THREE.Matrix4().fromArray(Array.from(p));
-  const mvp = new THREE.Matrix4().fromArray(Array.from(input.mvp));
+  const pMat = loadMat4(_pMat, p);
+  const mvp = loadMat4(_mvpMat, input.mvp);
   if (pMat.determinant() === 0) return null;
   if (!matchesFov(pMat, params.fov)) return null;
 
-  const view = pMat.clone().invert().multiply(mvp);
-  if (!closeTo(pMat.clone().multiply(view), Array.from(input.mvp))) return null;
+  const view = new THREE.Matrix4().copy(pMat).invert().multiply(mvp);
+  if (!closeTo(_checkMat.multiplyMatrices(pMat, view), input.mvp)) return null;
   if (!isAffine(view)) return null;
 
   const clampedT = Math.max(0, Math.min(1, t));
   if (clampedT <= 0) {
-    return { matrix: mvp, view };
+    return { matrix: mvp.clone(), view };
   }
 
   const { distance, fov, aspect } = params;
@@ -259,23 +277,23 @@ export function buildBlendedMVP(input: OrthoInput, params: OrthoParams, t: numbe
   if (!Number.isFinite(near) || !(near > 0)) near = 1;
   if (!Number.isFinite(far) || !(far > near)) far = near + 1000;
 
-  const ortho = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, near, far);
-  ortho.updateProjectionMatrix();
+  // 直接构造标准 WebGL 正交投影矩阵，省掉每帧 new OrthographicCamera
+  _orthoMat.makeOrthographic(-halfW, halfW, halfH, -halfH, near, far);
 
-  const out =
-    clampedT >= 1
-      ? ortho.projectionMatrix.clone().multiply(view)
-      : (() => {
-          // 广义齐次投影矩阵元素插值：P(t) = (1 - t) * P_persp + t * P_ortho
-          const pBlend = new THREE.Matrix4();
-          const ePersp = pMat.elements;
-          const eOrtho = ortho.projectionMatrix.elements;
-          const eBlend = pBlend.elements;
-          for (let i = 0; i < 16; i++) {
-            eBlend[i] = (1 - clampedT) * ePersp[i] + clampedT * eOrtho[i];
-          }
-          return pBlend.multiply(view);
-        })();
+  let out: THREE.Matrix4;
+  if (clampedT >= 1) {
+    out = new THREE.Matrix4().multiplyMatrices(_orthoMat, view);
+  } else {
+    // 广义齐次投影矩阵元素插值：P(t) = (1 - t) * P_persp + t * P_ortho
+    const ePersp = pMat.elements;
+    const eOrtho = _orthoMat.elements;
+    const eBlend = _scaledMat.elements;
+    const oneMinusT = 1 - clampedT;
+    for (let i = 0; i < 16; i++) {
+      eBlend[i] = oneMinusT * ePersp[i]! + clampedT * eOrtho[i]!;
+    }
+    out = new THREE.Matrix4().multiplyMatrices(_scaledMat, view);
+  }
 
   // 最后一道闸：任何非有限元素都不许出门
   for (let i = 0; i < 16; i++) {

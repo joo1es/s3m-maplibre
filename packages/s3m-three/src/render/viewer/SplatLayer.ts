@@ -119,16 +119,32 @@ export class SplatLayer {
     this._workerCached.delete(mesh);
   }
 
+  /** 原地更新方向元组，避免旋转/重排时重复分配 3 元数组 */
+  private _setDir(pc: THREE.Object3D, ux: number, uy: number, uz: number): void {
+    const prev = this._lastDirs.get(pc);
+    if (prev) {
+      prev[0] = ux;
+      prev[1] = uy;
+      prev[2] = uz;
+    } else {
+      this._lastDirs.set(pc, [ux, uy, uz]);
+    }
+  }
+
   /**
    * 按当前真实视线方向重排所有可见泼溅瓦片：
+   * - 相机静止且无新瓦片注册时，入口直接 `view.equals(_lastView)` O(1) 短路零遍历；
    * - 纯平移 / 缩放（左键拖拽、滚轮缩放）局部视线方向不变，0 开销跳过；
    * - 右键旋转相机时，通过多核 Worker 池后台并行基数排序 + 单通道 `iOrder` 回写，主线程零阻塞。
    */
   sort(camera: THREE.Camera | null, collections: readonly Iterable<THREE.Object3D>[]): void {
     if (!camera) return;
     const view = extractSortViewMatrix(camera, this._view);
+    if (this._sorted && view.equals(this._lastView)) return;
     const asyncEnabled = typeof this._requestRepaint === 'function';
     let firstRevealSplats = 0;
+    let hasHidden = false;
+    let deferred = false;
     let fallbacks: Array<{
       mesh: THREE.Mesh;
       dot: number;
@@ -140,7 +156,12 @@ export class SplatLayer {
     for (const collection of collections) {
       for (const pc of collection) {
         if (!(pc.userData as { isGaussianSplat?: boolean }).isGaussianSplat) continue;
-        if (!isAncestryVisible(pc)) continue;
+        if (!isAncestryVisible(pc)) {
+          // 存在暂时隐藏的泼溅瓦片（例如 LOD 过渡中）：不能把 _sorted 钉成 true，
+          // 否则它稍后翻回 visible = true 时若相机未动会错过补排
+          hasHidden = true;
+          continue;
+        }
 
         _localView.multiplyMatrices(view, pc.matrixWorld);
         const e = _localView.elements;
@@ -161,7 +182,7 @@ export class SplatLayer {
         if (!asyncEnabled) {
           sortSplatMesh(mesh, view);
           this._sortedOnce.add(pc);
-          this._lastDirs.set(pc, [ux, uy, uz]);
+          this._setDir(pc, ux, uy, uz);
           continue;
         }
 
@@ -175,7 +196,7 @@ export class SplatLayer {
           sortSplatMesh(mesh, view);
           firstRevealSplats += Math.max(0, count);
           this._sortedOnce.add(pc);
-          this._lastDirs.set(pc, [ux, uy, uz]);
+          this._setDir(pc, ux, uy, uz);
           continue;
         }
         this._sortedOnce.add(pc);
@@ -188,7 +209,7 @@ export class SplatLayer {
           const worker = pool?.acquirePinned(meshId) ?? null;
           if (worker) {
             this._inFlight.add(pc);
-            this._lastDirs.set(pc, [ux, uy, uz]);
+            this._setDir(pc, ux, uy, uz);
             const needPositions = this._workerCached.get(pc) !== worker;
             if (needPositions) this._workerCached.set(pc, worker);
             worker
@@ -236,7 +257,6 @@ export class SplatLayer {
     if (fallbacks && fallbacks.length > 0) {
       fallbacks.sort((a, b) => a.dot - b.dot);
       const t0 = performance.now();
-      let deferred = false;
       for (let i = 0; i < fallbacks.length; i++) {
         if (i > 0 && performance.now() - t0 >= FALLBACK_FRAME_BUDGET_MS) {
           deferred = true;
@@ -244,12 +264,12 @@ export class SplatLayer {
         }
         const item = fallbacks[i]!;
         sortSplatMesh(item.mesh, view);
-        this._lastDirs.set(item.mesh, [item.ux, item.uy, item.uz]);
+        this._setDir(item.mesh, item.ux, item.uy, item.uz);
       }
       if (deferred) this._requestRepaint?.();
     }
 
     this._lastView.copy(view);
-    this._sorted = true;
+    this._sorted = !hasHidden && !deferred;
   }
 }

@@ -193,8 +193,10 @@ export class MeshBVH {
 
     build(0, triCount);
 
-    this.bounds = bounds.subarray(0, nextNode * 6);
-    this.meta = meta.subarray(0, nextNode * 2);
+    const usedBounds = nextNode * 6;
+    const usedMeta = nextNode * 2;
+    this.bounds = bounds.length > usedBounds ? bounds.slice(0, usedBounds) : bounds;
+    this.meta = meta.length > usedMeta ? meta.slice(0, usedMeta) : meta;
     this.triOrder = triOrder;
     this.nodeCount = nextNode;
   }
@@ -286,6 +288,80 @@ export class MeshBVH {
       y: oy + dy * bestT,
       z: oz + dz * bestT,
     };
+  }
+
+  /**
+   * 沿局部空间射线求**全部**交点（供穿透拾取 `drillPick` 使用），追加到 `out` 并返回。
+   */
+  raycastAll(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxT: number,
+    side: THREE.Side = THREE.FrontSide,
+    out: BVHRayHit[] = []
+  ): BVHRayHit[] {
+    const invX = 1 / dx;
+    const invY = 1 / dy;
+    const invZ = 1 / dz;
+
+    const bounds = this.bounds;
+    const meta = this.meta;
+    const triOrder = this.triOrder;
+    const pos = this._pos;
+    const stride = this._posStride;
+    const idx = this._idx;
+
+    if (slabHit(bounds, 0, ox, oy, oz, invX, invY, invZ, maxT) === Infinity) {
+      return out;
+    }
+
+    const stack = _bvhStack;
+    let sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+      const nodeIdx = stack[--sp]!;
+      const m1 = meta[nodeIdx * 2 + 1]!;
+      if (m1 >= 0) {
+        const start = meta[nodeIdx * 2]!;
+        const end = start + m1;
+        for (let i = start; i < end; i++) {
+          const tIdx = triOrder[i]!;
+          const b = tIdx * 3;
+          const i0 = (idx ? idx[b]! : b) * stride;
+          const i1 = (idx ? idx[b + 1]! : b + 1) * stride;
+          const i2 = (idx ? idx[b + 2]! : b + 2) * stride;
+          const hitT = intersectTriangle(
+            ox, oy, oz, dx, dy, dz,
+            pos[i0]!, pos[i0 + 1]!, pos[i0 + 2]!,
+            pos[i1]!, pos[i1 + 1]!, pos[i1 + 2]!,
+            pos[i2]!, pos[i2 + 1]!, pos[i2 + 2]!,
+            side,
+            maxT
+          );
+          if (hitT <= maxT) {
+            out.push({
+              distance: hitT,
+              faceIndex: tIdx,
+              x: ox + dx * hitT,
+              y: oy + dy * hitT,
+              z: oz + dz * hitT,
+            });
+          }
+        }
+      } else {
+        const leftIdx = nodeIdx + 1;
+        const rightIdx = meta[nodeIdx * 2]!;
+        if (slabHit(bounds, rightIdx * 6, ox, oy, oz, invX, invY, invZ, maxT) <= maxT) {
+          stack[sp++] = rightIdx;
+        }
+        if (slabHit(bounds, leftIdx * 6, ox, oy, oz, invX, invY, invZ, maxT) <= maxT) {
+          stack[sp++] = leftIdx;
+        }
+      }
+    }
+
+    return out;
   }
 }
 

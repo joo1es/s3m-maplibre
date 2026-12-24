@@ -42,6 +42,7 @@ import { dirOf, resolveUrl } from './url.js';
  */
 import { perf } from '../core/perf.js';
 import type { TileCache } from '../core/TileCache.js';
+import { parseTexblockWithWorker } from '../worker/S3MWorkerClient.js';
 
 export interface BlockAtlasHost {
   /** 原始图像 / leaf 记录缓存容量上限（`S3MTileset.maxImageCache`，运行时可调） */
@@ -461,6 +462,12 @@ export class BlockAtlas {
   /** 单次 `.texblock` 请求默认超时（15 秒），与瓦片取源超时口径一致 */
   static readonly LEAF_TIMEOUT_MS = 15_000;
 
+  private async _parseTexblockOffThread(buf: ArrayBuffer): Promise<S3MBlockAtlasImage[][]> {
+    const viaWorker = await parseTexblockWithWorker(buf, false);
+    if (viaWorker) return viaWorker;
+    return parseTexblockSegments(buf);
+  }
+
   private async _fetchTexblockSegments(baseUrl: string, rel: string): Promise<{ url: string; segments: S3MBlockAtlasImage[][] }> {
     const url = resolveUrl(dirOf(baseUrl), rel);
     if (!url) throw new Error('无法拼出 URL');
@@ -469,7 +476,7 @@ export class BlockAtlas {
       const cached = await tileCache.get(url);
       if (this.host.signal?.()?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
       if (cached) {
-        return { url, segments: await parseTexblockSegments(cached) };
+        return { url, segments: await this._parseTexblockOffThread(cached) };
       }
     }
     const masterSig = this.host.signal?.();
@@ -511,7 +518,7 @@ export class BlockAtlas {
       this._leafLastStatus.delete(rel);
       // 共享图集复用率远高于单块深层叶子，以 tier=1 异步落盘
       if (tileCache) tileCache.put(url, rawBuf, 1);
-      return { url, segments: await parseTexblockSegments(rawBuf) };
+      return { url, segments: await this._parseTexblockOffThread(rawBuf) };
     } catch (e) {
       if (!this.host.signal?.()?.aborted) {
         this._leafAttempts.set(rel, attempt + 1);

@@ -438,7 +438,8 @@ export function buildFeatureEdgeSegments(
   geometry: THREE.BufferGeometry,
   ranges?: EdgeVertexRange[] | null,
   creaseAngle = 40,
-  outNormals?: number[]
+  outNormals?: number[],
+  outBatchIds?: number[]
 ): Float32Array | null {
   const position = geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
   if (!position) return null;
@@ -503,9 +504,28 @@ export function buildFeatureEdgeSegments(
   }
 
   const normals = new Float32Array(triCount * 3);
-  // key → 首次出现的三角形号；-1 已判定为折边，-2 已判定为平面内部边
-  const seen = new Map<number, number>();
-  const span = total + 1;
+  // 开放寻址整型边哈希表（替代 JS Map<number, number> 装箱与浮点乘除）：
+  // triCount 个三角形最多 3×triCount 条边，容量取 >= triCount*4 的 2 的幂保证负载因子 <= 0.75。
+  let edgeCap = 64;
+  const minEdgeCap = triCount * 4;
+  while (edgeCap < minEdgeCap) edgeCap *= 2;
+  const edgeMask = edgeCap - 1;
+  const edgeLo = new Int32Array(edgeCap).fill(-1);
+  const edgeHi = new Int32Array(edgeCap);
+  // >=0 首次出现的三角形号；-1 已判定为折边，-2 已判定为平面内部边
+  const edgeVal = new Int32Array(edgeCap);
+
+  const bidAttr = outBatchIds
+    ? (geometry.getAttribute('aBatchId') as THREE.BufferAttribute | undefined)
+    : undefined;
+  const bidValid = !!bidAttr && bidAttr.count === total;
+  const bidDirect =
+    bidValid &&
+    !(bidAttr as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute &&
+    bidAttr.itemSize >= 1;
+  const bidArr = bidDirect ? (bidAttr.array as ArrayLike<number>) : null;
+  const bidStride = bidAttr ? bidAttr.itemSize : 1;
+
   const out: number[] = [];
   const cosLimit = Math.cos((creaseAngle * Math.PI) / 180);
   let tri = -1;
@@ -517,8 +537,11 @@ export function buildFeatureEdgeSegments(
     if (out.length >= MAX_EDGE_SEGMENTS * 6) return false;
     const a = repIdx(lo);
     const b = repIdx(hi);
-    out.push(px[a], py[a], pz[a], px[b], py[b], pz[b]);
+    out.push(px[a]!, py[a]!, pz[a]!, px[b]!, py[b]!, pz[b]!);
     outNormals?.push(ex, ey, ez, ex, ey, ez);
+    if (outBatchIds) {
+      outBatchIds.push(bidValid ? (bidArr ? bidArr[a * bidStride]! : bidAttr!.getX(a)) : -1);
+    }
     return true;
   };
 
@@ -526,49 +549,60 @@ export function buildFeatureEdgeSegments(
     if (a === b) return;
     const lo = a < b ? a : b;
     const hi = a < b ? b : a;
-    const key = lo * span + hi;
-    const first = seen.get(key);
-    if (first === undefined) {
-      seen.set(key, tri);
-      return;
-    }
-    if (first < 0) return;
-    // 与首个共用该边的三角形比夹角（<= 与 THREE.EdgesGeometry 的 dot <= thresholdDot 口径严格一致）
-    const dot = nx * normals[first * 3] + ny * normals[first * 3 + 1] + nz * normals[first * 3 + 2];
-    if (dot <= cosLimit) {
-      // 两面的平均法线就是这条棱「往外」的方向；两面接近反向时退回当前面法线
-      let ex = normals[first * 3] + nx;
-      let ey = normals[first * 3 + 1] + ny;
-      let ez = normals[first * 3 + 2] + nz;
-      const l = Math.hypot(ex, ey, ez);
-      if (l > 1e-9) {
-        ex /= l;
-        ey /= l;
-        ez /= l;
-      } else {
-        ex = nx;
-        ey = ny;
-        ez = nz;
+    let h = Math.imul(lo, 73856093) ^ Math.imul(hi, 19349663);
+    h ^= h >>> 16;
+    let slot = h & edgeMask;
+    while (true) {
+      const eLo = edgeLo[slot]!;
+      if (eLo === -1) {
+        edgeLo[slot] = lo;
+        edgeHi[slot] = hi;
+        edgeVal[slot] = tri;
+        return;
       }
-      emit(lo, hi, ex, ey, ez);
-      seen.set(key, -1);
-    } else {
-      seen.set(key, -2);
+      if (eLo === lo && edgeHi[slot] === hi) {
+        const first = edgeVal[slot]!;
+        if (first < 0) return;
+        // 与首个共用该边的三角形比夹角（<= 与 THREE.EdgesGeometry 的 dot <= thresholdDot 口径严格一致）
+        const dot = nx * normals[first * 3]! + ny * normals[first * 3 + 1]! + nz * normals[first * 3 + 2]!;
+        if (dot <= cosLimit) {
+          // 两面的平均法线就是这条棱「往外」的方向；两面接近反向时退回当前面法线
+          let ex = normals[first * 3]! + nx;
+          let ey = normals[first * 3 + 1]! + ny;
+          let ez = normals[first * 3 + 2]! + nz;
+          const l = Math.hypot(ex, ey, ez);
+          if (l > 1e-9) {
+            ex /= l;
+            ey /= l;
+            ez /= l;
+          } else {
+            ex = nx;
+            ey = ny;
+            ez = nz;
+          }
+          emit(lo, hi, ex, ey, ez);
+          edgeVal[slot] = -1;
+        } else {
+          edgeVal[slot] = -2;
+        }
+        return;
+      }
+      slot = (slot + 1) & edgeMask;
     }
   };
 
   for (tri = 0; tri < triCount; tri++) {
-    const i0 = idxArr ? idxArr[tri * 3] : tri * 3;
-    const i1 = idxArr ? idxArr[tri * 3 + 1] : tri * 3 + 1;
-    const i2 = idxArr ? idxArr[tri * 3 + 2] : tri * 3 + 2;
+    const i0 = idxArr ? idxArr[tri * 3]! : tri * 3;
+    const i1 = idxArr ? idxArr[tri * 3 + 1]! : tri * 3 + 1;
+    const i2 = idxArr ? idxArr[tri * 3 + 2]! : tri * 3 + 2;
     if (mask && !(mask[i0] && mask[i1] && mask[i2])) continue;
 
-    const e1x = px[i1] - px[i0];
-    const e1y = py[i1] - py[i0];
-    const e1z = pz[i1] - pz[i0];
-    const e2x = px[i2] - px[i0];
-    const e2y = py[i2] - py[i0];
-    const e2z = pz[i2] - pz[i0];
+    const e1x = px[i1]! - px[i0]!;
+    const e1y = py[i1]! - py[i0]!;
+    const e1z = pz[i1]! - pz[i0]!;
+    const e2x = px[i2]! - px[i0]!;
+    const e2y = py[i2]! - py[i0]!;
+    const e2z = pz[i2]! - pz[i0]!;
     nx = e1y * e2z - e1z * e2y;
     ny = e1z * e2x - e1x * e2z;
     nz = e1x * e2y - e1y * e2x;
@@ -589,11 +623,13 @@ export function buildFeatureEdgeSegments(
   }
 
   // 只出现一次的边 = 边界边（洞口、女儿墙顶沿等），保留
-  for (const [key, first] of seen) {
+  for (let slot = 0; slot < edgeCap; slot++) {
+    const lo = edgeLo[slot]!;
+    if (lo === -1) continue;
+    const first = edgeVal[slot]!;
     if (first < 0) continue;
-    const lo = Math.floor(key / span);
-    const hi = key - lo * span;
-    if (!emit(lo, hi, normals[first * 3], normals[first * 3 + 1], normals[first * 3 + 2])) break;
+    const hi = edgeHi[slot]!;
+    if (!emit(lo, hi, normals[first * 3]!, normals[first * 3 + 1]!, normals[first * 3 + 2]!)) break;
   }
 
   return out.length > 0 ? new Float32Array(out) : null;

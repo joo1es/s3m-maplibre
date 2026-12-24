@@ -596,6 +596,11 @@ export class S3MTileset {
   private readonly _parentOf = new Map<string, string>();
   /** 非根瓦片 URL → 所属根瓦片 URL，用于避免已细分根被淘汰后在子瓦仍驻留时无限重下 */
   private readonly _rootOf = new Map<string, string>();
+  /** `_pumpRoots` 稳态缓存：已驻留子孙所属根集合，仅在 nodes / _rootOf 变动时重算 */
+  private readonly _activeRootsCache = new Set<string>();
+  private _activeRootsDirty = true;
+  private _activeRootsNodesSize = -1;
+  private _activeRootsMapSize = -1;
   private _frame = 0;
   /** 格式类永久错误只向上报一次，避免整棵瓦片树刷同样的日志 */
   private _permanentReported = false;
@@ -1327,19 +1332,25 @@ export class S3MTileset {
     if (this._queue.length === 0) return null;
 
     let pruned = false;
-    for (let i = this._queue.length - 1; i >= 0; i--) {
+    let write = 0;
+    for (let i = 0; i < this._queue.length; i++) {
       const u = this._queue[i]!;
-      if (this._rootUrlSet.has(u)) continue;
-      const pUrl = this._parentOf.get(u);
-      if (!pUrl) continue;
-      const pNode = this.nodes.get(pUrl);
-      if (pNode && pNode.needRefine === false) {
-        this._queue.splice(i, 1);
-        this._queueSet.delete(u);
-        this._queuePriority.delete(u);
-        pruned = true;
+      if (!this._rootUrlSet.has(u)) {
+        const pUrl = this._parentOf.get(u);
+        if (pUrl) {
+          const pNode = this.nodes.get(pUrl);
+          if (pNode && pNode.needRefine === false) {
+            this._queueSet.delete(u);
+            this._queuePriority.delete(u);
+            pruned = true;
+            continue;
+          }
+        }
       }
+      if (write !== i) this._queue[write] = u;
+      write++;
     }
+    if (write !== this._queue.length) this._queue.length = write;
 
     if (this._queue.length === 0) {
       if (pruned) this._onProgress(this.stats);
@@ -1562,6 +1573,31 @@ export class S3MTileset {
       }
 
       if (isBlock) unpackBlockTextures(tile as S3MBlockTile);
+      // 收窄驻留网格上的 geoRef / geoByBatchId，仅保留 pickInfo 供拾取/样式使用，
+      // 彻底断开对原始 vertexPackage / indexPackages（及其指向整份解压 S3MB ArrayBuffer 的 subarray）的强引用；
+      // 绝不原地改写 tile.geoPackage 以免破坏 _groupCache 复用。
+      group?.traverse?.((obj: any) => {
+        const ud = obj?.userData;
+        if (!ud) return;
+        if (ud.tileRef !== undefined) delete ud.tileRef;
+        if (ud.geoRef && (ud.geoRef.vertexPackage !== undefined || ud.geoRef.indexPackages !== undefined)) {
+          ud.geoRef = ud.geoRef.pickInfo ? { pickInfo: ud.geoRef.pickInfo } : null;
+        }
+        if (ud.geoByBatchId instanceof Map) {
+          const slimMap = new Map<number, { pickInfo?: unknown }>();
+          const seen = new Map<object, { pickInfo?: unknown }>();
+          for (const [bid, g] of ud.geoByBatchId) {
+            if (!g?.pickInfo) continue;
+            let slim = seen.get(g);
+            if (!slim) {
+              slim = { pickInfo: g.pickInfo };
+              seen.set(g, slim);
+            }
+            slimMap.set(bid, slim);
+          }
+          ud.geoByBatchId = slimMap;
+        }
+      });
       const slimTile: ParsedTile = {
         version: tile.version,
         compressedType: tile.compressedType,
@@ -1606,6 +1642,7 @@ export class S3MTileset {
       };
 
       this.nodes.set(url, node);
+      this._activeRootsDirty = true;
       // 纹理引用计数必须在 `nodes.set()` **之后**登记：`registerTileTextures` 会把
       // keys 同时挂到节点上（`node.textureKeys`），节点还不存在的时候就登记，
       // 一是节点拿不到 keys，二是这中间一旦抛异常，已递增的 `_textureRefs` 永不递减
@@ -1786,20 +1823,26 @@ export class S3MTileset {
    */
   private _pruneStaleRequests(): boolean {
     let pruned = false;
-    for (let i = this._queue.length - 1; i >= 0; i--) {
+    let write = 0;
+    for (let i = 0; i < this._queue.length; i++) {
       const u = this._queue[i]!;
-      if (this._rootUrlSet.has(u)) continue;
-      const pUrl = this._parentOf.get(u);
-      if (!pUrl) continue;
-      const pNode = this.nodes.get(pUrl);
-      if (pNode && pNode.needRefine === false) {
-        this._queue.splice(i, 1);
-        this._queueSet.delete(u);
-        this._queuePriority.delete(u);
-        this._prunedStaleCount++;
-        pruned = true;
+      if (!this._rootUrlSet.has(u)) {
+        const pUrl = this._parentOf.get(u);
+        if (pUrl) {
+          const pNode = this.nodes.get(pUrl);
+          if (pNode && pNode.needRefine === false) {
+            this._queueSet.delete(u);
+            this._queuePriority.delete(u);
+            this._prunedStaleCount++;
+            pruned = true;
+            continue;
+          }
+        }
       }
+      if (write !== i) this._queue[write] = u;
+      write++;
     }
+    if (write !== this._queue.length) this._queue.length = write;
     for (const [inUrl, ctrl] of this._tileAborts) {
       if (this._rootUrlSet.has(inUrl)) continue;
       const pUrl = this._parentOf.get(inUrl);
@@ -1815,27 +1858,41 @@ export class S3MTileset {
   }
 
   private _pumpRoots(isVisible?: TileVisibilityTest): void {
-    if (this._rootCandidates.length === 0) return;
-    const keep: RootCandidate[] = [];
+    const cands = this._rootCandidates;
+    if (cands.length === 0) return;
+
     let activeRoots: Set<string> | null = null;
     if (this._rootOf.size > 0 && this.nodes.size > 0) {
-      activeRoots = new Set<string>();
-      for (const nodeUrl of this.nodes.keys()) {
-        const r = this._rootOf.get(nodeUrl);
-        if (r) activeRoots.add(r);
+      if (
+        this._activeRootsDirty ||
+        this.nodes.size !== this._activeRootsNodesSize ||
+        this._rootOf.size !== this._activeRootsMapSize
+      ) {
+        this._activeRootsCache.clear();
+        for (const nodeUrl of this.nodes.keys()) {
+          const r = this._rootOf.get(nodeUrl);
+          if (r) this._activeRootsCache.add(r);
+        }
+        this._activeRootsNodesSize = this.nodes.size;
+        this._activeRootsMapSize = this._rootOf.size;
+        this._activeRootsDirty = false;
       }
+      activeRoots = this._activeRootsCache;
     }
 
-    for (let i = 0; i < this._rootCandidates.length; i++) {
-      const c = this._rootCandidates[i]!;
+    let write = 0;
+    for (let i = 0; i < cands.length; i++) {
+      const c = cands[i]!;
       // 该根的后代仍在 nodes 中驻留时，不要重新下载根瓦片，避免与预算淘汰形成无限抖动
       if (activeRoots?.has(c.url)) {
-        keep.push(c);
+        if (write !== i) cands[write] = c;
+        write++;
         continue;
       }
       // 视锥外的留到池里：转身之前不请求，这是唯一该省的部分
       if (Number.isFinite(c.radius) && isVisible && !isVisible(c.center, c.radius)) {
-        keep.push(c);
+        if (write !== i) cands[write] = c;
+        write++;
         continue;
       }
 
@@ -1851,10 +1908,11 @@ export class S3MTileset {
       ) {
         continue;
       }
-      keep.push(c);
+      if (write !== i) cands[write] = c;
+      write++;
     }
 
-    this._rootCandidates = keep;
+    if (write !== cands.length) cands.length = write;
   }
 
   /**
@@ -2153,6 +2211,8 @@ export class S3MTileset {
     this._retryCount.clear();
     this._lastStatus.clear();
     this._rootOf.clear();
+    this._activeRootsCache.clear();
+    this._activeRootsDirty = true;
     this._source.dispose();
     for (const node of this.nodes.values()) disposeSubtree(node.group);
     this._budget.disposeAllTrackedTextures();

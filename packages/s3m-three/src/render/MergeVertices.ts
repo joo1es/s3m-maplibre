@@ -30,8 +30,11 @@ function mergeVerticesByPositionFallback(
   pos: THREE.BufferAttribute,
   inv: number
 ): THREE.BufferGeometry {
+  const bid = geometry.getAttribute('aBatchId') as THREE.BufferAttribute | undefined;
+  const hasBid = !!bid && bid.count === pos.count;
   const map = new Map<string, number>();
   const out: number[] = [];
+  const outBatch: number[] | null = hasBid ? [] : null;
   const remap = new Int32Array(pos.count);
 
   for (let i = 0; i < pos.count; i++) {
@@ -43,6 +46,7 @@ function mergeVerticesByPositionFallback(
     if (id === undefined) {
       id = out.length / 3;
       out.push(x, y, z);
+      if (outBatch) outBatch.push(bid!.getX(i));
       map.set(key, id);
     }
     remap[i] = id;
@@ -57,6 +61,9 @@ function mergeVerticesByPositionFallback(
 
   const welded = new THREE.BufferGeometry();
   welded.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+  if (outBatch) {
+    welded.setAttribute('aBatchId', new THREE.Float32BufferAttribute(outBatch, 1));
+  }
   welded.setIndex(new THREE.BufferAttribute(outIndex, 1));
   return welded;
 }
@@ -85,6 +92,17 @@ export function mergeVerticesByPosition(
   const outPos = new Float32Array(count * 3);
   const remap = new Int32Array(count);
   let unique = 0;
+
+  // 透传 aBatchId：让棱线提取一步拿到每段 batchId，省掉整张网格的二次空间哈希回查
+  const bid = geometry.getAttribute('aBatchId') as THREE.BufferAttribute | undefined;
+  const hasBid = !!bid && bid.count === count;
+  const outBatch = hasBid ? new Float32Array(count) : null;
+  const bidDirect =
+    hasBid &&
+    !(bid as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute &&
+    bid.itemSize >= 1;
+  const bidArr = bidDirect ? (bid.array as ArrayLike<number>) : null;
+  const bidStride = bid ? bid.itemSize : 1;
 
   const isDirect = !(pos as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute && pos.itemSize >= 3;
   const arr = isDirect ? (pos.array as ArrayLike<number>) : null;
@@ -122,6 +140,7 @@ export function mergeVerticesByPosition(
         outPos[o] = x;
         outPos[o + 1] = y;
         outPos[o + 2] = z;
+        if (outBatch) outBatch[id] = bidArr ? bidArr[i * bidStride]! : bid!.getX(i);
         break;
       }
       if (qx[existing] === ix && qy[existing] === iy && qz[existing] === iz) {
@@ -150,6 +169,9 @@ export function mergeVerticesByPosition(
 
   const welded = new THREE.BufferGeometry();
   welded.setAttribute('position', new THREE.BufferAttribute(outPos.subarray(0, unique * 3), 3));
+  if (outBatch) {
+    welded.setAttribute('aBatchId', new THREE.BufferAttribute(outBatch.subarray(0, unique), 1));
+  }
   welded.setIndex(new THREE.BufferAttribute(outIndex, 1));
   return welded;
 }

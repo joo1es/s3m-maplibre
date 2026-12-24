@@ -648,11 +648,83 @@ export class PickService {
     const ray = this.getRayAt(x, y);
     if (!ray) return [];
 
-    const raycaster = new THREE.Raycaster();
-    raycaster.ray.copy(ray);
+    const meshes = this._visiblePickableMeshes();
+    if (!meshes.length) return [];
 
-    const hits = raycaster.intersectObjects(this._visiblePickableMeshes(), false);
+    const raycaster = this._rcScratch;
+    raycaster.ray.copy(ray);
+    raycaster.near = 0;
+    raycaster.far = Infinity;
+
+    const ox = ray.origin.x, oy = ray.origin.y, oz = ray.origin.z;
+    const dx = ray.direction.x, dy = ray.direction.y, dz = ray.direction.z;
+    const worldSphere = this._worldSphereScratch;
+    const hits: THREE.Intersection[] = [];
+    const bvhHits: Array<{ distance: number; faceIndex: number; x: number; y: number; z: number }> = [];
+
+    for (let i = 0; i < meshes.length; i++) {
+      const mesh = meshes[i]!;
+      const ud = mesh.userData as MeshUserData;
+      const isInstanced = (mesh as THREE.InstancedMesh).isInstancedMesh === true;
+      const isSplat = ud.isGaussianSplat === true;
+
+      // 普通静态网格先做世界包围球粗筛，过滤掉射线不经过的绝大多数瓦片
+      if (!isInstanced && !isSplat) {
+        const geo = mesh.geometry;
+        if (!geo) continue;
+        if (geo.boundingSphere === null) geo.computeBoundingSphere();
+        const bs = geo.boundingSphere;
+        if (bs) {
+          worldSphere.copy(bs).applyMatrix4(mesh.matrixWorld);
+          const vx = worldSphere.center.x - ox;
+          const vy = worldSphere.center.y - oy;
+          const vz = worldSphere.center.z - oz;
+          const tca = vx * dx + vy * dy + vz * dz;
+          const r2 = worldSphere.radius * worldSphere.radius;
+          const d2 = vx * vx + vy * vy + vz * vz - tca * tca;
+          if (d2 > r2) continue;
+          const thc = Math.sqrt(r2 - d2);
+          if (tca + thc < 0) continue;
+        }
+
+        const mat = mesh.material;
+        if (mesh.raycast === THREE.Mesh.prototype.raycast && mat && !Array.isArray(mat)) {
+          const bvh = getOrBuildMeshBVH(geo);
+          if (bvh) {
+            this._invMatScratch.copy(mesh.matrixWorld).invert();
+            this._localRayScratch.copy(ray).applyMatrix4(this._invMatScratch);
+            bvhHits.length = 0;
+            bvh.raycastAll(
+              this._localRayScratch.origin.x,
+              this._localRayScratch.origin.y,
+              this._localRayScratch.origin.z,
+              this._localRayScratch.direction.x,
+              this._localRayScratch.direction.y,
+              this._localRayScratch.direction.z,
+              Infinity,
+              mat.side,
+              bvhHits
+            );
+            for (let k = 0; k < bvhHits.length; k++) {
+              const h = bvhHits[k]!;
+              const pt = new THREE.Vector3(h.x, h.y, h.z).applyMatrix4(mesh.matrixWorld);
+              hits.push({
+                distance: pt.distanceTo(ray.origin),
+                point: pt,
+                object: mesh,
+                faceIndex: h.faceIndex,
+              } as THREE.Intersection);
+            }
+            continue;
+          }
+        }
+      }
+
+      raycaster.intersectObject(mesh, false, hits);
+    }
+
     if (!hits.length) return [];
+    if (hits.length > 1) hits.sort((a, b) => a.distance - b.distance);
 
     const results: PickResult[] = [];
     const seenSmids = new Set<number>();
@@ -827,8 +899,8 @@ export class PickService {
           }
 
           corner.applyMatrix4(mesh.matrixWorld);
-          this.host.toCanonicalScene(corner, mesh);
-          const [lng, lat] = this._enuToLngLat(corner.x, corner.y);
+          const canon = this.host.toCanonicalScene(corner, mesh);
+          const [lng, lat] = this._enuToLngLat(canon.x, canon.y);
           if (lng < minLng) minLng = lng;
           if (lng > maxLng) maxLng = lng;
           if (lat < minLat) minLat = lat;

@@ -424,7 +424,7 @@ function copyAttrBlock(
 function mergeCandidates(candidates: Candidate[]): PrimitiveData {
   let totalVertices = 0;
   let totalIndices = 0;
-  let hasNormal = false, hasUv = false, hasUv1 = false, hasAtlas = false, hasTexZ = false;
+  let hasNormal = false, hasUv = false, hasUv1 = false, hasAtlas = false, hasAtlasSec = false, hasTexZ = false;
 
   for (const c of candidates) {
     totalVertices += c.vertexCount;
@@ -433,6 +433,7 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
     if (c.attrs.uv) hasUv = true;
     if (c.attrs.uv1) hasUv1 = true;
     if (c.attrs.aAtlasRect) hasAtlas = true;
+    if (c.attrs.aAtlasRect1) hasAtlasSec = true;
     if (c.attrs.aTexCoordZ) hasTexZ = true;
   }
 
@@ -448,8 +449,8 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
   const mergedColor = plainF32(totalVertices * 4, 4);
   const mergedBatchId = plainF32(totalVertices, 1);
   const mergedRect0 = hasAtlas ? plainF32(totalVertices * 4, 4) : null;
-  const mergedRect1 = hasAtlas ? plainF32(totalVertices * 4, 4) : null;
-  const mergedSecUv = hasAtlas ? plainF32(totalVertices * 2, 2) : null;
+  const mergedRect1 = hasAtlasSec ? plainF32(totalVertices * 4, 4) : null;
+  const mergedSecUv = hasAtlasSec ? plainF32(totalVertices * 2, 2) : null;
   const mergedTexZ = hasTexZ ? plainF32(totalVertices, 1) : null;
   const mergedIndices = (totalVertices > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices)) as Uint16Array | Uint32Array;
 
@@ -631,16 +632,14 @@ function assembleSkeleton(
   if (uv1Data) attrs.uv1 = uv1Data;
   if (texCoordZData) attrs.aTexCoordZ = texCoordZData;
 
-  // S3MBLOCK 图集：逐顶点带子区域矩形；烘焙图用第二套 UV（aSecUv）
+  // S3MBLOCK 图集：逐顶点带子区域矩形；仅当存在第二套烘焙图集（rects.uv2 && uv1Data）时才分配 aAtlasRect1 / aSecUv，
+  // 避免无烘焙图的常规瓦片白白分配并上传 24 B/顶点的零缓冲。
   const rects = tile.atlasRects?.[name];
   if (rects) {
     attrs.aAtlasRect = plainF32(rects.uv ?? vertexCount * 4, 4);
     if (rects.uv2 && uv1Data) {
       attrs.aAtlasRect1 = plainF32(rects.uv2, 4);
       attrs.aSecUv = { ...uv1Data };
-    } else {
-      attrs.aAtlasRect1 = plainF32(vertexCount * 4, 4);
-      attrs.aSecUv = attrs.uv ?? plainF32(vertexCount * 2, 2);
     }
   }
 
