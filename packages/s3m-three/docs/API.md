@@ -1815,21 +1815,56 @@ buildAttributes({ smid, box, triangles, floorHeight })  // → S3MFeatureAttribu
 
 实测（上海某区，5 数据集叠加，45 万三角面，1440×900）：**85~90 fps**。
 
-### 移动端 / 差设备
+### 场景推荐配置
 
-库本身不检测设备，所有刹车都由接入方按档位决定，**默认全部不启用，行为与旧版一致**：
+库本身不做设备嗅探，所有刹车**默认全部关闭**（不传参时行为与旧版逐字一致）。以下三套常见生产环境的显式配置可直接复制到业务代码里按自身数据微调：
 
 ```ts
-// 低端档
+// 1. 移动端 / iOS Safari（3x 屏、无 S3TC 回退 RGBA 时防单页显存闪退）
 new S3MLayer({
-  lodPixelRatioCap: 2,      // 3x 屏 → 判定高度 2556 压到 ~1704，少约半层细化
-  maxTriangles: 800_000,    // 驻留面数超了就淘汰最久没用的瓦片
+  configUrl,
+  lodPixelRatioCap: 2,          // 3x 屏 → 判定高度 2556 压到 ~1704，少约半层细化
+  maxMemory: 128 * 1024 * 1024, // 无 S3TC 回退 RGBA（显存 4~5x）时的防闪退底线
+  maxTriangles: 800_000,        // 驻留面数超了就淘汰最久没用的瓦片
   maxTiles: 40,
-  maxConcurrent: 2,         // 并发 4 → 2：Worker 省了解析，但几何组装与纹理上传仍在主线程
-  anisotropyCap: 4,         // 各向异性 16 → 4
-  maxTextureSize: 1024,     // 纹理长边 2048 → 1024，显存降到 1/4
+  maxTextureSize: 1024,         // 非图集 RGBA 长边 2048 → 1024，显存降到 1/4
+  maxImageCache: 48,            // 限制已解码贴图驻留张数
+  anisotropyCap: 4,             // 各向异性 16 → 4
+  maxConcurrent: 2,             // 并发 4 → 2，降低主线程上传尖峰
+  movingSliceBudgetMs: 2,       // 漫游期间每帧切片预算收紧到 2ms
+  materialQuality: 'lambert',   // 去掉 PBR GGX 与环境球谐，片元约省一半
+});
+
+// 2. 弱网 / 跨公网 iServer（二次访问走本地缓存，防请求雪崩）
+new S3MLayer({
+  configUrl,
+  tileCache: true,              // 开启 IndexedDB 本地持久化缓存
+  maxConcurrent: 2,
+  maxGlobalConcurrent: 4,       // 多数据集共用并发上限，不挤占底图与业务接口
+  maxEnqueuePerFrame: 4,        // 摊平停手瞬间的批量入队峰值
+  tileTimeoutMs: 25_000,        // 高 RTT 下避免正常大瓦片被误判超时
+  movingSliceBudgetMs: 3,
+});
+
+// 3. 超大城市场景 / 多数据集叠加（CBD + 倾斜摄影 + BIM 同屏）
+new S3MLayer({
+  datasets,
+  totalMaxTiles: 96,            // 跨可见数据集均衡分配总瓦片预算
+  maxTiles: 48,
+  maxTriangles: 1_200_000,
+  maxMemory: 512 * 1024 * 1024,
+  maxImageCache: 96,
+  maxGlobalConcurrent: 6,
+  maxEnqueuePerFrame: 6,
+  loadSliceBudgetMs: 6,
+  movingSliceBudgetMs: 2,
+  cullRefine: true,             // 跳过视锥外细化，减少转头无效下载
 });
 ```
+
+> **为什么移动端必须带上 `maxMemory`**：桌面 GPU 普遍支持 `WEBGL_compressed_texture_s3tc`，DXT1/DXT5 可直传显存；但 iOS Safari 与大量安卓机缺少 S3TC 扩展，纹理会回退软解成 4 B/px RGBA，实测显存直接放大 **4~5 倍**（运行态可通过 `viewer.getDiagnostics().s3tcSupported` 观测是否为 `false`）。若数据集中主要是 `256²~512²` 的建筑贴图，单靠 `maxTextureSize: 1024` 拦不住显存增长，必须用 `maxMemory` 配合 `lodPixelRatioCap` 兜住 iOS 单页 Jetsam 闪退红线。
+
+### 移动端 / 差设备
 
 五个开关性质不同，按「改不改画质」分两类：
 

@@ -626,7 +626,7 @@ const layer = new S3MLayer({
 | 棱线构建 | 数值哈希提取 + 8ms 帧切片调度，单网格最高 20 万线段，全程不阻塞交互 |
 | 瓦片解析与组装 | 2~4 线程 Worker 池并发解析 + `.s3mblock` 离线几何组装 + 零拷贝 `ArrayBuffer` 转移 + SSE 优先级队列与过期请求取消 |
 
-调优建议见 [s3m-three API 文档#性能调优](./packages/s3m-three/docs/API.md#性能调优)。移动端与差设备另有几个可选刹车，**默认都不启用**（行为与旧版一致）：`lodPixelRatioCap`（LOD 判定屏幕高度的 DPR 上限，3x 屏上收益最大）、`maxTriangles`（按驻留面数淘汰）、`maxMemory`（按显存/内存字节预算主动淘汰）、`anisotropyCap`（各向异性上限）、`maxTextureSize`（纹理长边上限），见[移动端 / 差设备](./packages/s3m-three/docs/API.md#移动端--差设备)。
+调优建议见 [s3m-three API 文档#性能调优与显存管理](./packages/s3m-three/docs/API.md#性能调优与显存管理)。面向「移动端（无 S3TC 回退 RGBA 防闪退）/ 弱网公网 / 超大城市场景」的常用刹车**默认都不启用**（行为与旧版一致），按需显式传参即可，直接可用的场景推荐配置见 [场景推荐配置](./packages/s3m-three/docs/API.md#场景推荐配置)。线上可通过 `layer.getDiagnostics().s3tcSupported` 观测当前设备是否走 DXT 压缩直传（`false` 表示回退 4 B/px RGBA 软解，显存约为桌面 4~5 倍）。
 
 ---
 

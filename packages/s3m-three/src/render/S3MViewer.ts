@@ -87,7 +87,7 @@ import { isOwnedPointCloudMaterial } from './PointCloudMaterial.js';
 import type { DegradationKind, UnsupportedPolicy } from '../core/degradations.js';
 import { Picker } from './Picker.js';
 import { disposeDepthPassResources } from './analysis/DepthPass.js';
-import { GpuEdgePass } from './GpuEdgePass.js';
+import type { GpuEdgePass } from './GpuEdgePass.js';
 import { MotionBlurPass, normalizeMotionBlur, autoMotionBlurDamp } from './MotionBlurPass.js';
 import type { MotionBlurOptions, MotionBlurConfig } from './MotionBlurPass.js';
 import { PresenterTarget } from './PresenterTarget.js';
@@ -394,6 +394,8 @@ export class S3MViewer {
    */
   private _motionBlurCfg: MotionBlurConfig | null = null;
   private _motionBlur: MotionBlurPass | null = null;
+  /** 宿主 GL 是否支持 S3TC(+srgb) 压缩纹理直传：未挂载时为 null */
+  private _s3tcSupported: boolean | null = null;
   /**
    * 使用者接管「场景 → 屏幕」的钩子（默认 null = 库自己合成）。
    * 设了就独占上屏，并且与 motionBlur 互斥 —— 两者都想接管同一步，同时开必然打架。
@@ -695,7 +697,8 @@ export class S3MViewer {
   private _syncTextureCapabilities(gl: WebGLRenderingContext | WebGL2RenderingContext): void {
     const s3tc = !!gl.getExtension('WEBGL_compressed_texture_s3tc');
     const s3tcSrgb = !!gl.getExtension('WEBGL_compressed_texture_s3tc_srgb');
-    setCompressedTexturesSupported(s3tc && s3tcSrgb);
+    this._s3tcSupported = s3tc && s3tcSrgb;
+    setCompressedTexturesSupported(this._s3tcSupported);
     // GPU 路径纹理是 FloatType + LinearFilter：缺 OES_texture_float_linear 时采样不完整，
     // 路径动画会整条消失 —— 探测到就退回最近邻（轨迹变折线，但画得出来）
     this.gpuPathManager.setLinearFilterSupported(!!gl.getExtension('OES_texture_float_linear'));
@@ -793,6 +796,7 @@ export class S3MViewer {
     this._commits.reset();
     this._motionBlur?.dispose();
     this._motionBlur = null;
+    this._s3tcSupported = null;
     // presenter 的 RT 绑在旧上下文上，直接丢掉，下一次 render 按需重建
     this._presenterTarget.dispose();
     this.edgeMaterial.dispose();
@@ -2444,6 +2448,7 @@ export class S3MViewer {
       globalActive: this._datasetManager.concurrencyPool.active,
       datasets,
       tileCache: this._datasetManager.tileCache?.getStats() ?? null,
+      s3tcSupported: this._s3tcSupported,
     };
   }
 
