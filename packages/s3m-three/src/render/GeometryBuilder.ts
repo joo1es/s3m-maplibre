@@ -22,21 +22,7 @@ import { assembleTileGeometry, LINE_PRIMITIVE, POINT_PRIMITIVE } from '../core/T
 import { bakeMercatorOffsets } from '../core/BakeMercator.js';
 import { mercatorFromLngLat } from './GeoAdapter.js';
 import type { TileGeometryData, PrimitiveData } from '../core/TileGeometry.js';
-import {
-  decodeScale,
-  decodeRotation,
-  decodeScaleF32,
-  decodeRotationF32,
-} from '../core/GaussianSplat.js';
-import {
-  createSplatMaterial,
-  createQuadGeometry,
-  packSplatDataTexture,
-  splatRaycast,
-  SPLAT_VIEWPORT,
-} from './SplatMaterial.js';
 import type { WaterEffect } from '../tileset/water.js';
-import { SPLAT_SIGMA } from '../core/SplatProjection.js';
 import type {
   GeoPackageEntry,
   ParsedTile,
@@ -47,180 +33,36 @@ import type {
 // 组装层下沉 core 后的对外 API 兼容：常量原住本文件
 export { LINE_PRIMITIVE, POINT_PRIMITIVE };
 
-/* ------------------------------------------------------------ 高斯泼溅 */
+/* ------------------------------------------------------------ 高斯泼溅（按需懒加载） */
 
-let splatMaterial: THREE.ShaderMaterial | null = null;
-
-/** 泼溅材质全瓦片共享：同一套 program / uniform，不为每块瓦片单独编译 */
-function getSplatMaterial(): THREE.ShaderMaterial {
-  splatMaterial ??= markSharedMaterial(createSplatMaterial());
-  return splatMaterial;
-}
+type SplatBuilderModule = typeof import('./SplatBuilder.js');
+let loadedSplatBuilder: SplatBuilderModule | null = null;
+let splatViewportW = 1;
+let splatViewportH = 1;
 
 /**
  * 每帧同步绘图缓冲尺寸：顶点着色器的最小像素半径 / 抗锯齿低通都要拿它
- * 把 ndc 换算成像素。还没建过泼溅材质时什么都不做（不为了设置而创建）。
+ * 把 ndc 换算成像素。还没加载泼溅模块时只记下尺寸，不触发 3DGS 代码加载。
  */
 export function setSplatViewport(width: number, height: number): void {
   // 画布还没布局 / 被隐藏时宽高是 0，着色器里拿它做分母会产出 Inf/NaN。钳到 1 像素。
   const w = Number.isFinite(width) && width > 0 ? width : 1;
   const h = Number.isFinite(height) && height > 0 ? height : 1;
-  SPLAT_VIEWPORT.set(w, h);
-  if (splatMaterial) (splatMaterial.uniforms.uViewport!.value as THREE.Vector2).set(w, h);
+  splatViewportW = w;
+  splatViewportH = h;
+  loadedSplatBuilder?.syncSplatViewport(w, h);
 }
 
-/**
- * 点云包 → 实例化四边形（每个高斯一片）。
- *
- * 返回 `null` 表示这不是泼溅数据（缺 gsScale / gsRotation），调用方退回 `THREE.Points`。
- * 这样「有泼溅参数就画泼溅、没有就当点云」的分流只由数据决定，不靠外部开关。
- */
-function buildSplatGeometry(
-  prim: PrimitiveData,
-  vp: VertexPackage
-): {
-  geo: THREE.InstancedBufferGeometry;
-  sigma: number;
-  texture: THREE.DataTexture;
-  layout: THREE.Vector3;
-} | null {
-  const scaleAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsScale');
-  const rotAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsRotation');
-  const posAttr = prim.attributes.position;
-  if (!scaleAttr || !rotAttr || !posAttr) return null;
-
-  // 泼溅参数是逐骨架的，合批不会发生在点云包上；取两者较小值兜住异常数据，
-  // 宁可少画几个高斯，也不要读到越界内存
-  const count = Math.min(
-    vp.verticesCount,
-    Math.floor(posAttr.array.length / posAttr.components)
-  );
-  if (count <= 0) return null;
-
-  // 两种压缩格式的泼溅参数口径不同：MeshOpt 是 u8 log 量化（见 GaussianSplat.ts 头部），
-  // Draco 直接给已解码的 f32 真实值。按 dtype 选路径，别把 f32 反量化回 u8 —— 那会平白
-  // 多一次精度损失。Draco 侧已把四元数从官方的 (w,x,y,z) 重排成 three 的 (x,y,z,w)。
-  const f32 = scaleAttr.dtype === 'f32' && rotAttr.dtype === 'f32';
-  const scales = f32
-    ? decodeScaleF32(scaleAttr.data, scaleAttr.stride, scaleAttr.offsetInBytes, count)
-    : decodeScale(scaleAttr.data, scaleAttr.stride, scaleAttr.offsetInBytes, count);
-  const quats = f32
-    ? decodeRotationF32(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count)
-    : decodeRotation(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count);
-
-  // 代表性半轴：抽样的最长轴中位数（米）。LOD 判据要拿它估「屏幕上高斯有多大」，
-  // 见 core/SplatLod.ts。抽样上限 512，解码已经付过代价，这里不再逐点扫。
-  const sigma = medianLongAxis(scales, count);
-
-  const geo = createQuadGeometry();
-  geo.instanceCount = count;
-
-  // 实例化属性必须是 4 字节对齐的 Float32Array 视图：array 是共享大缓冲的 subarray
-  // 且 byteOffset % 4 !== 0 时，部分驱动的 gl.vertexAttribPointer 会直接报错。
-  // 拷一份对齐的出来兜底（正常数据不受影响，零拷贝路径照走）
-  const alignedF32 = (v: unknown): Float32Array => {
-    const a = v as Float32Array;
-    return a instanceof Float32Array && a.byteOffset % 4 === 0 ? a : Float32Array.from(a as ArrayLike<number>);
-  };
-  const centerF32 = alignedF32(posAttr.array);
-  const scaleF32 = alignedF32(scales);
-  const quatF32 = alignedF32(quats);
-  geo.setAttribute('iCenter', new THREE.InstancedBufferAttribute(centerF32, 3));
-  geo.setAttribute('iScale', new THREE.InstancedBufferAttribute(scaleF32, 3));
-  geo.setAttribute('iQuat', new THREE.InstancedBufferAttribute(quatF32, 4));
-
-  // 颜色优先取 vp 的原始 color 流（u8×4，含 alpha）。
-  // prim.attributes.aColor 现在也是 RGBA，但点云这条路径本来就要原始字节
-  // （避免多一轮 float 转换），保持原样即可。
-  const rgba = new Float32Array(count * 4);
-  rgba.fill(1);
-  const colorAttr = vp.vertexAttributes.find((a) => a.semantic === 'color');
-  if (colorAttr && colorAttr.dtype === 'u8') {
-    const comp = colorAttr.components ?? 4;
-    // 异常包里 color 流可能比顶点数短：读不到的点保持默认白，不越界。
-    // 可用字节数要**先扣掉 offsetInBytes**（流是从数据中部开始的），否则最后一个
-    // 顶点的 o = (n-1)*stride + offsetInBytes 会越过 data 末尾读 undefined
-    const usable = Math.max(0, colorAttr.data.length - colorAttr.offsetInBytes);
-    const n = Math.min(count, Math.floor(usable / colorAttr.stride));
-    for (let i = 0; i < n; i++) {
-      const o = i * colorAttr.stride + colorAttr.offsetInBytes;
-      rgba[i * 4] = colorAttr.data[o]! / 255;
-      rgba[i * 4 + 1] = colorAttr.data[o + 1]! / 255;
-      rgba[i * 4 + 2] = colorAttr.data[o + 2]! / 255;
-      if (comp >= 4) rgba[i * 4 + 3] = colorAttr.data[o + 3]! / 255;
-    }
-  } else if (prim.attributes.aColor) {
-    // 兜底：只有组装后的 RGB（0~1 float），alpha 补 1
-    const src = prim.attributes.aColor;
-    const comp = src.components ?? 4;
-    for (let i = 0; i < count; i++) {
-      for (let k = 0; k < Math.min(comp, 4); k++) rgba[i * 4 + k] = src.array[i * comp + k]!;
-    }
+function hasSplatAttributes(vp: VertexPackage | undefined): boolean {
+  if (!vp) return false;
+  let hasScale = false;
+  let hasRot = false;
+  for (const a of vp.vertexAttributes) {
+    if (a.semantic === 'gsScale') hasScale = true;
+    else if (a.semantic === 'gsRotation') hasRot = true;
+    if (hasScale && hasRot) return true;
   }
-  geo.setAttribute('iColor', new THREE.InstancedBufferAttribute(rgba, 4));
-
-  // 动态单通道排序下标（4B/点，DynamicDrawUsage）：相机旋转重排只更新这一条缓冲，
-  // 静态属性一次性打包进 RGBA32F 数据纹理 uSplatTex，消除每帧 56B/点的主线程搬运与 4 路 VBO 重传。
-  const orderArr = new Float32Array(count);
-  for (let i = 0; i < count; i++) orderArr[i] = i;
-  const orderAttr = new THREE.InstancedBufferAttribute(orderArr, 1);
-  orderAttr.setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute('iOrder', orderAttr);
-  const packed = packSplatDataTexture(centerF32, scaleF32, quatF32, rgba, count);
-
-  // 真实包围球：拾取要先用它做「射线有没有碰到这一块」的快速排除。
-  // createQuadGeometry 里给的是空球（渲染靠 frustumCulled = false，不看它），
-  // 留成 Infinity 的话每点一次要把所有瓦片的每个高斯都算一遍。
-  //
-  // 包围盒和最长轴在同一遍里扫完：10 万点的瓦片，多一遍就是几毫秒。
-  const pos = posAttr.array;
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  let maxAxis = 0;
-  for (let i = 0; i < count; i++) {
-    const x = pos[i * 3]!;
-    const y = pos[i * 3 + 1]!;
-    const z = pos[i * 3 + 2]!;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
-    const sx = scales[i * 3]!;
-    const sy = scales[i * 3 + 1]!;
-    const sz = scales[i * 3 + 2]!;
-    if (sx > maxAxis) maxAxis = sx;
-    if (sy > maxAxis) maxAxis = sy;
-    if (sz > maxAxis) maxAxis = sz;
-  }
-  const box = new THREE.Box3();
-  if (count > 0) {
-    box.min.set(minX, minY, minZ);
-    box.max.set(maxX, maxY, maxZ);
-  }
-  const sphere = new THREE.Sphere(new THREE.Vector3(), 0);
-  if (!box.isEmpty()) box.getBoundingSphere(sphere);
-  sphere.radius += SPLAT_SIGMA * maxAxis;
-  geo.boundingSphere = sphere;
-
-  return { geo, sigma, texture: packed.texture, layout: packed.layout };
-}
-
-/**
- * 最长轴的中位长度（米）。抽样上限 512 个，够稳且不拖慢瓦片构建。
- * 全部非正 / 非有限值时返回 0，调用方据此退回通用 LOD 判据。
- */
-function medianLongAxis(scales: Float32Array, count: number): number {
-  const step = Math.max(1, Math.floor(count / 512));
-  const xs: number[] = [];
-  for (let i = 0; i < count; i += step) {
-    const m = Math.max(scales[i * 3]!, scales[i * 3 + 1]!, scales[i * 3 + 2]!);
-    if (Number.isFinite(m) && m > 0) xs.push(m);
-  }
-  if (!xs.length) return 0;
-  xs.sort((a, b) => a - b);
-  return xs[xs.length >> 1]!;
+  return false;
 }
 
 
@@ -865,25 +707,16 @@ export async function buildTileObjects(
 
     // 点云包 / 高斯泼溅：按 THREE.Points 或 InstancedMesh（3DGS）渲染
     if (prim.primitiveType === POINT_PRIMITIVE) {
-      const splat = vp ? buildSplatGeometry(prim, vp) : null;
-      if (splat) {
-        const mat = createSplatMaterial({
-          opacityUniform: options.uniforms?.uOpacity,
-          splatTexture: splat.texture,
-          splatTexLayout: splat.layout,
-        });
-        // 用 InstancedMesh 设置 instanceCount/_maxInstanceCount；保留 raycast 供精确命中点计算
-        const mesh = new THREE.InstancedMesh(splat.geo, mat, splat.geo.instanceCount);
-        mesh.raycast = splatRaycast;
-        mesh.frustumCulled = false;
-        mesh.renderOrder = POINT_SPLAT_RENDER_ORDER;
-        if (splat.sigma > 0) stats.splatSigma = Math.max(stats.splatSigma ?? 0, splat.sigma);
-        stats.splatCount = (stats.splatCount ?? 0) + splat.geo.instanceCount;
-        mesh.userData.isPointCloud = true;
-        mesh.userData.isGaussianSplat = true;
-        mesh.userData.splatTexture = splat.texture;
-        attachObject(mesh, prim, geoRef, matrix);
-        continue;
+      if (hasSplatAttributes(vp) && vp) {
+        const splatMod = loadedSplatBuilder ?? (loadedSplatBuilder = await import('./SplatBuilder.js'));
+        splatMod.syncSplatViewport(splatViewportW, splatViewportH);
+        const splat = splatMod.buildSplatMesh(prim, vp, options.uniforms?.uOpacity, POINT_SPLAT_RENDER_ORDER);
+        if (splat) {
+          if (splat.sigma > 0) stats.splatSigma = Math.max(stats.splatSigma ?? 0, splat.sigma);
+          stats.splatCount = (stats.splatCount ?? 0) + splat.count;
+          attachObject(splat.mesh, prim, geoRef, matrix);
+          continue;
+        }
       }
       if (!geometry.getAttribute('color')) geometry.setAttribute('color', geometry.getAttribute('aColor')!);
       const points = new THREE.Points(geometry, getPointCloudMaterial());

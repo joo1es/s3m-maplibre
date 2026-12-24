@@ -137,6 +137,14 @@ export interface ViewerDiagnostics {
   datasets: DatasetDiagnostics[];
   /** 本地持久化瓦片缓存运行态（未启用时为 null） */
   tileCache: TileCacheStats | null;
+  /**
+   * 宿主 GL 是否同时支持 WEBGL_compressed_texture_s3tc 与 s3tc_srgb（DXT 压缩直传）。
+   * - `null`：尚未挂载 WebGL 上下文；
+   * - `true`：DXT 纹理硬件直传，显存为压缩态；
+   * - `false`：缺扩展（常见于 iOS Safari / 部分安卓机），纹理回退 4 B/px RGBA 软解，
+   *   显存约为桌面的 4~5 倍，建议配合 `maxMemory` 与 `lodPixelRatioCap`。
+   */
+  s3tcSupported: boolean | null;
 }
 
 export type DepthMode = 'scene' | 'clear' | 'auto';

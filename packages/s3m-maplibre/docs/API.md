@@ -187,6 +187,10 @@ new S3MLayer(options?: S3MLayerOptions)
 
 `configUrl` 与 `datasets` 二选一；同时给时以 `datasets` 为准。
 
+### 场景推荐配置
+
+默认全部调优刹车均关闭（与旧版行为一致）。面向移动端（无 S3TC 回退 RGBA 防闪退）、弱网公网 iServer 与超大城市场景的推荐配置见 [s3m-three 场景推荐配置](../s3m-three/docs/API.md#场景推荐配置)；线上可通过 `layer.getDiagnostics().s3tcSupported` 判断当前设备是否走 DXT 硬件直传。
+
 ### 数据集管理
 
 ```ts
