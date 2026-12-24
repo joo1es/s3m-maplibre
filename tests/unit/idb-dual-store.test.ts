@@ -24,9 +24,12 @@ interface MockStats {
   tilesGets: number;
   tilesCursors: number;
   tilesDeletes: number;
+  tilesRwTx: number;
   metaPuts: number;
   metaGets: number;
   metaCursors: number;
+  metaGetAlls: number;
+  metaRoTx: number;
   metaDeletes: number;
 }
 
@@ -40,6 +43,7 @@ interface MockStore {
 /** 轻量内存 IndexedDB 模拟器：支持多表事务、复合索引游标、升级事件、以及配额字节硬顶 */
 function createMockIDBFactory(opts?: {
   quotaBytes?: number;
+  disableGetAll?: boolean;
   preseedV1?: { dbName: string; records: Array<{ key: string; bytes: ArrayBuffer; size: number; tier: number; atime: number }> };
 }) {
   const dbs = new Map<string, { version: number; stores: Map<string, MockStore> }>();
@@ -48,9 +52,12 @@ function createMockIDBFactory(opts?: {
     tilesGets: 0,
     tilesCursors: 0,
     tilesDeletes: 0,
+    tilesRwTx: 0,
     metaPuts: 0,
     metaGets: 0,
     metaCursors: 0,
+    metaGetAlls: 0,
+    metaRoTx: 0,
     metaDeletes: 0,
   };
   let quotaBytes = opts?.quotaBytes ?? Infinity;
@@ -119,8 +126,10 @@ function createMockIDBFactory(opts?: {
           state!.stores.delete(name);
         },
         close() {},
-        transaction(storeNames: string | string[], _mode: 'readonly' | 'readwrite' = 'readonly') {
+        transaction(storeNames: string | string[], mode: 'readonly' | 'readwrite' = 'readonly') {
           const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+          if (mode === 'readwrite' && names.includes('tiles')) stats.tilesRwTx++;
+          if (mode === 'readonly' && names.includes('meta')) stats.metaRoTx++;
           const tx: any = {
             error: null,
             oncomplete: null,
@@ -238,22 +247,31 @@ function createMockIDBFactory(opts?: {
                 index(idxName: string) {
                   const kp = st.indexes.get(idxName);
                   if (!kp) throw new Error(`Index ${idxName} not found on ${name}`);
-                  return {
+                  const sortRecords = () =>
+                    Array.from(st.data.values()).sort((a, b) => {
+                      if (Array.isArray(kp)) {
+                        for (const field of kp) {
+                          if (a[field] !== b[field]) return a[field] < b[field] ? -1 : 1;
+                        }
+                        return 0;
+                      }
+                      return a[kp] < b[kp] ? -1 : a[kp] > b[kp] ? 1 : 0;
+                    });
+                  const idxObj: Record<string, unknown> = {
                     openCursor() {
                       if (name === 'tiles') stats.tilesCursors++;
                       if (name === 'meta') stats.metaCursors++;
-                      const sorted = Array.from(st.data.values()).sort((a, b) => {
-                        if (Array.isArray(kp)) {
-                          for (const field of kp) {
-                            if (a[field] !== b[field]) return a[field] < b[field] ? -1 : 1;
-                          }
-                          return 0;
-                        }
-                        return a[kp] < b[kp] ? -1 : a[kp] > b[kp] ? 1 : 0;
-                      });
-                      return openCursorOn(sorted);
+                      return openCursorOn(sortRecords());
                     },
                   };
+                  if (!opts?.disableGetAll) {
+                    idxObj.getAll = () =>
+                      wrapReq(() => {
+                        if (name === 'meta') stats.metaGetAlls++;
+                        return sortRecords().map((v) => ({ ...v }));
+                      });
+                  }
+                  return idxObj;
                 },
               };
             },
@@ -355,7 +373,8 @@ describe('IndexedDB 双表架构（tiles + meta）与低配额紧急裁剪', () 
         }
         await flush();
 
-        expect(mock.stats.metaCursors).toBeGreaterThanOrEqual(1);
+        expect(mock.stats.metaGetAlls).toBeGreaterThanOrEqual(1);
+        expect(mock.stats.metaCursors).toBe(0);
         expect(mock.stats.tilesCursors).toBe(0);
         expect(mock.stats.tilesGets).toBe(0);
 
@@ -459,5 +478,38 @@ describe('IndexedDB 双表架构（tiles + meta）与低配额紧急裁剪', () 
     // 只有 tier=2 时不裁
     const onlyRoots = entries.filter((e) => e.tier === 2);
     expect(selectEmergencyEvictionKeys(onlyRoots)).toEqual([]);
+  });
+
+  test('6. 未超限时第 16 次巡检仅开 meta 的 readonly 事务并走单次 getAll()，不锁 tiles 表', async () => {
+    const dbName = `dual-readonly-trim-${Date.now()}-${Math.random()}`;
+    const mock = createMockIDBFactory();
+    await withMockIDB(mock, async () => {
+      for (let i = 0; i < 16; i++) {
+        await idbCachePut(dbName, `v1::small_${i}`, new ArrayBuffer(64), 1024 * 1024, 0);
+      }
+      await flush();
+
+      expect(mock.stats.metaGetAlls).toBe(1);
+      expect(mock.stats.metaCursors).toBe(0);
+      expect(mock.stats.metaRoTx).toBe(1);
+      // 16 次写入各占 1 次 tiles readwrite，未超限巡检绝不再加 tiles 写锁
+      expect(mock.stats.tilesRwTx).toBe(16);
+    });
+  });
+
+  test('7. 环境不支持 index.getAll() 时平滑回退 openCursor() 完成淘汰', async () => {
+    const dbName = `dual-cursor-fallback-${Date.now()}-${Math.random()}`;
+    const mock = createMockIDBFactory({ disableGetAll: true });
+    await withMockIDB(mock, async () => {
+      for (let i = 0; i < 16; i++) {
+        await idbCachePut(dbName, `v1::fb_${i}`, new ArrayBuffer(100), 1000, 0);
+      }
+      await flush();
+
+      expect(mock.stats.metaGetAlls).toBe(0);
+      expect(mock.stats.metaCursors).toBeGreaterThanOrEqual(1);
+      const state = mock.dbs.get(dbName)!;
+      expect(state.stores.get('tiles')!.data.size).toBeLessThanOrEqual(8);
+    });
   });
 });
