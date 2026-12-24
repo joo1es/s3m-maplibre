@@ -225,6 +225,7 @@ export class BlockAtlas {
     }
     for (const n of plainMiss) pending.push(this.ensureLeafFetch(n, () => this.fetchLeafFile(url, n)));
     if (pending.length) await Promise.all(pending);
+    if (this.host.signal?.()?.aborted) return;
 
     // ②.5 预解码：把本块将要解块的图集缓冲一次性丢给 Worker。
     //
@@ -255,6 +256,7 @@ export class BlockAtlas {
       }
     }
     if (decodeItems.length) await predecodeAtlases(decodeItems);
+    if (this.host.signal?.()?.aborted) return;
 
     try {
     // ③ 逐图集：leaf 组合优先；没匹配上任何精灵就退回「整图替换 + 验证」
@@ -458,6 +460,7 @@ export class BlockAtlas {
     const tileCache = this.host.tileCache?.() ?? null;
     if (tileCache) {
       const cached = await tileCache.get(url);
+      if (this.host.signal?.()?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
       if (cached) {
         return { url, segments: await parseTexblockSegments(cached) };
       }
@@ -523,6 +526,7 @@ export class BlockAtlas {
     const rel = `${names[0]}.texblock?extratiles=${names.join(';')}`;
     try {
       const { segments } = await this._fetchTexblockSegments(baseUrl, rel);
+      if (this.host.signal?.()?.aborted) return;
       if (segments.length !== names.length) {
         throw new Error(`pack 段数 ${segments.length} ≠ 请求名 ${names.length}`);
       }

@@ -237,6 +237,44 @@ export function enableMapLibreOrtho(
 
   let globeWarned = false;
 
+  interface OrthoPatchState {
+    enabled: boolean;
+    origFn: () => void;
+    refs: number;
+    handles: Map<symbol, boolean>;
+    reported?: boolean;
+  }
+
+  const handleKey = Symbol('s3mOrthoHandle');
+  const syncAggregateEnabled = (state: OrthoPatchState): void => {
+    let any = false;
+    for (const v of state.handles.values()) {
+      if (v) {
+        any = true;
+        break;
+      }
+    }
+    state.enabled = any;
+  };
+
+  const detachTransform = (t: AnyTransform | null): void => {
+    if (!t) return;
+    const state = (t as any).__s3mOrtho as OrthoPatchState | undefined;
+    if (!state) return;
+    state.handles.delete(handleKey);
+    state.refs = Math.max(0, state.refs - 1);
+    if (state.refs > 0) {
+      syncAggregateEnabled(state);
+      if (typeof t._calcMatrices === 'function') t._calcMatrices();
+      (map as any).triggerRepaint?.();
+      return;
+    }
+    t._calcMatrices = state.origFn;
+    delete (t as any).__s3mOrtho;
+    if (typeof t._calcMatrices === 'function') t._calcMatrices();
+    (map as any).triggerRepaint?.();
+  };
+
   const install = (): void => {
     const t = getTransform();
     if (!t || typeof t._calcMatrices !== 'function') {
@@ -250,9 +288,14 @@ export function enableMapLibreOrtho(
       }
       return;
     }
-    const state = (t as any).__s3mOrtho as { enabled: boolean; origFn: () => void; refs: number } | undefined;
+    if (countedTransform && countedTransform !== t) {
+      detachTransform(countedTransform);
+      countedTransform = null;
+    }
+    const state = (t as any).__s3mOrtho as OrthoPatchState | undefined;
     if (state) {
-      state.enabled = enabled;
+      state.handles.set(handleKey, enabled);
+      syncAggregateEnabled(state);
       if (countedTransform !== t) {
         state.refs++;
         countedTransform = t;
@@ -260,7 +303,8 @@ export function enableMapLibreOrtho(
       return;
     }
     const origFn = t._calcMatrices;
-    (t as any).__s3mOrtho = { enabled, origFn, refs: 1 };
+    const handles = new Map<symbol, boolean>([[handleKey, enabled]]);
+    (t as any).__s3mOrtho = { enabled, origFn, refs: 1, handles } satisfies OrthoPatchState;
     countedTransform = t;
     t._calcMatrices = function (this: AnyTransform) {
       origFn.call(this);
@@ -290,9 +334,13 @@ export function enableMapLibreOrtho(
     setEnabled: (on: boolean) => {
       enabled = on;
       const t = getTransform();
-      const state = t && (t as any).__s3mOrtho;
-      if (state) state.enabled = on;
-      else install();
+      const state = t && ((t as any).__s3mOrtho as OrthoPatchState | undefined);
+      if (state) {
+        state.handles.set(handleKey, on);
+        syncAggregateEnabled(state);
+      } else {
+        install();
+      }
       // 矩阵是惰性的：只有 transform 变化（pan/zoom/pitch）时才重算，开关切换本身
       // 不会触发。这里主动跑一次，否则「打开正交」要等用户拖一下地图才看得到效果。
       const tt = getTransform();
@@ -309,23 +357,9 @@ export function enableMapLibreOrtho(
       (map as any).triggerRepaint?.();
     },
     dispose: () => {
-      const t = getTransform();
-      if (!t || countedTransform !== t) {
-        countedTransform = null;
-        return;
-      }
+      const prev = countedTransform;
       countedTransform = null;
-      const state = (t as any).__s3mOrtho as { enabled: boolean; origFn: () => void; refs: number } | undefined;
-      if (state) {
-        state.refs = Math.max(0, state.refs - 1);
-        if (state.refs > 0) return;
-        t._calcMatrices = state.origFn;
-        delete (t as any).__s3mOrtho;
-        // 卸掉之后同样要重算：否则地图保留着最后一次正交的矩阵，
-        // 静止画面上就是「关了正交但看起来还是正交」。
-        if (typeof t._calcMatrices === 'function') t._calcMatrices();
-        (map as any).triggerRepaint?.();
-      }
+      detachTransform(prev);
     },
   };
 }

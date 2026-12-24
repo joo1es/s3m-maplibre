@@ -152,21 +152,30 @@ export class IndexedDBTileCache implements TileCache {
     const key = normalizeCacheKey(url, this._version, this._stripParams);
     const worker = this._worker();
     if (worker) {
-      this._writes++;
       // 拷贝独立副本并零拷贝 transfer 给 Worker，完全不阻塞主线程也不影响调用方后续使用原 buffer
       const copy = buffer.slice(0);
-      void worker.cachePut(this._dbName, key, copy, this._maxBytes, tier).catch((e) => {
-        if (e instanceof WorkerDeadError) this._useWorker = false;
-        this._errors++;
-      });
+      void worker
+        .cachePut(this._dbName, key, copy, this._maxBytes, tier)
+        .then((ok) => {
+          if (ok) this._writes++;
+          else this._errors++;
+        })
+        .catch((e) => {
+          if (e instanceof WorkerDeadError) this._useWorker = false;
+          this._errors++;
+        });
       return;
     }
     if (!isIDBAvailable()) return;
-    this._writes++;
     const copy = buffer.slice(0);
-    void idbCachePut(this._dbName, key, copy, this._maxBytes, tier).catch(() => {
-      this._errors++;
-    });
+    void idbCachePut(this._dbName, key, copy, this._maxBytes, tier)
+      .then((ok) => {
+        if (ok) this._writes++;
+        else this._errors++;
+      })
+      .catch(() => {
+        this._errors++;
+      });
   }
 
   async clear(): Promise<void> {

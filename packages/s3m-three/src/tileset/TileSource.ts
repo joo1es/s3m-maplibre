@@ -127,6 +127,9 @@ export class TileSource {
 
     const cachedSet = this.host.groupCache.get(baseUrl);
     if (cachedSet) {
+      // 刷新 LRU 热度，避免热点块文件因 FIFO 被最早逐出
+      this.host.groupCache.delete(baseUrl);
+      this.host.groupCache.set(baseUrl, cachedSet);
       return {
         tile: cachedSet.tiles[groupIndex] ?? cachedSet.tiles[0]!,
         groupNames: cachedSet.names,

@@ -312,22 +312,23 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
   /* ---- 2. 解码 ---- */
 
   const decoder = new draco.Decoder();
-  const geomType = decoder.GetEncodedGeometryType(data);
-
-  if (geomType === GEOM_TRIANGULAR_MESH) {
-    // 三角网格分支：draco mesh 内部自带面索引，不需要容器里的 IndexPackage
-    // 官方 S3ModelParser 对 Draco 分支的索引包解析阶段是空操作（see Issue #5）
-    const mesh = new draco.Mesh();
-    try {
-      return decodeDracoMesh(draco, decoder, mesh, data, vp, posUniqueId, normalUniqueId, colorUniqueId);
-    } finally {
-      try { draco.destroy(decoder); draco.destroy(mesh); } catch { /* ignore */ }
-    }
-  }
-
-  // 点云分支（GEOM_POINT_CLOUD）或其他未知类型
-  const geometry = new draco.PointCloud();
   try {
+    const geomType = decoder.GetEncodedGeometryType(data);
+
+    if (geomType === GEOM_TRIANGULAR_MESH) {
+      // 三角网格分支：draco mesh 内部自带面索引，不需要容器里的 IndexPackage
+      // 官方 S3ModelParser 对 Draco 分支的索引包解析阶段是空操作（see Issue #5）
+      const mesh = new draco.Mesh();
+      try {
+        return decodeDracoMesh(draco, decoder, mesh, data, vp, posUniqueId, normalUniqueId, colorUniqueId);
+      } finally {
+        try { draco.destroy(mesh); } catch { /* ignore */ }
+      }
+    }
+
+    // 点云分支（GEOM_POINT_CLOUD）或其他未知类型
+    const geometry = new draco.PointCloud();
+    try {
     if (geomType !== GEOM_POINT_CLOUD) {
       // 未知几何类型：warn 并降级为空包，避免整层崩溃
       console.warn(`[s3m] Draco 未知几何类型 ${geomType}，跳过该骨架`);
@@ -424,11 +425,17 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
 
     vp.verticesCount = numPoints;
     return [makePack(POINT_PRIMITIVE)];
+    } finally {
+      // embind 对象占的是 wasm 堆，不显式释放会一直涨
+      try {
+        draco.destroy(geometry);
+      } catch {
+        // 某些构建没有 destroy，忽略
+      }
+    }
   } finally {
-    // embind 对象占的是 wasm 堆，不显式释放会一直涨
     try {
       draco.destroy(decoder);
-      draco.destroy(geometry);
     } catch {
       // 某些构建没有 destroy，忽略
     }
