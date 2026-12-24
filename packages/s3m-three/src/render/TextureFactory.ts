@@ -141,7 +141,7 @@ async function decodeTexture(
   //
   // 判据不满足时一切照旧 —— 仍优先 Worker，Worker 不可用再主线程兜底。
   const started = perf.t0();
-  if (offThreadDecode && !textureDecodeIsTrivial(tex, { maxSize })) {
+  if (offThreadDecode && !textureDecodeIsTrivial(tex, options)) {
     const viaWorker = await offThreadDecode(tex, compressed, maxSize, extra);
     if (viaWorker) {
       perf.noteDecode(perf.t0() - started, true);
@@ -210,14 +210,18 @@ function configureAtlas<T extends THREE.Texture>(tex: T, opts: TextureCreateOpti
  * 恢复：localStorage.removeItem('s3mNoAtlasCompressed')。
  * 用 localStorage 而不是全局变量，是因为刷新会丢全局。
  */
+let _cachedLocalStorageAtlasCompressed: boolean | null = null;
 function atlasCompressedEnabled(): boolean {
   const g = globalThis as { __s3mAtlasCompressed?: boolean };
   if (g.__s3mAtlasCompressed === false) return false;
-  try {
-    return globalThis.localStorage?.getItem('s3mNoAtlasCompressed') !== '1';
-  } catch {
-    return true; // 私密模式 / 无 localStorage
+  if (_cachedLocalStorageAtlasCompressed === null) {
+    try {
+      _cachedLocalStorageAtlasCompressed = globalThis.localStorage?.getItem('s3mNoAtlasCompressed') !== '1';
+    } catch {
+      _cachedLocalStorageAtlasCompressed = true; // 私密模式 / 无 localStorage
+    }
   }
+  return _cachedLocalStorageAtlasCompressed;
 }
 
 export async function createTexture(

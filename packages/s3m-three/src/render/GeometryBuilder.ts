@@ -656,7 +656,6 @@ export async function buildTileObjects(
     obj.userData.skeletonName = prim.skeletonName;
     if (countMesh) {
       obj.userData.geoRef = geoRef;
-      obj.userData.tileRef = tile;
       obj.userData.primitiveType = prim.primitiveType;
       stats.meshes++;
     }
@@ -836,7 +835,7 @@ export async function buildTileObjects(
     obj.frustumCulled = false;
     // `frustumCulled` 从此只表示「three 别剔我」，不再兼任「包围球可信」的标记。
     // 拾取粗筛（#29）原本拿它当判据，改读这个显式字段：普通网格可信，实例化 / 泼溅不可信。
-    if ((obj as THREE.Mesh).isMesh && !(obj as THREE.InstancedMesh).isInstancedMesh) {
+    if ((obj as THREE.Mesh).isMesh && !(obj as THREE.InstancedMesh).isInstancedMesh && !obj.userData?.isGaussianSplat) {
       (obj.userData as Record<string, unknown>).sphereTrusted = true;
     }
   }

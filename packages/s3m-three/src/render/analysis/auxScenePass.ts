@@ -277,9 +277,16 @@ function shouldExcludeFromAuxPass(obj: THREE.Object3D): boolean {
   );
 }
 
-/** 该网格是否具有运行期顶点位移/隐藏/烘焙墨卡托/实例化状态，无法由静态 overrideMaterial 正确表达 */
-function needsStatefulMaterial(mesh: THREE.Mesh): boolean {
-  if ((mesh as THREE.InstancedMesh).isInstancedMesh) return true;
+/**
+ * 该网格是否具有运行期顶点位移/隐藏/烘焙墨卡托/实例化状态，无法由静态 overrideMaterial 正确表达。
+ *
+ * 注意：`MeshNormalMaterial`（normal）与 `MeshDepthMaterial`（depth）原生支持 `InstancedMesh`
+ * 的 `instanceMatrix`；只有自定义的 `radial` 距离着色器未启用 `USE_INSTANCING`，才需要把
+ * 无单体状态的静态 `InstancedMesh` 切进 stateful 路径。这样含静态实例化的场景也能保留
+ * `scene.overrideMaterial` 零材质切换快路径。
+ */
+function needsStatefulMaterial(mesh: THREE.Mesh, mode: AuxPassMode): boolean {
+  if (mode === 'radial' && (mesh as THREE.InstancedMesh).isInstancedMesh) return true;
   const raw = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
   const su = (raw as (THREE.Material & { userData?: Record<string, THREE.IUniform> }) | undefined)?.userData;
   if (mesh.geometry?.getAttribute('aMercatorOffset') && su?.uTilePivot && su?.uInvTileScale) return true;
@@ -341,6 +348,13 @@ function syncAuxUniforms(
 }
 
 const _cullCenter = new THREE.Vector3();
+// 非重入帧复用暂存数组，避免每帧 GPU 描边 / 深度通道分配 4 个数组及数百个二元组
+const _scratchHidden: THREE.Object3D[] = [];
+const _scratchStatic: THREE.Mesh[] = [];
+const _scratchStateful: THREE.Mesh[] = [];
+const _scratchSwappedMeshes: THREE.Mesh[] = [];
+const _scratchSwappedMats: Array<THREE.Material | THREE.Material[]> = [];
+let _auxPassDepth = 0;
 
 /**
  * 在准备好的场景材质与可见性过滤下执行渲染回调 `fn`，退出时（含异常）无损恢复场景原貌。
@@ -352,72 +366,85 @@ export function runWithAuxSceneMaterials<T>(
   fn: () => T
 ): T {
   const prevOverride = scene.overrideMaterial;
-  const hidden: THREE.Object3D[] = [];
-  const staticMeshes: THREE.Mesh[] = [];
-  const statefulMeshes: THREE.Mesh[] = [];
-  const swapped: Array<[THREE.Mesh, THREE.Material | THREE.Material[]]> = [];
+  const reuse = _auxPassDepth === 0;
+  _auxPassDepth++;
+  const hidden = reuse ? _scratchHidden : [];
+  const staticMeshes = reuse ? _scratchStatic : [];
+  const statefulMeshes = reuse ? _scratchStateful : [];
+  const swappedMeshes = reuse ? _scratchSwappedMeshes : [];
+  const swappedMats = reuse ? _scratchSwappedMats : [];
 
+  const mode = options.mode;
   const radial = options.radial;
-  if (typeof scene.traverseVisible === 'function') {
-    scene.traverseVisible((o) => {
-      if (shouldExcludeFromAuxPass(o)) {
-        hidden.push(o);
-        return;
-      }
-      const mesh = o as THREE.Mesh;
-      if (!mesh.isMesh) return;
+  try {
+    if (typeof scene.traverseVisible === 'function') {
+      scene.traverseVisible((o) => {
+        if (shouldExcludeFromAuxPass(o)) {
+          hidden.push(o);
+          return;
+        }
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
 
-      const stateful = needsStatefulMaterial(mesh);
-      if (radial && !stateful) {
-        const ud = mesh.userData as AuxMeshUserData | undefined;
-        const sphere = mesh.geometry?.boundingSphere;
-        if (ud?.sphereTrusted === true && sphere && Number.isFinite(sphere.radius) && sphere.radius >= 0) {
-          _cullCenter.copy(sphere.center).applyMatrix4(mesh.matrixWorld);
-          const worldR = sphere.radius * mesh.matrixWorld.getMaxScaleOnAxis();
-          const dx = _cullCenter.x - radial.origin[0];
-          const dy = _cullCenter.y - radial.origin[1];
-          const dz = _cullCenter.z - radial.origin[2];
-          const limit = radial.maxDist + worldR;
-          if (dx * dx + dy * dy + dz * dz > limit * limit) {
-            hidden.push(mesh);
-            return;
+        const stateful = needsStatefulMaterial(mesh, mode);
+        if (radial && !stateful) {
+          const ud = mesh.userData as AuxMeshUserData | undefined;
+          const sphere = mesh.geometry?.boundingSphere;
+          if (ud?.sphereTrusted === true && sphere && Number.isFinite(sphere.radius) && sphere.radius >= 0) {
+            _cullCenter.copy(sphere.center).applyMatrix4(mesh.matrixWorld);
+            const worldR = sphere.radius * mesh.matrixWorld.getMaxScaleOnAxis();
+            const dx = _cullCenter.x - radial.origin[0];
+            const dy = _cullCenter.y - radial.origin[1];
+            const dz = _cullCenter.z - radial.origin[2];
+            const limit = radial.maxDist + worldR;
+            if (dx * dx + dy * dy + dz * dz > limit * limit) {
+              hidden.push(mesh);
+              return;
+            }
           }
         }
-      }
 
-      if (stateful) statefulMeshes.push(mesh);
-      else staticMeshes.push(mesh);
-    });
-  }
+        if (stateful) statefulMeshes.push(mesh);
+        else staticMeshes.push(mesh);
+      });
+    }
 
-  for (let i = 0; i < hidden.length; i++) hidden[i]!.visible = false;
+    for (let i = 0; i < hidden.length; i++) hidden[i]!.visible = false;
 
-  try {
     if (statefulMeshes.length === 0) {
       scene.overrideMaterial = baseMaterial;
     } else {
       scene.overrideMaterial = null;
       for (let i = 0; i < staticMeshes.length; i++) {
         const m = staticMeshes[i]!;
-        swapped.push([m, m.material]);
+        swappedMeshes.push(m);
+        swappedMats.push(m.material);
         m.material = baseMaterial;
       }
       for (let i = 0; i < statefulMeshes.length; i++) {
         const m = statefulMeshes[i]!;
         const prev = m.material;
-        const pm = getOrCreateAuxMaterial(m, options.mode);
+        const pm = getOrCreateAuxMaterial(m, mode);
         syncAuxUniforms(pm, m, prev, radial);
-        swapped.push([m, prev]);
+        swappedMeshes.push(m);
+        swappedMats.push(prev);
         m.material = pm;
       }
     }
     return fn();
   } finally {
-    for (let i = 0; i < swapped.length; i++) {
-      const [m, prev] = swapped[i]!;
-      m.material = prev;
+    for (let i = 0; i < swappedMeshes.length; i++) {
+      swappedMeshes[i]!.material = swappedMats[i]!;
     }
     for (let i = 0; i < hidden.length; i++) hidden[i]!.visible = true;
     scene.overrideMaterial = prevOverride;
+    if (reuse) {
+      hidden.length = 0;
+      staticMeshes.length = 0;
+      statefulMeshes.length = 0;
+      swappedMeshes.length = 0;
+      swappedMats.length = 0;
+    }
+    _auxPassDepth--;
   }
 }

@@ -106,6 +106,12 @@ export class TilePlacement {
     // 逆矩阵缓存：toCanonicalScene 常态路径无需每次拾取反复求逆，失效点仅在瓦片放置或重锚点
     const inv = ((group.userData as { placementInverse?: THREE.Matrix4 }).placementInverse ??= new THREE.Matrix4());
     inv.copy(group.matrix).invert();
+    // 缓存最大轴缩放供每帧视锥剔除复用，避免对每块瓦片每帧调用 matrixWorld.getMaxScaleOnAxis()（3 次 sqrt）
+    (group.userData as { placementMaxScale?: number }).placementMaxScale = Math.max(
+      Math.abs(kEast),
+      Math.abs(kNorth),
+      Math.abs(kUp)
+    );
 
     const sSceneEast = sceneAnchor.meterInMercatorEast ?? sceneAnchor.meterInMercator;
     const sSceneNorth = sceneAnchor.meterInMercatorNorth ?? sceneAnchor.meterInMercator;

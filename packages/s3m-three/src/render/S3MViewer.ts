@@ -345,6 +345,90 @@ export class S3MViewer {
   private readonly _splatMeshes = new Set<THREE.Object3D>();
   /** 泼溅排序调度（见 viewer/SplatLayer.ts；通过宿主 triggerRepaint 衔接后台排序完成重绘） */
   private readonly _splats = new SplatLayer(() => this.triggerRepaint());
+  /** 泼溅排序集合元组复用，避免每帧分配新数组 */
+  private readonly _splatCollections: readonly Iterable<THREE.Object3D>[];
+  /** 缓存 canvas CSS 宽高（通过 ResizeObserver 更新），避免每帧读 clientWidth/clientHeight 触发浏览器强制同步回流 */
+  private _resizeObserver: ResizeObserver | null = null;
+  private _observedCanvas: HTMLCanvasElement | null = null;
+  private _cachedCssW = 0;
+  private _cachedCssH = 0;
+  private _cssSizeValid = false;
+  /** depthMode === 'auto' 按数据集缓存的地面类判定结果，避免每帧拼串与执行正则 */
+  private readonly _autoDepthCache = new WeakMap<
+    object,
+    { config: unknown; url: string | undefined; isV1: boolean; clear: boolean }
+  >();
+  /** 逐帧复用的局部相机 ENU / 视锥判定上下文，消除每数据集每帧的闭包与临时对象分配 */
+  private readonly _localCamEnu: [number, number, number] = [0, 0, 0];
+  private _activeEntryOffset: readonly [number, number, number] = [0, 0, 0];
+  private _activeMvpElems: ArrayLike<number> = [];
+  private readonly _tileVisibilityTest: TileVisibilityTest = (center, radius, node) => {
+    const f = this._frustum!;
+    const v = this._cullTestVec!;
+    let worldX: number;
+    let worldY: number;
+    let worldZ: number;
+    let worldRadius = radius;
+
+    if (node?.group && node.group.parent) {
+      v.set(center.x, center.y, center.z).applyMatrix4(node.group.matrixWorld);
+      worldX = v.x;
+      worldY = v.y;
+      worldZ = v.z;
+      const cachedScale = (node.group.userData as { placementMaxScale?: number } | undefined)?.placementMaxScale;
+      worldRadius *= cachedScale !== undefined ? cachedScale : node.group.matrixWorld.getMaxScaleOnAxis();
+    } else {
+      worldX = center.x + this._activeEntryOffset[0];
+      worldY = center.y + this._activeEntryOffset[1];
+      worldZ = center.z + this._activeEntryOffset[2];
+    }
+
+    // 边界余量：按球半径的 15% 且至少保留 10 米余量，避免视野边缘临界抖动与转头瞬间缺块
+    const margin = Math.max(worldRadius * 0.15, 10);
+    const limit = -(worldRadius + margin);
+
+    const planes = f.planes;
+    for (let i = 0; i < 6; i++) {
+      const p = planes[i]!;
+      const dist = p.normal.x * worldX + p.normal.y * worldY + p.normal.z * worldZ + p.constant;
+      if (dist < limit) return false;
+    }
+    return true;
+  };
+  private readonly _screenCenterWeight = (
+    center: { x: number; y: number; z: number },
+    node?: { group?: THREE.Object3D }
+  ): number => {
+    const v = this._cullTestVec!;
+    let wx: number;
+    let wy: number;
+    let wz: number;
+    if (node?.group && node.group.parent) {
+      v.set(center.x, center.y, center.z).applyMatrix4(node.group.matrixWorld);
+      wx = v.x;
+      wy = v.y;
+      wz = v.z;
+    } else {
+      wx = center.x + this._activeEntryOffset[0];
+      wy = center.y + this._activeEntryOffset[1];
+      wz = center.z + this._activeEntryOffset[2];
+    }
+    const mvpElems = this._activeMvpElems;
+    const cw = mvpElems[3]! * wx + mvpElems[7]! * wy + mvpElems[11]! * wz + mvpElems[15]!;
+    if (!(cw > 1e-5)) return 0.1;
+    const invW = 1 / cw;
+    const ndcX = (mvpElems[0]! * wx + mvpElems[4]! * wy + mvpElems[8]! * wz + mvpElems[12]!) * invW;
+    const ndcY = (mvpElems[1]! * wx + mvpElems[5]! * wy + mvpElems[9]! * wz + mvpElems[13]!) * invW;
+    const d2 = ndcX * ndcX + ndcY * ndcY;
+    return 1 / (1 + d2 * 3);
+  };
+  private readonly _visOptions = {
+    refineCull: false,
+    visibleCull: true,
+    screenCenterWeight: this._screenCenterWeight,
+    pauseRefine: false,
+    maxEnqueuePerFrame: Infinity,
+  };
   /** 当前材质是否处于 transparent 状态，用来避免逐帧重复切换 program */
   private _opacityTransparent = false;
 
@@ -477,6 +561,7 @@ export class S3MViewer {
     setAtlasOffThreadDecode(decodeAtlasesWithWorker);
     this.style = { ...DEFAULT_STYLE, ...(options.style ?? {}) };
     this._styleTarget = { ...this.style };
+    this._splatCollections = [this._splatMeshes, this._pointClouds];
     this._opacityTransparent = (this.style.opacity ?? 1) < 0.999;
     this.animator.onActive = () => this._requestRepaint();
     this.outlineMaterial = createOutlineMaterial(this.uniforms);
@@ -712,6 +797,7 @@ export class S3MViewer {
       (this._datasetQueue as unknown as unknown[]).length = 0;
     }
     this.canvas = canvas;
+    this._observeCanvasResize(canvas);
 
     this.renderer = this._createRenderer(canvas, gl);
     setMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy(), this.options.anisotropyCap ?? Infinity);
@@ -793,6 +879,7 @@ export class S3MViewer {
     this.outlineMaterial.dispose();
     this._edges.disposeGpuEdge();
     this._edges.disposeEdgeGeometry();
+    this._disconnectCanvasResize();
     this._commits.reset();
     this._motionBlur?.dispose();
     this._motionBlur = null;
@@ -1699,7 +1786,7 @@ export class S3MViewer {
     this._tiles.registerTile(node, entry);
     // 材质一落地就发起预热，而不是等这一帧画完（见 `_prewarmShadingSoon`）。
     this._prewarmShadingSoon();
-    this._commits.markCompilePending();
+    this._commits.markCompilePending(node.group);
   }
 
   /** @internal 瓦片被淘汰：从拾取表与场景里摘掉，并释放几何与材质显存 */
@@ -1917,15 +2004,25 @@ export class S3MViewer {
       if (!entry.visible) continue;
       if (entry.options.depthMode === 'clear') return 'clear';
       if (entry.options.depthMode === 'scene') continue;
-      if (entry.tileset?.isS3MV1) return 'clear';
+      const isV1 = entry.tileset?.isS3MV1 === true;
+      if (isV1) return 'clear';
       const cfg = entry.tileset?.config as Record<string, unknown> | null | undefined;
+      const url = entry.options.configUrl;
+      const cached = this._autoDepthCache.get(entry);
+      if (cached && cached.config === cfg && cached.url === url && cached.isV1 === isV1) {
+        if (cached.clear) return 'clear';
+        continue;
+      }
+      let clear = false;
       if (cfg) {
         const typeStr = `${cfg.fileType ?? ''} ${cfg.dataType ?? ''} ${cfg.datasetType ?? ''} ${cfg.cacheType ?? ''} ${cfg.fileExtentName ?? ''}`;
-        if (/osgb|oblique|ground|dem|tin|terrain/i.test(typeStr)) return 'clear';
+        if (/osgb|oblique|ground|dem|tin|terrain/i.test(typeStr)) clear = true;
       }
-      if (entry.options.configUrl && /osgb|oblique/i.test(entry.options.configUrl)) {
-        return 'clear';
+      if (!clear && url && /osgb|oblique/i.test(url)) {
+        clear = true;
       }
+      this._autoDepthCache.set(entry, { config: cfg, url, isV1, clear });
+      if (clear) return 'clear';
     }
 
     return 'scene';
@@ -2217,10 +2314,42 @@ export class S3MViewer {
 
   /* ---------------------------------------------------------------- 渲染 */
 
+  private _observeCanvasResize(canvas: HTMLCanvasElement): void {
+    this._disconnectCanvasResize();
+    this._observedCanvas = canvas;
+    this._cachedCssW = canvas.clientWidth || 0;
+    this._cachedCssH = canvas.clientHeight || 0;
+    if (typeof ResizeObserver !== 'undefined' && typeof Element !== 'undefined' && canvas instanceof Element) {
+      try {
+        const ro = new ResizeObserver((entries) => {
+          const rect = entries[entries.length - 1]?.contentRect;
+          if (rect) {
+            this._cachedCssW = rect.width;
+            this._cachedCssH = rect.height;
+            this._cssSizeValid = true;
+          }
+        });
+        ro.observe(canvas);
+        this._resizeObserver = ro;
+        this._cssSizeValid = true;
+      } catch {
+        this._cssSizeValid = false;
+      }
+    }
+  }
+
+  private _disconnectCanvasResize(): void {
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = null;
+    this._observedCanvas = null;
+    this._cssSizeValid = false;
+  }
+
   private _updateLineResolution(canvas: HTMLCanvasElement): void {
     const w = canvas.width || 1;
     const h = canvas.height || 1;
-    const cssW = canvas.clientWidth || w;
+    const cssW =
+      (canvas === this._observedCanvas && this._cssSizeValid ? this._cachedCssW : canvas.clientWidth) || w;
     this.lineShared.uResolution.value.set(w, h);
     this.lineShared.uDpr.value = Math.max(1, w / cssW);
   }
@@ -2260,7 +2389,11 @@ export class S3MViewer {
   private _lodScreenHeight(canvasHeight: number): number {
     const cap = this._lodPixelRatioCap;
     if (!Number.isFinite(cap)) return canvasHeight;
-    const cssHeight = this.canvas?.clientHeight ?? 0;
+    const canvas = this.canvas;
+    const cssHeight =
+      canvas && canvas === this._observedCanvas && this._cssSizeValid
+        ? this._cachedCssH
+        : (canvas?.clientHeight ?? 0);
     if (cssHeight <= 0) return canvasHeight;
     return Math.min(canvasHeight, cssHeight * cap);
   }
@@ -2609,8 +2742,8 @@ export class S3MViewer {
   /** @internal 泼溅按视深重排，见 viewer/SplatLayer.ts */
   _sortSplats(): void {
     // 两个集合都要扫：`_pointClouds` 里可能有 `Points` 形态的泼溅，
-    // 3DGS 的 `InstancedMesh` 只在 `_splatMeshes` 里
-    this._splats.sort(this.camera, [this._splatMeshes, this._pointClouds]);
+    // 3DGS 网格在 `_splatMeshes` 里
+    this._splats.sort(this.camera, this._splatCollections);
   }
 
   /**
@@ -2768,88 +2901,23 @@ export class S3MViewer {
     // 恰好等于该距离）。所以「画不画」和「要不要细化」都只信这一份。
     const frustum = (this._frustum ??= new THREE.Frustum());
     frustum.setFromProjectionMatrix(mvp);
-    const cullTestVec = (this._cullTestVec ??= new THREE.Vector3());
+    this._cullTestVec ??= new THREE.Vector3();
+    this._activeMvpElems = mvp.elements;
+    const visOpts = this._visOptions;
+    visOpts.refineCull = this._cullRefine;
+    visOpts.visibleCull = true;
+    visOpts.pauseRefine = this._commits.calmWhileInteracting && this._commits.interacting;
+    visOpts.maxEnqueuePerFrame = this._maxEnqueuePerFrame;
 
     for (const entry of this.datasets.values()) {
       if (!entry.visible || !entry.tileset) continue;
-      const local: [number, number, number] = [
-        camEnu[0] - entry.offset[0],
-        camEnu[1] - entry.offset[1],
-        camEnu[2] - entry.offset[2],
-      ];
-
-      const isVisible: TileVisibilityTest = (() => {
-        const f = frustum;
-        const v = cullTestVec;
-        const entryOffset = entry.offset;
-        return (center, radius, node) => {
-          let worldX: number;
-          let worldY: number;
-          let worldZ: number;
-          let worldRadius = radius;
-
-          if (node?.group && node.group.parent) {
-            v.set(center.x, center.y, center.z).applyMatrix4(node.group.matrixWorld);
-            worldX = v.x;
-            worldY = v.y;
-            worldZ = v.z;
-            worldRadius *= node.group.matrixWorld.getMaxScaleOnAxis();
-          } else {
-            worldX = center.x + entryOffset[0];
-            worldY = center.y + entryOffset[1];
-            worldZ = center.z + entryOffset[2];
-          }
-
-          // 边界余量：按球半径的 15% 且至少保留 10 米余量，避免视野边缘临界抖动与转头瞬间缺块
-          const margin = Math.max(worldRadius * 0.15, 10);
-          const limit = -(worldRadius + margin);
-
-          const planes = f.planes;
-          for (let i = 0; i < 6; i++) {
-            const p = planes[i];
-            const dist = p.normal.x * worldX + p.normal.y * worldY + p.normal.z * worldZ + p.constant;
-            if (dist < limit) return false;
-          }
-          return true;
-        };
-      })();
-
-      const mvpElems = mvp.elements;
-      const screenCenterWeight = (center: { x: number; y: number; z: number }, node?: { group?: THREE.Object3D }): number => {
-        let wx: number;
-        let wy: number;
-        let wz: number;
-        if (node?.group && node.group.parent) {
-          cullTestVec.set(center.x, center.y, center.z).applyMatrix4(node.group.matrixWorld);
-          wx = cullTestVec.x;
-          wy = cullTestVec.y;
-          wz = cullTestVec.z;
-        } else {
-          wx = center.x + entry.offset[0];
-          wy = center.y + entry.offset[1];
-          wz = center.z + entry.offset[2];
-        }
-        const cw = mvpElems[3]! * wx + mvpElems[7]! * wy + mvpElems[11]! * wz + mvpElems[15]!;
-        if (!(cw > 1e-5)) return 0.1;
-        const invW = 1 / cw;
-        const ndcX = (mvpElems[0]! * wx + mvpElems[4]! * wy + mvpElems[8]! * wz + mvpElems[12]!) * invW;
-        const ndcY = (mvpElems[1]! * wx + mvpElems[5]! * wy + mvpElems[9]! * wz + mvpElems[13]!) * invW;
-        const d2 = ndcX * ndcX + ndcY * ndcY;
-        return 1 / (1 + d2 * 3);
-      };
+      this._localCamEnu[0] = camEnu[0] - entry.offset[0];
+      this._localCamEnu[1] = camEnu[1] - entry.offset[1];
+      this._localCamEnu[2] = camEnu[2] - entry.offset[2];
+      this._activeEntryOffset = entry.offset;
 
       if (
-        entry.tileset.update(local, opts.fovRad, lodScreenHeight, isVisible, {
-          // cullRefine 只管「要不要为视野外瓦片请求子瓦片」；画不画一律按宿主 MVP 的视锥来
-          refineCull: this._cullRefine,
-          visibleCull: true,
-          screenCenterWeight,
-          // 手势期间不新建请求：拖拽时视野每帧都变，触发的请求最多，而解析 / 建几何 /
-          // 传纹理全在主线程，正好和拖拽渲染抢线程 —— 越拖越卡就是这么来的
-          pauseRefine: this._commits.calmWhileInteracting && this._commits.interacting,
-          // 单帧请求上限：镜头停住的瞬间几十块瓦片会同时达标，不封顶就是一停就狂加载
-          maxEnqueuePerFrame: this._maxEnqueuePerFrame,
-        })
+        entry.tileset.update(this._localCamEnu, opts.fovRad, lodScreenHeight, this._tileVisibilityTest, visOpts)
       ) {
         tilesetChanged = true;
       }

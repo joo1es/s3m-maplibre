@@ -99,20 +99,24 @@ test('相机后方的点返回 null（w<=0，不做透视除法也就不会炸�
   expect(axes([0, 0, 10], UNIT_Q, [1, 1, 1])).toBeNull();
 });
 
-test('四边形是 6 个顶点（两个三角形）：Mesh 固定用 TRIANGLES，4 顶点只画半个', () => {
+test('四边形覆盖两个三角形（4 顶点 + 6 索引）：Mesh 固定用 TRIANGLES，不能只画半个', () => {
   // three 的 renderBufferDirect 对 object.isMesh 一律 gl.TRIANGLES（不是
-  // TRIANGLE_STRIP）。4 顶点只会画出前 3 个组成的一个三角形 —— 表现就是
-  // 满屏三角片 + 沿对角线的拉丝。
+  // TRIANGLE_STRIP）。无索引的 4 顶点只会画出前 3 个组成的一个三角形；使用 4 角点
+  // + 6 索引（[0,1,2, 2,1,3]）既覆盖完整两个三角形，又减少 33% 顶点着色器调用。
   const geo = createQuadGeometry();
   const pos = geo.getAttribute('position');
-  expect(pos.count).toBe(6);
+  const idx = geo.index;
+  expect(pos.count).toBe(4);
   expect(pos.itemSize).toBe(3);
+  expect(idx).not.toBeNull();
+  expect(idx!.count).toBe(6);
 
-  // 四个角必须都覆盖。两个三角形共享对角线上的 (-1,1) 与 (1,-1)，
-  // 所以这两角出现两次，另外两角各一次 —— 6 个顶点不多不少。
+  // 两个三角形通过索引覆盖四个角：对角线上的 (-1,1) 与 (1,-1) 各出现两次，
+  // 另外两角各一次 —— 6 个三角形顶点不多不少。
   const corners = new Map<string, number>();
-  for (let i = 0; i < pos.count; i++) {
-    const key = `${pos.array[i * 3]},${pos.array[i * 3 + 1]}`;
+  for (let i = 0; i < idx!.count; i++) {
+    const v = idx!.getX(i);
+    const key = `${pos.array[v * 3]},${pos.array[v * 3 + 1]}`;
     corners.set(key, (corners.get(key) ?? 0) + 1);
   }
   expect([...corners.keys()].sort()).toEqual(['-1,-1', '-1,1', '1,-1', '1,1']);

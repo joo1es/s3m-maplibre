@@ -17,8 +17,8 @@
  * 线程安全：两个入口都无模块级可变状态；每次调用用独立的 reader / 解码器实例。
  */
 import { parseS3MB } from '../core/S3MBParser.js';
-import { parseS3MBlockGroups } from '../core/S3MBlockParser.js';
-import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
+import { parseS3MBlockGroups, parseTexblockSegments } from '../core/S3MBlockParser.js';
+import type { S3MBlockAtlasImage, S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import { decodeTextureData } from '../core/TextureDecode.js';
 import { decodeAtlasImage } from '../core/AtlasPack.js';
 import { assembleTileGeometry } from '../core/TileGeometry.js';
@@ -38,6 +38,7 @@ type ParseRequest = {
   vertexAttributeDescript?: unknown;
 };
 type BlockRequest = { type: 'block'; id: number; buffer: ArrayBuffer };
+type TexblockRequest = { type: 'texblock'; id: number; buffer: ArrayBuffer };
 type TexRequest = {
   type: 'tex';
   id: number;
@@ -102,6 +103,7 @@ type CacheClearRequest = {
 type Request =
   | ParseRequest
   | BlockRequest
+  | TexblockRequest
   | TexRequest
   | AtlasRequest
   | AssembleRequest
@@ -117,6 +119,10 @@ type ParseResponse =
 
 type BlockResponse =
   | { id: number; ok: true; set: S3MBlockGroupSet }
+  | { id: number; ok: false; message: string; permanent: boolean };
+
+type TexblockResponse =
+  | { id: number; ok: true; segments: S3MBlockAtlasImage[][] }
   | { id: number; ok: false; message: string; permanent: boolean };
 
 type AssembleResponse =
@@ -135,6 +141,8 @@ type AtlasResponse = {
 const ctx = self as unknown as Worker;
 /** 缓存在本 Worker 线程内的 3DGS 局部中心坐标（首轮注册一次，后续旋转每帧只收 4 个轴参数） */
 const splatCenters = new Map<number, Float32Array>();
+/** Worker 内复用的 3DGS 排序下标暂存缓冲，避免每次旋转都重新分配 Uint32Array(count) */
+let _splatIdxScratch = new Uint32Array(0);
 
 /** 纹理解码响应的传输清单：RGBA 像素 buffer + WEBP 的 ImageBitmap 都走零拷贝 */
 function texTransferList(data: Awaited<ReturnType<typeof decodeTextureData>>): ArrayBuffer[] {
@@ -173,6 +181,10 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
       // 图集解码全在 Worker，主线程只接纯数据结果。
       const set = await parseS3MBlockGroups(msg.buffer);
       ctx.postMessage({ id, ok: true, set } satisfies BlockResponse, collectTransferables(set));
+    } else if (msg.type === 'texblock') {
+      // .texblock 容器解压 + CRN WASM 转码离线执行，避免阻塞主线程渲染与手势响应
+      const segments = await parseTexblockSegments(msg.buffer);
+      ctx.postMessage({ id, ok: true, segments } satisfies TexblockResponse, collectTransferables(segments));
     } else if (msg.type === 'assemble') {
       const geometry = assembleTileGeometry(msg.tile, msg.options);
       ctx.postMessage({ id, ok: true, geometry } satisfies AssembleResponse, collectTransferables(geometry));
@@ -183,9 +195,11 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
         const empty = new Float32Array(0);
         ctx.postMessage({ id, ok: true, order: empty }, [empty.buffer]);
       } else {
-        const idx = splatDepthOrderAxis(centers, msg.count, msg.r0, msg.r1, msg.r2, msg.r3 ?? 0);
-        const order = new Float32Array(idx.length);
-        for (let i = 0; i < idx.length; i++) order[i] = idx[i]!;
+        const safeCount = Math.min(msg.count, Math.floor(centers.length / 3));
+        if (_splatIdxScratch.length < safeCount) _splatIdxScratch = new Uint32Array(safeCount);
+        const idx = splatDepthOrderAxis(centers, safeCount, msg.r0, msg.r1, msg.r2, msg.r3 ?? 0, _splatIdxScratch);
+        const order = new Float32Array(safeCount);
+        for (let i = 0; i < safeCount; i++) order[i] = idx[i]!;
         ctx.postMessage({ id, ok: true, order }, [order.buffer]);
       }
     } else if (msg.type === 'unregisterSplats') {

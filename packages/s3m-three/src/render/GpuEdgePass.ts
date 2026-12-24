@@ -51,22 +51,20 @@ const QUAD_FRAG = /* glsl */ `
   in vec2 vUv;
   out vec4 fragColor;
 
-  /** 两个采样的法线差（法线在 RT 里编码成 0.5 + n/2） */
-  float normalDelta( vec2 a, vec2 b ) {
-    vec3 na = texture( tNormal, a ).xyz * 2.0 - 1.0;
+  /** 中心法线与邻域法线差（法线在 RT 里编码成 0.5 + n/2）；中心 nc 已由调用方提升复用 */
+  float normalDelta( vec3 nc, vec2 b ) {
     vec3 nb = texture( tNormal, b ).xyz * 2.0 - 1.0;
-    return length( na - nb );
+    return length( nc - nb );
   }
 
   /**
-   * 两个采样的相对深度差。
+   * 中心深度与邻域相对深度差；中心深度 dc 已由调用方提升复用。
    * 除以较小深度是为了让「远处同样米级的落差」也有可比性：深度缓冲是非线性的，
    * 远处 1 米的落差在缓冲里可能只差 1e-5，不归一化就永远达不到阈值。
    */
-  float depthDelta( vec2 a, vec2 b ) {
-    float da = texture( tDepth, a ).x;
+  float depthDelta( float dc, vec2 b ) {
     float db = texture( tDepth, b ).x;
-    return abs( da - db ) / max( min( da, db ), 1e-6 );
+    return abs( dc - db ) / max( min( dc, db ), 1e-6 );
   }
 
   void main() {
@@ -74,17 +72,18 @@ const QUAD_FRAG = /* glsl */ `
     // 没有几何的地方（清屏深度）不画，否则整片天空都会描边
     if ( d >= 0.999999 ) discard;
 
+    vec3 nc = texture( tNormal, vUv ).xyz * 2.0 - 1.0;
     vec2 o = uTexel * max( uRadius, 1.0 );
     vec2 dx = vec2( o.x, 0.0 );
     vec2 dy = vec2( 0.0, o.y );
 
     float n = max(
-      max( normalDelta( vUv, vUv + dx ), normalDelta( vUv, vUv - dx ) ),
-      max( normalDelta( vUv, vUv + dy ), normalDelta( vUv, vUv - dy ) )
+      max( normalDelta( nc, vUv + dx ), normalDelta( nc, vUv - dx ) ),
+      max( normalDelta( nc, vUv + dy ), normalDelta( nc, vUv - dy ) )
     );
     float dd = max(
-      max( depthDelta( vUv, vUv + dx ), depthDelta( vUv, vUv - dx ) ),
-      max( depthDelta( vUv, vUv + dy ), depthDelta( vUv, vUv - dy ) )
+      max( depthDelta( d, vUv + dx ), depthDelta( d, vUv - dx ) ),
+      max( depthDelta( d, vUv + dy ), depthDelta( d, vUv - dy ) )
     );
 
     float m = max(
@@ -106,6 +105,7 @@ export class GpuEdgePass {
   private height = 0;
   /** 法线通道用的覆盖材质：视空间法线编码进颜色，深度走深度纹理 */
   private readonly normalMaterial = new THREE.MeshNormalMaterial();
+  private readonly _prevClear = new THREE.Color();
   private readonly quad: FullscreenQuad;
   readonly material: THREE.ShaderMaterial;
 
@@ -172,7 +172,7 @@ export class GpuEdgePass {
     const rt = this.ensureTarget(w, h);
 
     const prevTarget = typeof renderer.getRenderTarget === 'function' ? renderer.getRenderTarget() : null;
-    const prevClear = renderer.getClearColor(new THREE.Color());
+    const prevClear = renderer.getClearColor(this._prevClear);
     const prevClearAlpha = renderer.getClearAlpha();
     let completed = false;
     try {

@@ -29,7 +29,9 @@
  *
  * ## 已知代价（选配的原因）
  *
- * - 标签避让 / 地形高程 / fog 仍按透视语义推导，正交下会有偏差；
+ * - 地形高程 / fog 仍按透视语义推导，正交下会有偏差；
+ *   注记（symbol_sdf / symbol_icon / circle）与 CPU 避让（CollisionIndex）通过齐次乘
+ *   `camDist`（使 `projectedPoint.w ≡ cameraToCenterDistance`）已恢复 1:1 尺寸；
  *   `pixelMatrix` 已一起重算，`queryRenderedFeatures` 拾取基本可用。
  * - 与 maplibre-gl 内部实现强耦合（当前验证版本 5.24.0）。升级大版本必须重跑。
  * - `setProjection()` 会重建 transform 实例，patch 会丢失，需要在
@@ -125,23 +127,31 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
   // camDist 正好约掉，所以正交这边只要把这**同一个** ndc 位移写进平移项
   // （第 12/13 位，w = 1）即可。写成 `-2ox/W` 会与透视方向相反 —— 表现是
   // `setPadding()` 之后整幅图朝反方向平移 2·centerOffset。
+  // 齐次缩放 camDist（整矩阵乘 camDist，第 4 行变为 (0, 0, 0, camDist)）：
+  // 透视除法 (c·x, c·y, c·z, c) → (x, y, z) 后 NDC 与深度完全不变，但令 projectedPoint.w
+  // 恒等于 cameraToCenterDistance（与透视中心平面同口径）：
+  //   - MapLibre 注记着色器（symbol_sdf / symbol_icon / symbol_text_and_icon）计算
+  //     distance_ratio = camDist / w（或 w / camDist）→ 恒为 1.0，perspective_ratio ≡ 1.0，
+  //     避免 w=1 时面向视口文字/图标被顶爆到 4×、平贴地面注记缩半且 SDF gamma_scale 失真；
+  //   - CPU 侧避让（CollisionIndex.getPerspectiveRatio，无 4× 上限）与 circle 图层半径缩放
+  //     同样依赖 projectedPoint.w / camDist，一并恢复正常 1:1 尺寸。
   const n = new Matrix4().set(
-    2 / width,
+    (2 * camDist) / width,
     0,
     0,
-    (2 * offset.x) / width,
+    (2 * offset.x * camDist) / width,
     0,
-    2 / height,
+    (2 * camDist) / height,
     0,
-    (-2 * offset.y) / height,
-    0,
-    0,
-    -2 / (far - near),
-    -(far + near) / (far - near),
+    (-2 * offset.y * camDist) / height,
     0,
     0,
+    (-2 * camDist) / (far - near),
+    (-(far + near) * camDist) / (far - near),
     0,
-    1
+    0,
+    0,
+    camDist
   );
   // `projectionMatrix` 只含投影本身（不含 view），后面 view 链另算
   const projection = n.clone();

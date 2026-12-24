@@ -224,4 +224,72 @@ describe('MapLibre 正交接管', () => {
     expect(applyOrthoMatrices(makeTransform({ _helper: null }))).toBe(false);
     expect(applyOrthoMatrices(makeTransform({ _helper: { _width: 0, _height: 0 } }))).toBe(false);
   });
+
+  /**
+   * MapLibre 注记着色器（symbol_sdf / symbol_icon / circle）与 CPU 避让（CollisionIndex）
+   * 都用 projectedPoint.w 当「相机到锚点距离」去算 distance_ratio = camDist / w：
+   *   perspective_ratio = clamp(0.5 + 0.5 * distance_ratio, 0, 4)
+   * 若正交矩阵 w 恒为 1.0，则 distance_ratio ≈ 1200，面向视口的文字/图标全被顶爆到 4×，
+   * CPU 碰撞盒膨胀 ~600× 导致误避让，平贴地面的注记则缩到 0.5× 且 SDF gamma_scale 失真。
+   * 整矩阵齐次乘 camDist 后，NDC/深度不变且 clip.w ≡ camDist → perspective_ratio ≡ 1.0。
+   */
+  test('齐次缩放 camDist：clip.w 恒等于 cameraToCenterDistance，注记 perspective_ratio ≡ 1.0', () => {
+    const t = makeTransform({
+      pitchInRadians: (50 * Math.PI) / 180,
+      bearingInRadians: (35 * Math.PI) / 180,
+      centerOffset: { x: 24, y: -16 },
+    });
+    expect(applyOrthoMatrices(t)).toBe(true);
+
+    const [mx, my] = centerMercator(t);
+    const clipW = (arr: ArrayLike<number>, x: number, y: number, z: number) =>
+      arr[3]! * x + arr[7]! * y + arr[11]! * z + arr[15]!;
+
+    for (const [dx, dy, dz] of [
+      [0, 0, 0],
+      [400, -300, 0],
+      [-500, 250, 80],
+    ]) {
+      const wView = clipW(t._viewProjMatrix, mx + dx, my + dy, dz);
+      const wAligned = clipW(t._alignedProjMatrix, mx + dx, my + dy, dz);
+      const wPix = clipW(t._pixelMatrix, mx + dx, my + dy, dz);
+      expect(wView).toBeCloseTo(CAM_DIST, 6);
+      expect(wAligned).toBeCloseTo(CAM_DIST, 6);
+      expect(wPix).toBeCloseTo(CAM_DIST, 6);
+
+      // MapLibre viewport-aligned 与 map-aligned 两条分支的 perspective_ratio 都必须严格为 1.0
+      const ratioViewport = 0.5 + 0.5 * (CAM_DIST / wView);
+      const ratioMap = 0.5 + 0.5 * (wView / CAM_DIST);
+      expect(ratioViewport).toBeCloseTo(1.0, 9);
+      expect(ratioMap).toBeCloseTo(1.0, 9);
+    }
+
+    // 逆矩阵互逆性不受齐次缩放影响（invProjMatrix、pixelMatrixInverse、invViewProjMatrix）
+    const pMul = new Matrix4()
+      .fromArray(t._projectionMatrix)
+      .multiply(new Matrix4().fromArray(t._invProjMatrix));
+    const vpMul = new Matrix4()
+      .fromArray(t._viewProjMatrix)
+      .multiply(new Matrix4().fromArray(t._invViewProjMatrix));
+    for (let i = 0; i < 16; i++) {
+      const expected = i % 5 === 0 ? 1 : 0;
+      expect(pMul.elements[i]).toBeCloseTo(expected, 9);
+      expect(vpMul.elements[i]).toBeCloseTo(expected, 9);
+    }
+
+    // _cameraPosition 反投影结果仍为有限坐标
+    expect(t._cameraPosition).toHaveLength(3);
+    for (const c of t._cameraPosition) expect(Number.isFinite(c)).toBe(true);
+  });
+
+  test('OrthoProjection.buildOrthoMVP 将 camDist 齐次正交矩阵识别为非透视并返回 null', async () => {
+    const { buildOrthoMVP } = await import('../../packages/s3m-three/src/render/OrthoProjection.js');
+    const t = makeTransform();
+    expect(applyOrthoMatrices(t)).toBe(true);
+    const out = buildOrthoMVP(
+      { projectionMatrix: t._projectionMatrix, mvp: t._viewProjMatrix, nearZ: 0.1, farZ: 1000 },
+      { distance: CAM_DIST, fov: FOV, aspect: W / H }
+    );
+    expect(out).toBeNull();
+  });
 });

@@ -72,15 +72,20 @@ export type RotationMatrix9 = [
   number, number, number  // Row 2: R20, R21, R22
 ];
 
+const _scratchMat4 = new THREE.Matrix4();
+const _scratchEuler = new THREE.Euler();
+const _scratchQuat = new THREE.Quaternion();
+const _scratchColor = new THREE.Color();
+
 function mat4FromRotation(rot: RotationInput): THREE.Matrix4 | null {
   if (Array.isArray(rot)) {
-    if (rot.length === 3) return new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rot[0], rot[1], rot[2]));
-    if (rot.length === 4) return new THREE.Matrix4().makeRotationFromQuaternion(new THREE.Quaternion(rot[0], rot[1], rot[2], rot[3]));
+    if (rot.length === 3) return _scratchMat4.makeRotationFromEuler(_scratchEuler.set(rot[0], rot[1], rot[2]));
+    if (rot.length === 4) return _scratchMat4.makeRotationFromQuaternion(_scratchQuat.set(rot[0], rot[1], rot[2], rot[3]));
     return null;
   }
-  if (rot instanceof THREE.Euler) return new THREE.Matrix4().makeRotationFromEuler(rot);
-  if (rot instanceof THREE.Quaternion) return new THREE.Matrix4().makeRotationFromQuaternion(rot);
-  if (rot instanceof THREE.Matrix3) return new THREE.Matrix4().setFromMatrix3(rot);
+  if (rot instanceof THREE.Euler) return _scratchMat4.makeRotationFromEuler(rot);
+  if (rot instanceof THREE.Quaternion) return _scratchMat4.makeRotationFromQuaternion(rot);
+  if (rot instanceof THREE.Matrix3) return _scratchMat4.setFromMatrix3(rot);
   if (rot instanceof THREE.Matrix4) return rot;
   return null;
 }
@@ -109,13 +114,13 @@ export function extractEulerAngles(rot?: RotationInput | null): [number, number,
   if (Array.isArray(rot) && rot.length === 3) return [rot[0], rot[1], rot[2]];
   if (rot instanceof THREE.Euler) return [rot.x, rot.y, rot.z];
   if (rot instanceof THREE.Quaternion) {
-    const e = new THREE.Euler().setFromQuaternion(rot);
-    return [e.x, e.y, e.z];
+    _scratchEuler.setFromQuaternion(rot);
+    return [_scratchEuler.x, _scratchEuler.y, _scratchEuler.z];
   }
   const m = mat4FromRotation(rot);
   if (!m) return [0, 0, 0];
-  const e = new THREE.Euler().setFromRotationMatrix(m);
-  return [e.x, e.y, e.z];
+  _scratchEuler.setFromRotationMatrix(m);
+  return [_scratchEuler.x, _scratchEuler.y, _scratchEuler.z];
 }
 
 export interface ColorByFieldOptions {
@@ -271,16 +276,33 @@ export class FeatureStyleManager {
       width: number;
       hasActive2?: boolean;
       hasFade2?: boolean;
+      /** 已完成一次全量烘焙且 data 与当前非局部状态一致时为 true，允许单 SMID O(1) 局部覆写 */
+      baked?: boolean;
+      pickInfoRef?: object;
+      /** 每 batchId 标志位：bit0=active，bit1=fade */
+      batchFlags?: Uint8Array;
+      activeCount?: number;
+      fadeCount?: number;
     }
   >();
-  /** 缓存每份 pickInfo 的解析摘要（maxBatch + 展开列表），按 keyCount 校验防止原地增删键时脏读 */
+  /** 缓存每份 pickInfo 的解析摘要（maxBatch + 展开列表 + smid→batchId 索引），按 keyCount 校验防止原地增删键时脏读 */
   private readonly _pickInfoCache = new WeakMap<
     object,
-    { keyCount: number; maxBatch: number; entries: Array<{ smid: number; batchId: number; segments?: Array<{ vertexOffset: number; vertexCount: number }> }> }
+    {
+      keyCount: number;
+      maxBatch: number;
+      entries: Array<{ smid: number; batchId: number; segments?: Array<{ vertexOffset: number; vertexCount: number }> }>;
+      smidToBatch: Map<number, number>;
+      batchOwnerCount: Int32Array;
+    }
   >();
   private readonly _markedMeshes = new Set<THREE.Mesh>();
   private _dirtyAll = false;
   private _flushScheduled = false;
+  private readonly _dirtySmids = new Set<number>();
+  private _forceFullRebake = false;
+  private _pendingIncrementalSmids: Set<number> | null = null;
+  private readonly _flushSmidScratch = new Set<number>();
   private _batchConflictWarned = false;
   /** crossFade 在途：此时 blend 状态由双纹理流程独占，微任务冲刷不许抢回去 */
   private _crossFading = false;
@@ -315,8 +337,30 @@ export class FeatureStyleManager {
   }
 
   private _notify(meshes?: Iterable<THREE.Mesh>, styleChanged = true): void {
-    this.markOverridesDirty(meshes);
+    this._forceFullRebake = true;
+    this._dirtySmids.clear();
+    this._scheduleMark(meshes);
     if (styleChanged) this._onStyleChanged();
+    this._triggerRepaint();
+  }
+
+  private _notifySmids(smids: number | number[], meshes?: Iterable<THREE.Mesh>): void {
+    if (!this._forceFullRebake) {
+      if (typeof smids === 'number') {
+        this._dirtySmids.add(smids);
+      } else if (smids.length <= 16) {
+        for (let i = 0; i < smids.length; i++) this._dirtySmids.add(smids[i]!);
+      } else {
+        this._forceFullRebake = true;
+        this._dirtySmids.clear();
+      }
+      if (this._dirtySmids.size > 16) {
+        this._forceFullRebake = true;
+        this._dirtySmids.clear();
+      }
+    }
+    this._scheduleMark(meshes);
+    this._onStyleChanged();
     this._triggerRepaint();
   }
 
@@ -333,12 +377,12 @@ export class FeatureStyleManager {
 
   setFeatureStyle(smid: number, style: FeatureStyle, meshes?: Iterable<THREE.Mesh>): void {
     this.featureStyles.set(smid, style);
-    this._notify(meshes);
+    this._notifySmids(smid, meshes);
   }
 
   setFeaturesStyle(smids: number[], style: FeatureStyle, meshes?: Iterable<THREE.Mesh>): void {
     for (const smid of smids) this.featureStyles.set(smid, style);
-    this._notify(meshes);
+    this._notifySmids(smids, meshes);
   }
 
   getFeatureStyle(smid: number): FeatureStyle | null {
@@ -367,7 +411,7 @@ export class FeatureStyleManager {
   }
 
   removeFeatureStyle(smid: number, meshes?: Iterable<THREE.Mesh>): void {
-    if (this.featureStyles.delete(smid)) this._notify(meshes);
+    if (this.featureStyles.delete(smid)) this._notifySmids(smid, meshes);
   }
 
   clearFeatureStyles(): void {
@@ -700,25 +744,38 @@ export class FeatureStyleManager {
     if (!cached || cached.keyCount !== keys.length) {
       let maxBatch = 0;
       const entries: Array<{ smid: number; batchId: number; segments?: Array<{ vertexOffset: number; vertexCount: number }> }> = [];
+      const smidToBatch = new Map<number, number>();
       for (let i = 0; i < keys.length; i++) {
         const smidStr = keys[i]!;
         const raw = pickInfo[smidStr];
         const bId = pickEntryId(raw as any);
         if (bId > maxBatch) maxBatch = bId;
+        const smid = Number(smidStr);
         entries.push({
-          smid: Number(smidStr),
+          smid,
           batchId: bId,
           segments: (raw as { segments?: Array<{ vertexOffset: number; vertexCount: number }> } | null)?.segments,
         });
+        smidToBatch.set(smid, bId);
       }
-      cached = { keyCount: keys.length, maxBatch, entries };
+      const batchOwnerCount = new Int32Array(Math.max(maxBatch + 1, 1));
+      for (let i = 0; i < entries.length; i++) {
+        const bId = entries[i]!.batchId;
+        if (bId >= 0 && bId < batchOwnerCount.length) batchOwnerCount[bId]!++;
+      }
+      cached = { keyCount: keys.length, maxBatch, entries, smidToBatch, batchOwnerCount };
       this._pickInfoCache.set(pickInfo, cached);
     }
     return cached;
   }
 
-  private _ensureBatchRecord(mesh: THREE.Mesh, mat: StyledMaterial, pickInfo: Record<string, unknown>) {
-    const { maxBatch } = this._getPickInfoSummary(pickInfo);
+  private _ensureBatchRecord(
+    mesh: THREE.Mesh,
+    mat: StyledMaterial,
+    pickInfo: Record<string, unknown>,
+    summary?: ReturnType<FeatureStyleManager['_getPickInfoSummary']>
+  ) {
+    const { maxBatch } = summary ?? this._getPickInfoSummary(pickInfo);
     const width = Math.max(maxBatch + 1, 1);
     let record = this._meshBatchTextures.get(mesh);
     if (!record || record.width < width) {
@@ -729,7 +786,7 @@ export class FeatureStyleManager {
         record.texture.dispose();
         record.texture2?.dispose();
       }
-      record = { texture, data, width };
+      record = { texture, data, width, batchFlags: new Uint8Array(width), activeCount: 0, fadeCount: 0, baked: false };
       this._meshBatchTextures.set(mesh, record);
       mat.userData.uBatchTex.value = texture;
       mat.userData.uBatchTexWidth.value = width;
@@ -738,16 +795,104 @@ export class FeatureStyleManager {
     return record;
   }
 
+  /** 将单个无共享冲突的 batchId 槽位覆写到 6 行状态纹理（与 `_bakeStylesIntoBuffer` 逐 float 等价） */
+  private _writeSingleBatchSlot(
+    data: Float32Array,
+    w: number,
+    bId: number,
+    smid: number
+  ): number {
+    const r0 = bId * 4;
+    const r1 = (w + bId) * 4;
+    const r2 = (w * 2 + bId) * 4;
+    const r3 = (w * 3 + bId) * 4;
+    const r4 = (w * 4 + bId) * 4;
+    const r5 = (w * 5 + bId) * 4;
+    // 复位该槽位默认态
+    data[r0] = -1; data[r0 + 1] = -1; data[r0 + 2] = -1; data[r0 + 3] = 0;
+    data[r1] = 0;  data[r1 + 1] = 0;  data[r1 + 2] = 0;  data[r1 + 3] = 0;
+    data[r2] = 1;  data[r2 + 1] = 0;  data[r2 + 2] = 0;  data[r2 + 3] = 0;
+    data[r3] = 0;  data[r3 + 1] = 1;  data[r3 + 2] = 0;  data[r3 + 3] = 0;
+    data[r4] = 0;  data[r4 + 1] = 0;  data[r4 + 2] = 1;  data[r4 + 3] = 0;
+    data[r5] = -1; data[r5 + 1] = 0;  data[r5 + 2] = 0;  data[r5 + 3] = 0;
+
+    const st = this.featureStyles.get(smid);
+    if (st?.hidden || (st?.opacity != null && st.opacity <= 0)) {
+      data[r0 + 3] = FEATURE_HIDDEN_SENTINEL;
+      return 1;
+    }
+
+    let flags = 0;
+    const col = st?.color ?? this.thematicColors.get(smid);
+    if (col) {
+      _scratchColor.set(col);
+      data[r0] = _scratchColor.r;
+      data[r0 + 1] = _scratchColor.g;
+      data[r0 + 2] = _scratchColor.b;
+      flags |= 1;
+    }
+    const elevation = st?.elevation ?? this.thematicElevation.get(smid);
+    if (elevation != null) {
+      data[r0 + 3] = elevation;
+      data[r1 + 2] = elevation;
+      flags |= 1;
+    }
+    if (st?.translation) {
+      data[r1] = st.translation[0];
+      data[r1 + 1] = st.translation[1];
+      data[r1 + 2] = st.translation[2] + (elevation ?? 0);
+      flags |= 1;
+    }
+    if (st?.opacity != null && st.opacity < 1) {
+      data[r1 + 3] = st.opacity;
+      flags |= 3;
+    }
+    if (st?.rotation != null) {
+      const rotMat = resolveRotationMatrix(st.rotation);
+      if (rotMat) {
+        const piv = st.pivot ?? [0, 0, 0];
+        data[r2] = rotMat[0]; data[r2 + 1] = rotMat[1]; data[r2 + 2] = rotMat[2]; data[r2 + 3] = piv[0];
+        data[r3] = rotMat[3]; data[r3 + 1] = rotMat[4]; data[r3 + 2] = rotMat[5]; data[r3 + 3] = piv[1];
+        data[r4] = rotMat[6]; data[r4 + 1] = rotMat[7]; data[r4 + 2] = rotMat[8]; data[r4 + 3] = piv[2];
+        flags |= 1;
+      } else if (st.pivot) {
+        data[r2 + 3] = st.pivot[0];
+        data[r3 + 3] = st.pivot[1];
+        data[r4 + 3] = st.pivot[2];
+        flags |= 1;
+      }
+    } else if (st?.pivot) {
+      data[r2 + 3] = st.pivot[0];
+      data[r3 + 3] = st.pivot[1];
+      data[r4 + 3] = st.pivot[2];
+      flags |= 1;
+    }
+    if (st?.gpuPath) {
+      const gp = st.gpuPath;
+      data[r5] = gp.pathId;
+      data[r5 + 1] = gp.speed ?? 0;
+      data[r5 + 2] = gp.phase ?? 0;
+      let mode = gp.loop === 'clamp' || gp.loop === false ? 2 : gp.loop === 'pingpong' ? 3 : 1;
+      if (gp.autoHeading === false) mode += 3;
+      data[r5 + 3] = mode;
+      flags |= 1;
+    }
+    return flags;
+  }
+
   private _bakeStylesIntoBuffer(
     data: Float32Array,
     width: number,
     pickInfo: Record<string, unknown>,
     mesh: THREE.Mesh,
-    styleMap: Map<number, FeatureStyle>
-  ): { hasActive: boolean; hasFade: boolean; conflicts: number } {
+    styleMap: Map<number, FeatureStyle>,
+    summary?: ReturnType<FeatureStyleManager['_getPickInfoSummary']>,
+    batchFlags?: Uint8Array
+  ): { hasActive: boolean; hasFade: boolean; conflicts: number; activeCount: number; fadeCount: number } {
     const w = width;
     // 默认态：全清 0，再填 Row0 RGB=-1、Row2..4 单位矩阵对角=1、Row5 pathId=-1
     data.fill(0);
+    batchFlags?.fill(0);
     for (let i = 0; i < w; i++) {
       data[i * 4] = -1;
       data[i * 4 + 1] = -1;
@@ -772,7 +917,7 @@ export class FeatureStyleManager {
     const batches = new Map<number, BatchEntry>();
     const filter = this.filter;
     const ud = mesh.userData as any;
-    const { entries } = this._getPickInfoSummary(pickInfo);
+    const { entries } = summary ?? this._getPickInfoSummary(pickInfo);
 
     // 预建 Set 替代每 SMID 的线性数组扫描（O(M×K) → O(M + K)）
     const includeSet = filter?.include?.length ? new Set(filter.include) : null;
@@ -855,18 +1000,24 @@ export class FeatureStyleManager {
 
     let hasActive = false;
     let hasFade = false;
+    let activeCount = 0;
+    let fadeCount = 0;
     let conflicts = 0;
-    const c = new THREE.Color();
+    const c = _scratchColor;
 
     for (const [bId, b] of batches) {
       if (b.owners >= 2 && (b.hidden || b.color != null || b.elevation != null || b.rotation != null || b.gpuPath != null)) {
         conflicts++;
       }
+      let slotFlags = 0;
       if (b.hidden) {
         // 隐藏哨兵不能是 -1：那一格同时是「单体拔高」，-1 是合法高程
         // （下沉超过 0.5 米的单体以前会整栋消失）。用浮点远端值。
         data[bId * 4 + 3] = FEATURE_HIDDEN_SENTINEL;
         hasActive = true;
+        slotFlags = 1;
+        if (batchFlags) batchFlags[bId] = slotFlags;
+        activeCount++;
         continue;
       }
       if (b.color != null) {
@@ -875,23 +1026,27 @@ export class FeatureStyleManager {
         data[bId * 4 + 1] = c.g;
         data[bId * 4 + 2] = c.b;
         hasActive = true;
+        slotFlags |= 1;
       }
       const r1 = (w + bId) * 4;
       if (b.elevation != null) {
         data[bId * 4 + 3] = b.elevation;
         data[r1 + 2] = b.elevation;
         hasActive = true;
+        slotFlags |= 1;
       }
       if (b.translation) {
         data[r1] = b.translation[0];
         data[r1 + 1] = b.translation[1];
         data[r1 + 2] = b.translation[2] + (b.elevation ?? 0);
         hasActive = true;
+        slotFlags |= 1;
       }
       if (b.opacity != null) {
         data[r1 + 3] = b.opacity;
         hasActive = true;
         hasFade = true;
+        slotFlags |= 3;
       }
       if (b.rotation) {
         const piv = b.pivot ?? [0, 0, 0];
@@ -900,11 +1055,13 @@ export class FeatureStyleManager {
         data[r3] = b.rotation[3]; data[r3 + 1] = b.rotation[4]; data[r3 + 2] = b.rotation[5]; data[r3 + 3] = piv[1];
         data[r4] = b.rotation[6]; data[r4 + 1] = b.rotation[7]; data[r4 + 2] = b.rotation[8]; data[r4 + 3] = piv[2];
         hasActive = true;
+        slotFlags |= 1;
       } else if (b.pivot) {
         data[(w * 2 + bId) * 4 + 3] = b.pivot[0];
         data[(w * 3 + bId) * 4 + 3] = b.pivot[1];
         data[(w * 4 + bId) * 4 + 3] = b.pivot[2];
         hasActive = true;
+        slotFlags |= 1;
       }
       if (b.gpuPath) {
         const gp = b.gpuPath;
@@ -916,10 +1073,16 @@ export class FeatureStyleManager {
         if (gp.autoHeading === false) mode += 3;
         data[r5 + 3] = mode;
         hasActive = true;
+        slotFlags |= 1;
+      }
+      if (slotFlags) {
+        if (batchFlags) batchFlags[bId] = slotFlags;
+        if (slotFlags & 1) activeCount++;
+        if (slotFlags & 2) fadeCount++;
       }
     }
 
-    return { hasActive, hasFade, conflicts };
+    return { hasActive, hasFade, conflicts, activeCount, fadeCount };
   }
 
   applyOverridesToMesh(mesh: THREE.Mesh): void {
@@ -939,7 +1102,75 @@ export class FeatureStyleManager {
           (filter.exclude?.length ?? 0) > 0 ||
           filter.predicate != null));
 
-    if ((!hasStyles && !hasFilter) || !pickInfo || Object.keys(pickInfo).length === 0) {
+    // O(1) 增量快路径：无过滤器/交叉淡化且仅变更少量无冲突 SMID 时，直接覆写受影响的 6 个 texel
+    const incSmids = this._pendingIncrementalSmids;
+    if (incSmids && hasStyles && !hasFilter && !this._crossFading && pickInfo) {
+      const record = this._meshBatchTextures.get(mesh);
+      const summary = this._pickInfoCache.get(pickInfo);
+      if (record?.baked && record.pickInfoRef === pickInfo && record.batchFlags && summary) {
+        let canPatch = true;
+        let patchedAny = false;
+        for (const smid of incSmids) {
+          const bId = summary.smidToBatch.get(smid);
+          if (bId === undefined) {
+            // 若 pickInfo 被原地新增了该键，退回全量重算
+            if (smid in pickInfo) {
+              canPatch = false;
+              break;
+            }
+            continue;
+          }
+          if (!(smid in pickInfo) || bId < 0 || bId >= record.width || summary.batchOwnerCount[bId]! !== 1) {
+            canPatch = false;
+            break;
+          }
+        }
+        if (canPatch) {
+          const flags = record.batchFlags;
+          let activeCount = record.activeCount ?? 0;
+          let fadeCount = record.fadeCount ?? 0;
+          for (const smid of incSmids) {
+            const bId = summary.smidToBatch.get(smid);
+            if (bId === undefined) continue;
+            const nextFlags = this._writeSingleBatchSlot(record.data, record.width, bId, smid);
+            const prevFlags = flags[bId]!;
+            if (prevFlags !== nextFlags) {
+              if ((prevFlags & 1) !== (nextFlags & 1)) activeCount += nextFlags & 1 ? 1 : -1;
+              if ((prevFlags & 2) !== (nextFlags & 2)) fadeCount += nextFlags & 2 ? 1 : -1;
+              flags[bId] = nextFlags;
+            }
+            patchedAny = true;
+          }
+          if (patchedAny) {
+            record.activeCount = activeCount;
+            record.fadeCount = fadeCount;
+            const hasFade = fadeCount > 0;
+            const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
+            if (hasFade && !mat.transparent) mat.transparent = true;
+            else if (!hasFade && mat.transparent && !this._baseTransparent(mat) && !fadingTile) {
+              restoreBaseBlendState(mat, false);
+            }
+            record.texture.needsUpdate = true;
+            if (mat.userData.uBatchTexActive) {
+              mat.userData.uBatchTexActive.value = activeCount > 0 ? 1 : 0;
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    if (!hasStyles && !hasFilter) {
+      if (this._crossFading) return;
+      const prevRec = this._meshBatchTextures.get(mesh);
+      if (prevRec) prevRec.baked = false;
+      if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = 0;
+      const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
+      if (mat.transparent && !this._baseTransparent(mat) && !fadingTile) restoreBaseBlendState(mat, false);
+      return;
+    }
+
+    if (!pickInfo) {
       if (this._crossFading) return;
       if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = 0;
       const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
@@ -947,15 +1178,35 @@ export class FeatureStyleManager {
       return;
     }
 
-    const record = this._ensureBatchRecord(mesh, mat, pickInfo);
+    const summary = this._getPickInfoSummary(pickInfo);
+    if (summary.keyCount === 0) {
+      if (this._crossFading) return;
+      const prevRec = this._meshBatchTextures.get(mesh);
+      if (prevRec) prevRec.baked = false;
+      if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = 0;
+      const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
+      if (mat.transparent && !this._baseTransparent(mat) && !fadingTile) restoreBaseBlendState(mat, false);
+      return;
+    }
+
+    const record = this._ensureBatchRecord(mesh, mat, pickInfo, summary);
+    if (!record.batchFlags || record.batchFlags.length < record.width) {
+      record.batchFlags = new Uint8Array(record.width);
+    }
     const { data, texture } = record;
-    const { hasActive, hasFade, conflicts } = this._bakeStylesIntoBuffer(
+    const { hasActive, hasFade, conflicts, activeCount, fadeCount } = this._bakeStylesIntoBuffer(
       data,
       record.width,
       pickInfo,
       mesh,
-      this.featureStyles
+      this.featureStyles,
+      summary,
+      record.batchFlags
     );
+    record.baked = !hasFilter;
+    record.pickInfoRef = pickInfo;
+    record.activeCount = activeCount;
+    record.fadeCount = fadeCount;
 
     // 有淡化单体时整块材质要开混合才有透明效果；清除后还原为「自身语义 || 全局透明度」。
     // 两种情况不许碰：
@@ -1006,6 +1257,7 @@ export class FeatureStyleManager {
       }
 
       // 确保当前纹理包含当前状态
+      record.baked = false;
       this._bakeStylesIntoBuffer(record.data, record.width, pickInfo, mesh, this.featureStyles);
       record.texture.needsUpdate = true;
 
@@ -1041,6 +1293,7 @@ export class FeatureStyleManager {
       }
 
       record.data.set(record.data2);
+      record.baked = false;
       record.texture.needsUpdate = true;
       mat.userData.uBatchTex2.value = mat.userData.uBatchTex.value;
 
@@ -1082,6 +1335,7 @@ export class FeatureStyleManager {
       const record = this._meshBatchTextures.get(mesh);
       const pickInfo = (mesh.userData as any).geoRef?.pickInfo;
       if (record && pickInfo) {
+        record.baked = false;
         const { hasActive, hasFade } = this._bakeStylesIntoBuffer(
           record.data,
           record.width,
@@ -1098,7 +1352,7 @@ export class FeatureStyleManager {
     this._triggerRepaint();
   }
 
-  markOverridesDirty(subset?: Iterable<THREE.Mesh>, allMeshes?: Iterable<THREE.Mesh>): void {
+  private _scheduleMark(subset?: Iterable<THREE.Mesh>, allMeshes?: Iterable<THREE.Mesh>): void {
     if (subset) {
       for (const m of subset) this._markedMeshes.add(m);
     } else if (allMeshes) {
@@ -1110,6 +1364,12 @@ export class FeatureStyleManager {
     if (this._flushScheduled) return;
     this._flushScheduled = true;
     queueMicrotask(() => this.flushOverrides());
+  }
+
+  markOverridesDirty(subset?: Iterable<THREE.Mesh>, allMeshes?: Iterable<THREE.Mesh>): void {
+    this._forceFullRebake = true;
+    this._dirtySmids.clear();
+    this._scheduleMark(subset, allMeshes);
   }
 
   disposeMesh(mesh: THREE.Mesh): void {
@@ -1126,21 +1386,36 @@ export class FeatureStyleManager {
     if (!this._flushScheduled && !this._dirtyAll && this._markedMeshes.size === 0) return;
     this._flushScheduled = false;
     const applyFn = this._applyOverrideHook ?? ((m: THREE.Mesh) => this.applyOverridesToMesh(m));
-    if (this._dirtyAll) {
-      this._dirtyAll = false;
-      this._markedMeshes.clear();
-      const list = this._getAllMeshes ? this._getAllMeshes() : [];
-      for (const mesh of list) {
+    const useInc = !this._forceFullRebake && this._dirtySmids.size > 0 && this._dirtySmids.size <= 16;
+    this._forceFullRebake = false;
+    if (useInc) {
+      this._flushSmidScratch.clear();
+      for (const smid of this._dirtySmids) this._flushSmidScratch.add(smid);
+      this._pendingIncrementalSmids = this._flushSmidScratch;
+    } else {
+      this._pendingIncrementalSmids = null;
+    }
+    this._dirtySmids.clear();
+
+    try {
+      if (this._dirtyAll) {
+        this._dirtyAll = false;
+        this._markedMeshes.clear();
+        const list = this._getAllMeshes ? this._getAllMeshes() : [];
+        for (const mesh of list) {
+          applyFn(mesh);
+        }
+        this._triggerRepaint();
+        return;
+      }
+      for (const mesh of this._markedMeshes) {
         applyFn(mesh);
       }
+      this._markedMeshes.clear();
       this._triggerRepaint();
-      return;
+    } finally {
+      this._pendingIncrementalSmids = null;
     }
-    for (const mesh of this._markedMeshes) {
-      applyFn(mesh);
-    }
-    this._markedMeshes.clear();
-    this._triggerRepaint();
   }
 
   /**

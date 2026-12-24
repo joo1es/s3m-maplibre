@@ -119,7 +119,26 @@ export class TileBudget {
   /** 被高分替换移出 textureCache、等待旧瓦片淘汰归零后释放的纹理集合 */
   private readonly _replacedTextures = new Set<Texture>();
 
+  // 稳态驻留量快照缓存：无加载/淘汰/纹理变更的稳态帧跳过 O(N + T) 全表求和
+  private _triDirty = true;
+  private _triNodesSize = -1;
+  private _triStatsTiles = -1;
+  private _triStatsTriangles = -1;
+  private _cachedTriangles = 0;
+
+  private _memDirty = true;
+  private _memNodesSize = -1;
+  private _memTexSize = -1;
+  private _memStatsTiles = -1;
+  private _memStatsTriangles = -1;
+  private _cachedMemory = 0;
+
   constructor(private readonly host: TileBudgetHost) {}
+
+  private _invalidateFootprintCache(): void {
+    this._triDirty = true;
+    this._memDirty = true;
+  }
 
   /** 预占在途构建中的纹理，防止异步切片间隙被同帧淘汰逻辑误释放 */
   pinTexture(tex: Texture): void {
@@ -139,11 +158,13 @@ export class TileBudget {
     if ((this._texInstanceRefs.get(tex) ?? 0) <= 0 && this._replacedTextures.has(tex)) {
       this._replacedTextures.delete(tex);
       tex.dispose?.();
+      this._memDirty = true;
     }
   }
 
   /** 高分图集替换同 key 旧纹理：若无任何瓦片或在途构建引用则立刻释放，否则待归零自动释放 */
   onTextureReplaced(_key: string, prev: Texture): void {
+    this._memDirty = true;
     const refs = this._texInstanceRefs.get(prev) ?? 0;
     const pinned = this._inFlightTextures.get(prev) ?? 0;
     if (refs <= 0 && pinned <= 0) {
@@ -156,6 +177,7 @@ export class TileBudget {
 
   /** 数据集销毁时释放所有被高分替换但仍被跟踪的旧纹理，避免显存残留 */
   disposeAllTrackedTextures(): void {
+    this._invalidateFootprintCache();
     for (const tex of this._replacedTextures) tex.dispose?.();
     this._replacedTextures.clear();
     this._texInstanceRefs.clear();
@@ -167,6 +189,7 @@ export class TileBudget {
 
   /** 记录瓦片引用的纹理 key 与纹理对象实例，并递增引用计数 */
   registerTileTextures(url: string, textureKeys: string[], textures?: Texture[]): void {
+    this._invalidateFootprintCache();
     // 同一个 url 重新登记（LOD 重载 / 换高清图后重拼）时，先递增新键再递减旧键：
     // 既避免仍被本瓦片引用的共享纹理被误 dispose，又能在旧键归零时同步释放 GPU 纹理。
     const prev = this._tileTextureKeys.get(url);
@@ -225,8 +248,19 @@ export class TileBudget {
           if ((this._inFlightTextures.get(tex) ?? 0) <= 0) {
             this._replacedTextures.delete(tex);
             tex.dispose?.();
-            for (const [k, cached] of this.host.textureCache) {
-              if (cached === tex) this.host.textureCache.delete(k);
+            let removedByKey = false;
+            if (prev) {
+              for (const k of prev) {
+                if (this.host.textureCache.get(k) === tex) {
+                  this.host.textureCache.delete(k);
+                  removedByKey = true;
+                }
+              }
+            }
+            if (!removedByKey) {
+              for (const [k, cached] of this.host.textureCache) {
+                if (cached === tex) this.host.textureCache.delete(k);
+              }
             }
           }
         }
@@ -236,6 +270,7 @@ export class TileBudget {
 
   /** 淘汰单块瓦片节点并释放专属纹理；返回这一块的占用量，供 trimBudget 增量扣减 */
   evictTileNode(victim: TileNode): TileFootprint {
+    this._invalidateFootprintCache();
     // 摘节点之前按 resident* 的同一套口径算好：stats.memory 优先，没有才遍历对象树
     const triangles = victim.stats?.triangles ?? 0;
     const geometryBytes =
@@ -502,8 +537,50 @@ export class TileBudget {
     const checkTriangles = Number.isFinite(triangleCap);
     const checkMemory = Number.isFinite(memoryCap);
 
-    let triangles = checkTriangles ? this.residentTriangles() : 0;
-    let memory = checkMemory ? this.residentMemory() : 0;
+    const nodesSize = this.host.nodes.size;
+    const texSize = this.host.textureCache.size;
+    const statsTiles = this.host.stats.tiles;
+    const statsTris = this.host.stats.triangles;
+
+    let triangles = 0;
+    if (checkTriangles) {
+      if (
+        !this._triDirty &&
+        nodesSize === this._triNodesSize &&
+        statsTiles === this._triStatsTiles &&
+        statsTris === this._triStatsTriangles
+      ) {
+        triangles = this._cachedTriangles;
+      } else {
+        triangles = this.residentTriangles();
+        this._cachedTriangles = triangles;
+        this._triNodesSize = nodesSize;
+        this._triStatsTiles = statsTiles;
+        this._triStatsTriangles = statsTris;
+        this._triDirty = false;
+      }
+    }
+
+    let memory = 0;
+    if (checkMemory) {
+      if (
+        !this._memDirty &&
+        nodesSize === this._memNodesSize &&
+        texSize === this._memTexSize &&
+        statsTiles === this._memStatsTiles &&
+        statsTris === this._memStatsTriangles
+      ) {
+        memory = this._cachedMemory;
+      } else {
+        memory = this.residentMemory();
+        this._cachedMemory = memory;
+        this._memNodesSize = nodesSize;
+        this._memTexSize = texSize;
+        this._memStatsTiles = statsTiles;
+        this._memStatsTriangles = statsTris;
+        this._memDirty = false;
+      }
+    }
 
     const isOver = (): boolean =>
       this.host.nodes.size + this.host.pending.size > maxTiles ||

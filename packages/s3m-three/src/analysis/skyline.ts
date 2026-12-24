@@ -96,31 +96,35 @@ export function skylineFromDepth(args: SkylineArgs): SkylineResult {
   let minElevation = 90;
   let open = 0;
 
+  // 行主序扫描：按行顺序访问连续内存，消除大分辨率深度图列主序跳跃导致的 CPU 缓存抖动，
+  // 且所有有效列均找到首像素后立即早停。
+  const foundRow = new Int32Array(cols).fill(-1);
+  const foundDepth = new Float32Array(cols);
+  let remaining = 0;
+  for (let c = 0; c < cols; c++) {
+    const x = Math.min(w - 1, c * step);
+    if (x < usableCols) remaining++;
+  }
+
+  for (let y = 0; y < usableRows && remaining > 0; y++) {
+    const rowBase = y * w;
+    for (let c = 0; c < cols; c++) {
+      if (foundRow[c] !== -1) continue;
+      const x = Math.min(w - 1, c * step);
+      if (x >= usableCols) continue;
+      const depth = unpackRGBADepth(rgba, (rowBase + x) * 4);
+      if (!Number.isFinite(depth) || depth >= skyDepth) continue;
+      foundRow[c] = y;
+      foundDepth[c] = depth;
+      remaining--;
+    }
+  }
+
   for (let c = 0; c < cols; c++) {
     const x = Math.min(w - 1, c * step);
     screen[c * 2] = (x + 0.5) / w;
-    let elevation = 0;
-    let found = false;
-    // x 超出截断缓冲区时那一列没有像素，直接按天空列处理
-    if (x < usableCols) {
-      for (let y = 0; y < usableRows; y++) {
-        const depth = unpackRGBADepth(rgba, (y * w + x) * 4);
-        if (!Number.isFinite(depth) || depth >= skyDepth) continue;
-        const [ndcX, ndcY] = pixelToNdc(x, y, w, h);
-        const targetPt = unprojectNdc(ndcX, ndcY, depth, inverseViewProj);
-        // 统一从像素对应的近平面点（depth=0）指向目标点计算视线方向：
-        // 透视投影下与 cameraPos → targetPt 严格共线；正交投影下则给出真实平行视线，避免中心针孔畸变。
-        const originPt = depth > 1e-6 ? unprojectNdc(ndcX, ndcY, 0, inverseViewProj) : cameraPos;
-        const res = azimuthElevation(originPt, targetPt);
-        azimuths[c] = res.azimuth;
-        elevation = res.elevation;
-        screen[c * 2 + 1] = (y + 0.5) / h;
-        hasGeometry[c] = 1;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
+    const y = foundRow[c]!;
+    if (y === -1) {
       open++;
       screen[c * 2 + 1] = 1; // 贴到画面底部，画线时按 hasGeometry 断开
       // 天空列的 0° 只是画图用的兜底，不是真实观测值：不能拿它去污染
@@ -128,6 +132,17 @@ export function skylineFromDepth(args: SkylineArgs): SkylineResult {
       elevations[c] = 0;
       continue;
     }
+    const depth = foundDepth[c]!;
+    const [ndcX, ndcY] = pixelToNdc(x, y, w, h);
+    const targetPt = unprojectNdc(ndcX, ndcY, depth, inverseViewProj);
+    // 统一从像素对应的近平面点（depth=0）指向目标点计算视线方向：
+    // 透视投影下与 cameraPos → targetPt 严格共线；正交投影下则给出真实平行视线，避免中心针孔畸变。
+    const originPt = depth > 1e-6 ? unprojectNdc(ndcX, ndcY, 0, inverseViewProj) : cameraPos;
+    const res = azimuthElevation(originPt, targetPt);
+    azimuths[c] = res.azimuth;
+    const elevation = res.elevation;
+    screen[c * 2 + 1] = (y + 0.5) / h;
+    hasGeometry[c] = 1;
     elevations[c] = elevation;
     if (elevation > maxElevation) maxElevation = elevation;
     if (elevation < minElevation) minElevation = elevation;

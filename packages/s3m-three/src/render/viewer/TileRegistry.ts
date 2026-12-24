@@ -129,6 +129,8 @@ export class TileRegistry {
     }
     entry.root.add(node.group);
     node.group.updateMatrixWorld(true);
+    // 显式初始化正在淡入的网格计数为 0，供 TileVisibility._childFadeProgress O(1) 跳过非淡入瓦片
+    (node.group.userData as { _fadingMeshes?: number })._fadingMeshes = 0;
 
     const hasNativeEdges = node.group.userData.hasNativeEdges === true;
     // forceCpuEdges：无视数据自带的棱线包，改由 CPU 现算。native 是 1px 的
@@ -245,8 +247,23 @@ export class TileRegistry {
 
     uFade.value = 0;
 
+    const parentGroup = mesh.parent;
+    const parentUd = parentGroup?.userData as { _fadingMeshes?: number } | undefined;
+    if (parentUd && typeof parentUd._fadingMeshes === 'number') {
+      parentUd._fadingMeshes++;
+    }
+    let fadeSettled = false;
+    const settleFadeCount = (): void => {
+      if (fadeSettled) return;
+      fadeSettled = true;
+      if (parentUd && typeof parentUd._fadingMeshes === 'number') {
+        parentUd._fadingMeshes = Math.max(0, parentUd._fadingMeshes - 1);
+      }
+    };
+
     const key = `tile.${++this._fadeSeq}.fade`;
-    (mesh.userData as MeshUserData).tileFadeKey = key;
+    (mesh.userData as MeshUserData & { _settleTileFade?: () => void }).tileFadeKey = key;
+    (mesh.userData as MeshUserData & { _settleTileFade?: () => void })._settleTileFade = settleFadeCount;
     const currentFade = (): { value: number } | undefined => styledMaterialOf(mesh)?.userData.uTileFade;
     this.host.animator.register(key, {
       dim: 1,
@@ -264,7 +281,9 @@ export class TileRegistry {
       onComplete: () => {
         const u = currentFade();
         if (u) u.value = 1;
-        (mesh.userData as MeshUserData).tileFadeKey = undefined;
+        settleFadeCount();
+        (mesh.userData as MeshUserData & { _settleTileFade?: () => void }).tileFadeKey = undefined;
+        (mesh.userData as MeshUserData & { _settleTileFade?: () => void })._settleTileFade = undefined;
         this.host.animator.unregister(key);
         this.host.requestRepaint();
       },
@@ -310,6 +329,8 @@ export class TileRegistry {
     }
     // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
     if (obj.userData?.tileFadeKey) {
+      obj.userData._settleTileFade?.();
+      obj.userData._settleTileFade = undefined;
       this.host.animator.unregister(obj.userData.tileFadeKey);
       obj.userData.tileFadeKey = undefined;
     }

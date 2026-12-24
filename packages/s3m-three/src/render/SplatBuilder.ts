@@ -52,7 +52,7 @@ export function buildSplatMesh(
   vp: VertexPackage,
   opacityUniform: THREE.IUniform<number> | undefined,
   renderOrder: number
-): { mesh: THREE.InstancedMesh; sigma: number; count: number } | null {
+): { mesh: THREE.Mesh; sigma: number; count: number } | null {
   const scaleAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsScale');
   const rotAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsRotation');
   const posAttr = prim.attributes.position;
@@ -154,7 +154,9 @@ export function buildSplatMesh(
     splatTexture: packed.texture,
     splatTexLayout: packed.layout,
   });
-  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  // geo 已是 InstancedBufferGeometry（instanceCount = count），着色器完全不读 instanceMatrix；
+  // 用 THREE.Mesh 而非 THREE.InstancedMesh 可避免每点白分配 64 B 的 instanceMatrix 死显存（50 万点省 32 MB）。
+  const mesh = new THREE.Mesh(geo, mat);
   mesh.raycast = splatRaycast;
   mesh.frustumCulled = false;
   mesh.renderOrder = renderOrder;

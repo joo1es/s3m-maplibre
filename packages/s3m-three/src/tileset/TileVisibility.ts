@@ -703,15 +703,35 @@ export class TileVisibility {
       if (!child || child.committed === false) continue;
       const g = child.group;
       if (!g) continue;
-      // 快速路径：绝大多数瓦片的 group.children 是扁平的 Mesh/Points，直接循环零闭包零数组分配
+      // O(1) 快路径：TileRegistry 维护了本瓦片正在淡入的网格计数，稳态为 0 时直接跳过整块瓦片，
+      // 即使瓦片网格下挂载了棱线/外扩子对象也不触发任何 traverse 或闭包分配。
+      const fadingCount = (g.userData as { _fadingMeshes?: number } | undefined)?._fadingMeshes;
+      if (fadingCount === 0) continue;
+      // 快速路径：绝大多数瓦片的 group.children 是扁平的 Mesh/Points（或仅挂了装饰性棱线/外扩子对象）
       const children = g.children;
       if (children) {
         let flat = true;
         for (let j = 0; j < children.length; j++) {
-          const obj = children[j] as { isMesh?: boolean; isPoints?: boolean; isLine?: boolean; material?: any; children?: unknown[] };
+          const obj = children[j] as {
+            isMesh?: boolean;
+            isPoints?: boolean;
+            isLine?: boolean;
+            material?: any;
+            children?: Array<{ userData?: { isThickEdge?: boolean; isEdgeHull?: boolean; isSelectionEdge?: boolean } }>;
+          };
           if (obj.children && obj.children.length > 0) {
-            flat = false;
-            break;
+            let onlyDecor = true;
+            for (let c = 0; c < obj.children.length; c++) {
+              const cud = obj.children[c]?.userData;
+              if (!cud || (!cud.isThickEdge && !cud.isEdgeHull && !cud.isSelectionEdge)) {
+                onlyDecor = false;
+                break;
+              }
+            }
+            if (!onlyDecor) {
+              flat = false;
+              break;
+            }
           }
           if (!(obj.isMesh || obj.isPoints || obj.isLine) || !obj.material) continue;
           const m = obj.material;
