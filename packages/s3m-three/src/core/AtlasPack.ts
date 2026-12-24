@@ -71,12 +71,11 @@ export function decodeAtlasImage(tex: AtlasLike): DecodedAtlasImage | null {
   if ((ct === 0 || ct === undefined) && tex.pixelFormat === 28 && tex.data.length === tex.width * tex.height * 4) {
     return { rgba: tex.data, topDown: true };
   }
-  const isDxt =
-    ct === 12 || ct === 13 || ct === 14 || ct === 17 || ct === 19 || ct === 20 || ct === 21 || tex.pixelFormat >= 17;
-  if (!isDxt) return null;
+  const kind = resolveTextureKind(ct ?? 0, tex.pixelFormat);
+  if (!kind.startsWith('dxt')) return null;
   const out = new Uint8Array(tex.width * tex.height * 4);
   try {
-    DXTTextureDecode.decode(out, tex.width, tex.height, tex.data, tex.pixelFormat);
+    DXTTextureDecode.decode(out, tex.width, tex.height, tex.data, dxtPixelFormatOf(kind));
   } catch {
     return null;
   }

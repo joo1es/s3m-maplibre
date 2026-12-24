@@ -187,6 +187,7 @@ class SpringTrack extends Track {
   private readonly _x0 = new Float32Array(3);
   private readonly _v0 = new Float32Array(3);
   private _start = 0;
+  private _delay = 0;
   private _k = 120;
   private _c = 14;
   private _eps = 1e-3;
@@ -199,6 +200,7 @@ class SpringTrack extends Track {
     else this.channel.read(this._x0);
     this._v0.fill(0);
     this._start = now;
+    this._delay = typeof opts.delay === 'number' && Number.isFinite(opts.delay) && opts.delay > 0 ? opts.delay : 0;
     this.done = false;
   }
 
@@ -211,7 +213,13 @@ class SpringTrack extends Track {
   }
 
   advance(now: number): void {
-    const t = Math.max(0, (now - this._start) / 1000);
+    const elapsedMs = now - this._start - this._delay;
+    if (elapsedMs < 0) {
+      for (let i = 0; i < this.dim; i++) this._cur[i] = this._x0[i];
+      this.channel.write(this._cur);
+      return;
+    }
+    const t = Math.max(0, elapsedMs / 1000);
     // damping = 0 永不收敛：到硬上限直接落终值，否则宿主会被拖着一直重绘
     const forceSettle = t >= MAX_SPRING_SECONDS;
     let settled = true;
@@ -236,7 +244,7 @@ class SpringTrack extends Track {
     // 顺序很关键：必须先用「**旧**目标 + **旧**刚度阻尼」把当前速度算出来，
     // 再换参数、换目标。反过来的话继承速度完全算错（审计 #7）。
     this.channel.read(this._cur);
-    const t = Math.max(0, (now - this._start) / 1000);
+    const t = Math.max(0, (now - this._start - this._delay) / 1000);
     for (let i = 0; i < this.dim; i++) {
       this._v0[i] = springAt(this._x0[i] - this.to[i], this._v0[i], this._k, this._c, t).v;
     }
@@ -248,6 +256,7 @@ class SpringTrack extends Track {
     for (let i = 0; i < this.dim; i++) this._x0[i] = this._cur[i];
     this.to.set(to.subarray(0, this.dim));
     this._start = now;
+    this._delay = typeof opts.delay === 'number' && Number.isFinite(opts.delay) && opts.delay > 0 ? opts.delay : 0;
     this.done = false;
   }
 }

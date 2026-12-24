@@ -940,8 +940,10 @@ export class FeatureStyleManager {
           filter.predicate != null));
 
     if ((!hasStyles && !hasFilter) || !pickInfo || Object.keys(pickInfo).length === 0) {
+      if (this._crossFading) return;
       if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = 0;
-      if (mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
+      const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
+      if (mat.transparent && !this._baseTransparent(mat) && !fadingTile) restoreBaseBlendState(mat, false);
       return;
     }
 
@@ -1057,7 +1059,8 @@ export class FeatureStyleManager {
           hasFade = res.hasFade;
         }
         if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = hasActive ? 1 : 0;
-        if (!hasFade && mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
+        const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
+        if (!hasFade && mat.transparent && !this._baseTransparent(mat) && !fadingTile) restoreBaseBlendState(mat, false);
       } else if (mat.userData.uBatchTexActive) {
         mat.userData.uBatchTexActive.value = 0;
       }
@@ -1088,7 +1091,8 @@ export class FeatureStyleManager {
         );
         record.texture.needsUpdate = true;
         if (mat.userData.uBatchTexActive) mat.userData.uBatchTexActive.value = hasActive ? 1 : 0;
-        if (!hasFade && mat.transparent && !this._baseTransparent(mat)) restoreBaseBlendState(mat, false);
+        const fadingTile = (mat.userData.uTileFade?.value ?? 1) < 1;
+        if (!hasFade && mat.transparent && !this._baseTransparent(mat) && !fadingTile) restoreBaseBlendState(mat, false);
       }
     }
     this._triggerRepaint();

@@ -86,6 +86,7 @@ import type {
 import { isOwnedPointCloudMaterial } from './PointCloudMaterial.js';
 import type { DegradationKind, UnsupportedPolicy } from '../core/degradations.js';
 import { Picker } from './Picker.js';
+import { disposeDepthPassResources } from './analysis/DepthPass.js';
 import { GpuEdgePass } from './GpuEdgePass.js';
 import { MotionBlurPass, normalizeMotionBlur, autoMotionBlurDamp } from './MotionBlurPass.js';
 import type { MotionBlurOptions, MotionBlurConfig } from './MotionBlurPass.js';
@@ -752,6 +753,7 @@ export class S3MViewer {
     }
     try {
       // 旧上下文已失效，dispose 可能抛错，忽略即可
+      disposeDepthPassResources(this.renderer);
       this.renderer?.dispose?.();
     } catch {
       /* noop */
@@ -763,8 +765,11 @@ export class S3MViewer {
     this._analysis.applyClipping();
     this.picker?.dispose();
     this.picker = new Picker(this.renderer);
-    // GPU 描边的 RT / 材质绑定在旧上下文上，整体丢弃，下一帧按需重建
+    // GPU 描边 / 运动模糊 / presenter 的 RT 绑定在旧上下文上，整体丢弃，下一帧按需重建
     this._edges.disposeGpuEdge();
+    this._motionBlur?.dispose();
+    this._motionBlur = null;
+    this._presenterTarget.dispose();
     // 环境贴图的 PMREM 结果只活在 GPU 上（没有 CPU 副本），换了 renderer 就永久丢失 ——
     // 不重建的话 `scene.environment` 是一张空纹理，金属度一高整片发黑。
     this._lights.restoreContext();
@@ -778,6 +783,7 @@ export class S3MViewer {
     for (const id of [...this.datasets.keys()]) this.removeDataset(id);
     this.clearCreases();
     this.groundManager.dispose();
+    this.gpuPathManager.dispose();
     this.picker?.dispose();
     this.picker = null;
     this._lights.dispose();
@@ -818,6 +824,7 @@ export class S3MViewer {
     this.animator.unregisterPrefix('feature.');
     this._pathSpecs.clear();
 
+    disposeDepthPassResources(this.renderer);
     this.renderer?.dispose?.();
     this.renderer = null;
     this.canvas = null;
@@ -1339,28 +1346,37 @@ export class S3MViewer {
     });
   }
 
+  /** 取消共用 `'style.fade'` 通道时统一结清双方在途过渡并复位 `uFade = 1`，防止 Promise 挂起与画面永久卡暗 */
+  private _cancelStyleFade(): void {
+    this._modeGen++;
+    this._pipelineGen++;
+    this._settleModeTransition?.();
+    this._settleModeTransition = null;
+    this._settlePipelineTransition?.();
+    this._settlePipelineTransition = null;
+    if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+    if (this.uniforms.uFade) this.uniforms.uFade.value = 1;
+  }
+
   /**
    * 切换着色模式，用 fade-through 代替硬切。
    * `uMode` 是 int 无法插值，走「压暗 → 换 → 亮回来」在同一帧回调完成切换。
    */
   setMode(mode: StyleMode, opts: { duration?: number; dim?: number } = {}): Promise<void> {
     if (this.style.mode === mode) {
-      // 目标与当前一致也要作废/结清在途过渡：否则旧的 onComplete 仍会再次 apply，或旧 Promise 永久挂起。
-      this._modeGen++;
-      this._settleModeTransition?.();
-      this._settleModeTransition = null;
-      if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+      this._cancelStyleFade();
       return Promise.resolve();
     }
     const d = Math.max(0, opts.duration ?? 300);
     if (d <= 0) {
+      this._cancelStyleFade();
       this.setStyle({ mode });
       return Promise.resolve();
     }
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
     // 先作废并结清上一次过渡：切回原模式时也要取消在途编排，否则旧的 onComplete
     // 会在新模式下再 setStyle 一次，把刚切回来的模式又改走。
-    this._settleModeTransition?.();
+    this._cancelStyleFade();
     const gen = ++this._modeGen;
     return this._fadeThrough(d, dim, () => gen === this._modeGen, () => this.setStyle({ mode }), (fn) => {
       this._settleModeTransition = fn;
@@ -1929,21 +1945,19 @@ export class S3MViewer {
   setColorPipeline(q: ColorPipeline, opts: { duration?: number; dim?: number } = {}): Promise<void> {
     const next = normalizeColorPipeline(q) ?? 'linear';
     if (next === this.colorPipeline) {
-      this._pipelineGen++;
-      this._settlePipelineTransition?.();
-      this._settlePipelineTransition = null;
-      if (this.animator.has('style.fade')) this.animator.cancel('style.fade');
+      this._cancelStyleFade();
       return Promise.resolve();
     }
 
     const d = Math.max(0, opts.duration ?? 0);
     if (d <= 0) {
+      this._cancelStyleFade();
       this._styles.applyRenderProfile({ colorPipeline: next });
       return Promise.resolve();
     }
 
     const dim = Math.min(1, Math.max(0.05, opts.dim ?? 0.35));
-    this._settlePipelineTransition?.();
+    this._cancelStyleFade();
     const gen = ++this._pipelineGen;
     return this._fadeThrough(d, dim, () => gen === this._pipelineGen, () => {
       this._styles.applyRenderProfile({ colorPipeline: next });
@@ -2958,6 +2972,7 @@ export class S3MViewer {
   private _pendingTileWork(): number {
     let total = 0;
     for (const entry of this.datasets.values()) {
+      if (entry.visible === false) continue;
       total += entry.tileset?.pendingWork ?? 0;
     }
     return total;
@@ -2966,6 +2981,7 @@ export class S3MViewer {
   /** 轻量检查是否有在途瓦片加载（避免每帧通过 `this.stats` getter 构造完整统计对象） */
   private _hasLoadingTiles(): boolean {
     for (const entry of this.datasets.values()) {
+      if (entry.visible === false) continue;
       if ((entry.tileset?.stats?.loading ?? 0) > 0) return true;
     }
     return false;

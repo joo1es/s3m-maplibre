@@ -361,6 +361,8 @@ function readV3BoundingBox(r: BinaryReader): BoundingBox {
   const start = r.offset;
   const box = r.boundingBox();
   if (isFiniteBox(box)) return box;
+  // 流尾仅剩 96~99 字节时绝不 +4 重读，避免越界抛 RangeError 拖崩整块瓦片解析
+  if (start + 4 + 96 > r.view.byteLength) return box;
   r.offset = start + 4;
   return r.boundingBox();
 }

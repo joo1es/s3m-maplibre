@@ -107,7 +107,11 @@ export function skylineFromDepth(args: SkylineArgs): SkylineResult {
         const depth = unpackRGBADepth(rgba, (y * w + x) * 4);
         if (!Number.isFinite(depth) || depth >= skyDepth) continue;
         const [ndcX, ndcY] = pixelToNdc(x, y, w, h);
-        const res = azimuthElevation(cameraPos, unprojectNdc(ndcX, ndcY, depth, inverseViewProj));
+        const targetPt = unprojectNdc(ndcX, ndcY, depth, inverseViewProj);
+        // 统一从像素对应的近平面点（depth=0）指向目标点计算视线方向：
+        // 透视投影下与 cameraPos → targetPt 严格共线；正交投影下则给出真实平行视线，避免中心针孔畸变。
+        const originPt = depth > 1e-6 ? unprojectNdc(ndcX, ndcY, 0, inverseViewProj) : cameraPos;
+        const res = azimuthElevation(originPt, targetPt);
         azimuths[c] = res.azimuth;
         elevation = res.elevation;
         screen[c * 2 + 1] = (y + 0.5) / h;

@@ -204,7 +204,7 @@ const FRAG_CACHE: Record<AuxPassMode, string> = {
 
 type AuxMatSlot = Partial<Record<AuxPassMode, THREE.ShaderMaterial>>;
 const _auxMatCache = new WeakMap<THREE.Mesh, AuxMatSlot>();
-const _disposeHooked = new WeakSet<THREE.BufferGeometry>();
+const _disposeHooked = new WeakMap<THREE.BufferGeometry, Set<THREE.Mesh>>();
 
 function createAuxMaterial(mode: AuxPassMode): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -238,16 +238,26 @@ function getOrCreateAuxMaterial(mesh: THREE.Mesh, mode: AuxPassMode): THREE.Shad
     mat = createAuxMaterial(mode);
     slot[mode] = mat;
     const geo = mesh.geometry;
-    if (geo && !_disposeHooked.has(geo)) {
-      _disposeHooked.add(geo);
-      geo.addEventListener('dispose', () => {
-        const s = _auxMatCache.get(mesh);
-        if (!s) return;
-        s.normal?.dispose();
-        s.depth?.dispose();
-        s.radial?.dispose();
-        _auxMatCache.delete(mesh);
-      });
+    if (geo) {
+      let owners = _disposeHooked.get(geo);
+      if (!owners) {
+        owners = new Set<THREE.Mesh>();
+        _disposeHooked.set(geo, owners);
+        geo.addEventListener('dispose', () => {
+          const list = _disposeHooked.get(geo);
+          if (!list) return;
+          for (const m of list) {
+            const s = _auxMatCache.get(m);
+            if (!s) continue;
+            s.normal?.dispose();
+            s.depth?.dispose();
+            s.radial?.dispose();
+            _auxMatCache.delete(m);
+          }
+          list.clear();
+        });
+      }
+      owners.add(mesh);
     }
   }
   return mat;

@@ -264,6 +264,16 @@ export class S3MLayer extends HostRenderer {
     this._contextLost = true;
   };
 
+  /** 上下文恢复期间挂接的 `style.load` 一次性监听，供 onRemove / 切图时及时清理 */
+  private _pendingStyleLoad: { map: MapLike; fn: () => void } | null = null;
+
+  private _clearPendingStyleLoad(): void {
+    const pending = this._pendingStyleLoad;
+    if (!pending) return;
+    this._pendingStyleLoad = null;
+    pending.map.off?.('style.load', pending.fn);
+  }
+
   private readonly _onContextRestored = (): void => {
     this._contextLost = false;
     const map = this.map;
@@ -276,8 +286,8 @@ export class S3MLayer extends HostRenderer {
       const addLayer = map.addLayer;
       const has = typeof getLayer === 'function' ? getLayer.call(map, this.id) : undefined;
       if (!has) {
-        // style 被销毁后重新 addLayer 必须等 style 就绪：style 还在重建中时
-        // addLayer 会抛「Style is not done loading」。等 load 事件再挂
+        // style 被销毁后重新 addLayer 必须等 style 就绪：MapLibre 的 `'load'` 全生命周期只触发一次，
+        // 上下文恢复后 setStyle() 完成触发的是 `'style.load'`。用 on/off 保存句柄便于 onRemove 清理。
         const isReady =
           typeof (map as unknown as { isStyleLoaded?: () => boolean }).isStyleLoaded === 'function'
             ? (map as unknown as { isStyleLoaded: () => boolean }).isStyleLoaded()
@@ -285,7 +295,10 @@ export class S3MLayer extends HostRenderer {
         if (isReady || typeof addLayer !== 'function') {
           if (typeof addLayer === 'function') addLayer.call(map, this);
         } else {
-          (map as unknown as { once: (ev: string, fn: () => void) => void }).once('load', () => {
+          this._clearPendingStyleLoad();
+          const onStyleLoad = (): void => {
+            this._clearPendingStyleLoad();
+            if (this._map !== map) return;
             try {
               const stillMissing = typeof getLayer === 'function' ? !getLayer.call(map, this.id) : true;
               if (stillMissing && typeof addLayer === 'function') addLayer.call(map, this);
@@ -293,7 +306,9 @@ export class S3MLayer extends HostRenderer {
             } catch (e2) {
               console.warn('[s3m] style 就绪后重加图层失败，请手动 map.addLayer(layer)', e2);
             }
-          });
+          };
+          this._pendingStyleLoad = { map, fn: onStyleLoad };
+          map.on?.('style.load', onStyleLoad);
         }
       } else {
         // 极端情况下图层仍在（理论上不会）：确保 renderer 指向新上下文
@@ -442,6 +457,7 @@ export class S3MLayer extends HostRenderer {
   }
 
   onRemove(): void {
+    this._clearPendingStyleLoad();
     this._toggleListeners(this.map, false);
     this._listenersAttached = false;
     this._contextLost = false;
@@ -458,10 +474,13 @@ export class S3MLayer extends HostRenderer {
     }
     this._gestureUntil = 0;
     this.unmountViewer();
-    // 注意不要再先 `viewer.geo = null`：下面的 `map = null` 走 setter，
-    // 它自己会把 geo 重算成 `_userGeo ?? null` —— 先清一次只会让中途的
-    // setter 立刻把 `_userGeo` 写回去，等于什么都没清，还多跑一遍锚点重算。
-    this.map = null;
+    // 共享 S3MViewer 场景下，如果其他图层仍在使用该 viewer（renderer 尚未卸载），
+    // 只清本地 _map 引用，绝不能经由 `this.map = null` 把共用 viewer.geo 覆写为 null。
+    if (this.viewer.renderer) {
+      this._map = null;
+    } else {
+      this.map = null;
+    }
   }
 
   /* ---------------------------------------------------------------- 渲染 */
@@ -710,25 +729,28 @@ export class S3MLayer extends HostRenderer {
       point?: { x: number; y: number };
       originalEvent?: MouseEvent & { touches?: TouchList; changedTouches?: TouchList };
     };
-    // 宿主若已经给了 canvas 坐标（MapLibre 的事件对象带 `point`），直接用，
-    // 不必再从 clientX/clientY 反算 —— 移动端 `TouchEvent` 上根本没有 clientX。
+    // 优先从原生事件的 clientX/clientY（含触摸事件）经 canvasPointFromClient 反解，
+    // 这样当外层容器存在 CSS rotate / skew / perspective 时也能准确命中；
+    // 拿不到有效 client 坐标（如程序合成仅含 ev.point 的事件）时再回退到 ev.point。
+    const oe = (ev.originalEvent ?? (e as MouseEvent)) as
+      | (MouseEvent & { touches?: TouchList; changedTouches?: TouchList })
+      | undefined;
+    if (oe) {
+      const touch = oe.touches?.[0] ?? oe.changedTouches?.[0];
+      const cx = touch ? touch.clientX : oe.clientX;
+      const cy = touch ? touch.clientY : oe.clientY;
+      if (Number.isFinite(cx) && Number.isFinite(cy)) {
+        const p = canvasPointFromClient(canvas, cx, cy);
+        if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          return this.viewer.pick(p.x, p.y);
+        }
+      }
+    }
     const pt = ev.point;
     if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
       return this.viewer.pick(pt.x, pt.y);
     }
-    const oe = (ev.originalEvent ?? (e as MouseEvent)) as MouseEvent & {
-      touches?: TouchList;
-      changedTouches?: TouchList;
-    };
-    // 触摸事件：坐标在 touches / changedTouches[0] 上；旧实现读 `oe.clientX` 得到
-    // undefined → NaN，一路传进拾取器后被越界判定放行，点哪都拾不中（或随机命中）。
-    const touch = oe.touches?.[0] ?? oe.changedTouches?.[0];
-    const cx = touch ? touch.clientX : oe.clientX;
-    const cy = touch ? touch.clientY : oe.clientY;
-    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
-    const p = canvasPointFromClient(canvas, cx, cy);
-    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
-    return this.viewer.pick(p.x, p.y);
+    return null;
   }
 
   /**

@@ -79,7 +79,9 @@ export const PICK_VERT = /* glsl */ `
     })}
 
     if ( hidden ) {
-      p = vec3( 0.0 );
+      // 直接推出裁剪体：写 p = vec3(0) 对三角形会退化为 0 面积，但对点云（gl_PointSize=2）会在原点留出可拾取点
+      gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+      return;
     } else {
       p = rot * ( p - pivot ) + pivot + offset;
     }

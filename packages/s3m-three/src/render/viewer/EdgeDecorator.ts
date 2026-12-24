@@ -129,6 +129,11 @@ export class EdgeDecorator {
   private readonly _autoQueue: THREE.Mesh[] = [];
   private _autoTimerScheduled = false;
 
+  /** 是否仍有未建完的 8ms 异步分帧棱线任务（供 S3MViewer.isIdle() 判定） */
+  get hasPendingEdges(): boolean {
+    return this._autoQueue.length > 0 || this._autoTimerScheduled;
+  }
+
   constructor(private readonly host: EdgeHost) {
     const style = host.style;
     this._modes = resolveEdgeModes(false);
@@ -474,7 +479,7 @@ export class EdgeDecorator {
     // 总字节数不是 4 的倍数时 Float32Array 构造会抛 RangeError —— 截掉尾巴
     const usable = buf.byteLength - (buf.byteLength % 4);
     if (usable <= 0) return;
-    const arr = new Float32Array(usable);
+    const arr = new Float32Array(usable / 4);
     new Uint8Array(arr.buffer).set(new Uint8Array(buf, 0, usable));
     if (arr.length < 6) return;
 

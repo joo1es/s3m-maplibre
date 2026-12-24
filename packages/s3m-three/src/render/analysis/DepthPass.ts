@@ -52,6 +52,18 @@ interface DepthPassResources {
 
 const _passResources = new WeakMap<THREE.WebGLRenderer, DepthPassResources>();
 
+/** 释放绑定在指定渲染器上的离屏分析 RenderTarget 与材质（unmount / restoreContext 调用防泄漏） */
+export function disposeDepthPassResources(r: THREE.WebGLRenderer | null | undefined): void {
+  if (!r) return;
+  const res = _passResources.get(r);
+  if (!res) return;
+  res.skylineRt?.dispose();
+  res.skylineMat.dispose();
+  res.radialRt?.dispose();
+  res.radialMat.dispose();
+  _passResources.delete(r);
+}
+
 function getPassResources(r: THREE.WebGLRenderer): DepthPassResources {
   let res = _passResources.get(r);
   if (!res) {

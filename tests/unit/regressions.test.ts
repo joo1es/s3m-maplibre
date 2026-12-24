@@ -1734,9 +1734,10 @@ describe('31. 没被单体覆盖的顶点 batchId 必须是 -1', () => {
  * 重载的瓦片会用缩略图坐标除以 2× 宽度：整块 UV 缩进图集左上角。
  */
 describe('32. 拼图退回要还原 rectScale', () => {
-  const rgba = (v: number) => {
-    const d = new Uint8Array(4 * 4 * 4);
-    for (let i = 0; i < 16; i++) {
+  const rgba = (v: number, w = 4, h = 4) => {
+    const n = w * h;
+    const d = new Uint8Array(n * 4);
+    for (let i = 0; i < n; i++) {
       d[i * 4] = v;
       d[i * 4 + 3] = 255;
     }
@@ -1754,7 +1755,7 @@ describe('32. 拼图退回要还原 rectScale', () => {
           height: 8,
           compressType: 0,
           pixelFormat: 28,
-          data: rgba(10),
+          data: rgba(10, 8, 8),
           subTexInfos: sub,
           rectScale: 2,
         },

@@ -394,7 +394,13 @@ export class TileBudget {
           const merged = new Set<string>(pn.childUrls ?? []);
           if (pn.childUrl) merged.add(pn.childUrl);
           merged.delete(victim.url);
-          for (const k of pendingSiblings) merged.add(k);
+          for (const k of pendingSiblings) {
+            merged.add(k);
+            // 未加载兄弟也必须同步更新 parentOf，否则落地后会被误判为孤儿根导致父子 Z-fighting 或过期请求不清理
+            if (!this.host.nodes.has(k) && this.host.parentOf.get(k) === victim.url) {
+              this.host.parentOf.set(k, parentUrl);
+            }
+          }
           pn.childUrls = [...merged];
           pn.childUrl = pn.childUrls[0] ?? null;
         } else if (pn.declaredChildUrls && pn.declaredChildUrls.length > 0) {
