@@ -441,6 +441,12 @@ export interface BuildTileOptions {
    * 不传 = 用内置常量色（旧行为）。有贴图的水面不受影响（贴图本身已经是「真实参数」）。
    */
   water?: WaterEffect | null;
+  /** 内部钩子：异步切片构建期间预占共享纹理引用，防 `breathe()` 间隙被预算淘汰误 dispose */
+  pinTexture?: (tex: THREE.Texture) => void;
+  /** 内部钩子：释放预占纹理引用（异常取消或登记完成后调用） */
+  unpinTexture?: (tex: THREE.Texture) => void;
+  /** 内部钩子：高分图集替换同 key 旧纹理时通知宿主追踪旧实例，避免永久泄漏 */
+  onTextureReplaced?: (key: string, prev: THREE.Texture) => void;
 }
 
 export interface BuildTileResult {
@@ -448,6 +454,24 @@ export interface BuildTileResult {
   stats: TileBuildStats;
   objects: THREE.Object3D[];
   textureKeys?: string[];
+  /** 本次构建实际绑定到的共享纹理实例集合，供 TileBudget 做对象级引用计数 */
+  textures?: THREE.Texture[];
+}
+
+/**
+ * 为材质挂接克隆纹理（texmodmatrix / addressmode）的释放监听。
+ * 监听器读取 `mat.userData.s3mOwnedTextures`：运行时重建材质（`StyleController.rebuildStyledMaterials`）
+ * 可在 `old.dispose()` 前把数组所有权移交给新材质，避免销毁新材质仍在使用的纹理。
+ */
+export function attachOwnedTextures(mat: THREE.Material, clones: THREE.Texture[]): void {
+  if (!clones.length) return;
+  (mat.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures = clones;
+  mat.addEventListener('dispose', () => {
+    const owned = (mat.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures;
+    if (!owned?.length) return;
+    (mat.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures = undefined;
+    for (const t of owned) t.dispose();
+  });
 }
 
 export async function buildTileObjects(
@@ -459,6 +483,12 @@ export async function buildTileObjects(
   const group = new THREE.Group();
   const objects: THREE.Object3D[] = [];
   const usedTextureKeySet = new Set<string>();
+  const pinnedTextures = new Set<THREE.Texture>();
+  const pinOnce = (tex: THREE.Texture): void => {
+    if (pinnedTextures.has(tex)) return;
+    pinnedTextures.add(tex);
+    options.pinTexture?.(tex);
+  };
   const stats: TileBuildStats = {
     meshes: 0,
     vertices: 0,
@@ -492,6 +522,7 @@ export async function buildTileObjects(
     return t?.packKey ? `pack#${t.packKey}` : code;
   };
 
+  try {
   for (const [code, tex] of Object.entries(tile.textures ?? {})) {
     // 同一个图集 id 会被很多瓦片共用：先到的那块可能只拿到内嵌缩略图（120x184），
     // 后面的块换成了高清版（240x304）。只按 id 判「缓存已有」会让高清永远进不来，
@@ -503,19 +534,27 @@ export async function buildTileObjects(
       const prevPixels = (img?.width ?? 0) * (img?.height ?? 0);
       if (prevPixels >= (tex.width ?? 0) * (tex.height ?? 0)) {
         usedTextureKeySet.add(key);
+        pinOnce(prev);
         continue;
       }
       // 高分替换：旧的那张必须释放，否则每次先低清后高清的瓦片都漏一整张图集
-      // （Bridge@CBD 实测 58.8 MB/张）。独占缓存才回收；外部传进来的共享缓存由调用方管。
+      // （Bridge@CBD 实测 58.8 MB/张）。独占缓存直接释放；共享缓存通知 TileBudget 按实例计数回收。
       if (!options.textureCache) prev.dispose();
+      else options.onTextureReplaced?.(key, prev);
       textureByCode.delete(key);
     }
     // 建纹理是这条链上最贵的一步之一（解码 + 格式转换 + 尺寸检查）
     await options.slicer?.breathe();
     const { texture, decoded } = await createTexture(tex, options.textureOptions);
     if (texture) {
+      const raced = textureByCode.get(key);
+      if (raced && raced !== texture) {
+        if (!options.textureCache) raced.dispose();
+        else options.onTextureReplaced?.(key, raced);
+      }
       textureByCode.set(key, texture);
       usedTextureKeySet.add(key);
+      pinOnce(texture);
       stats.textures++;
     } else {
       stats.skipped.push(`texture ${code} → ${decoded}`);
@@ -678,9 +717,7 @@ export async function buildTileObjects(
       mat.polygonOffsetUnits = options.polygonOffset.units;
     }
     if (ownedClones.length > 0) {
-      mat.addEventListener('dispose', () => {
-        for (const t of ownedClones) t.dispose();
-      });
+      attachOwnedTextures(mat, ownedClones);
     }
     return mat;
   };
@@ -971,6 +1008,11 @@ export async function buildTileObjects(
   }
 
   const usedTextureKeys = [...usedTextureKeySet];
+  const usedTextures = [...pinnedTextures];
   group.userData.textureKeys = usedTextureKeys;
-  return { group, stats, objects, textureKeys: usedTextureKeys };
+  return { group, stats, objects, textureKeys: usedTextureKeys, textures: usedTextures };
+  } catch (err) {
+    for (const t of pinnedTextures) options.unpinTexture?.(t);
+    throw err;
+  }
 }

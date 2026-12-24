@@ -557,6 +557,22 @@ export class StyleController {
       }
       applyAnisotropyCap(cache.values(), opts.anisotropyCap ?? Infinity);
     }
+    // 材质独占的克隆纹理（texmodmatrix / addressmode）不在 textureCache 中，需一并同步色彩空间与各向异性
+    const ownedClones: THREE.Texture[] = [];
+    for (const p of this.host.picks.pickables.values()) {
+      const mat = p.mesh.material;
+      if (Array.isArray(mat) || !mat) continue;
+      const owned = (mat.userData as { s3mOwnedTextures?: THREE.Texture[] } | undefined)?.s3mOwnedTextures;
+      if (!owned?.length) continue;
+      for (const tex of owned) {
+        ownedClones.push(tex);
+        if (tex.colorSpace === want) continue;
+        abandonBandedUploads([tex]);
+        tex.colorSpace = want;
+        tex.needsUpdate = true;
+      }
+    }
+    if (ownedClones.length) applyAnisotropyCap(ownedClones, opts.anisotropyCap ?? Infinity);
   }
 
   /** 按创建参数原位重建所有 styled 材质（materialQuality 切换用） */
@@ -624,6 +640,18 @@ export class StyleController {
         (fresh.userData as { s3mDatasetShading?: 'flat' | 'smooth' }).s3mDatasetShading = dsShading;
         const u = fresh.userData.uFlatShading as { value: number } | undefined;
         if (u) u.value = dsShading !== 'smooth' ? 1 : 0;
+      }
+      // 移交克隆纹理所有权：避免 old.dispose() 触发监听器把 fresh.map 正在引用的克隆纹理销毁
+      const ownedClones = (old.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures;
+      if (ownedClones?.length) {
+        (old.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures = undefined;
+        (fresh.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures = ownedClones;
+        fresh.addEventListener('dispose', () => {
+          const owned = (fresh.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures;
+          if (!owned?.length) return;
+          (fresh.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures = undefined;
+          for (const t of owned) t.dispose();
+        });
       }
       mesh.material = fresh;
       old.dispose();

@@ -1007,9 +1007,9 @@ export class S3MTileset {
     return true;
   }
 
-  /** 记录瓦片引用的纹理 key，并递增其引用计数（实现在 tileset/TileBudget.ts） */
-  registerTileTextures(url: string, textureKeys: string[]): void {
-    this._budget.registerTileTextures(url, textureKeys);
+  /** 记录瓦片引用的纹理 key 与实例，并递增其引用计数（实现在 tileset/TileBudget.ts） */
+  registerTileTextures(url: string, textureKeys: string[], textures?: Texture[]): void {
+    this._budget.registerTileTextures(url, textureKeys, textures);
   }
 
   /** 淘汰单块瓦片节点并释放专属纹理（实现在 tileset/TileBudget.ts） */
@@ -1452,9 +1452,18 @@ export class S3MTileset {
         tileAnchor: this.anchor,
         tileCenter: lod?.boundingSphere?.center,
         water: this._waterEffect,
-      });
+        pinTexture: (tex: Texture) => this._budget.pinTexture(tex),
+        unpinTexture: (tex: Texture) => this._budget.unpinTexture(tex),
+        onTextureReplaced: (k: string, prev: Texture) => this._budget.onTextureReplaced(k, prev),
+      } as Parameters<BuildTileFn>[1]);
+      const builtTextures = (buildRes as { textures?: Texture[] }).textures;
+      const releasePins = (): void => {
+        if (!builtTextures?.length) return;
+        for (const t of builtTextures) this._budget.unpinTexture(t);
+      };
       const { group, stats } = buildRes;
       if (this._disposed) {
+        releasePins();
         // 销毁之后建出来的东西没人接手：自己释放掉，别留成显存垃圾
         disposeSubtree(group);
         for (const tex of this.textureCache.values()) tex.dispose?.();
@@ -1528,7 +1537,8 @@ export class S3MTileset {
       // keys 同时挂到节点上（`node.textureKeys`），节点还不存在的时候就登记，
       // 一是节点拿不到 keys，二是这中间一旦抛异常，已递增的 `_textureRefs` 永不递减
       // —— 共享纹理永远回收不掉。
-      this.registerTileTextures(url, texKeys);
+      this.registerTileTextures(url, texKeys, builtTextures);
+      releasePins();
       // 成功之后必须清掉退避记录：`pendingWork` 把它们算成「还有活要干」，
       // 残留条目会让按需渲染的宿主永远 triggerRepaint() 空转（60fps 白耗 GPU）；
       // `_retryCount` 不归零还会跨小时累计，把正常瓦片误判成永久失败。
@@ -1605,6 +1615,31 @@ export class S3MTileset {
     options?: TileVisibilityOptions
   ): boolean {
     if (this._disposed) return false;
+    // 先回收已过退避期的根瓦片：根瓦片出 `_rootCandidates` 后若遭遇瞬时网络故障/超时，
+    // 没有父节点帮它重新入队，必须在 `_pumpRoots` 之前回池（或无包围盒直接重入队），否则会永久缺块。
+    if (this._retryAt.size > 0 && this._rootUrlSet.size > 0) {
+      const now = performance.now();
+      for (const [u, retryAt] of this._retryAt) {
+        if (now < retryAt) continue;
+        if (!this._rootUrlSet.has(u) || this.nodes.has(u) || this.failed.has(u) || this.pending.has(u) || this._queueSet.has(u)) {
+          continue;
+        }
+        this._retryAt.delete(u);
+        const vol = this._lazyRoots ? this._rootVolumeMap.get(u) : undefined;
+        if (vol) {
+          if (!this._rootCandidates.some((c) => c.url === u)) {
+            this._rootCandidates.push({
+              url: vol.url,
+              center: { ...vol.center },
+              radius: vol.radius,
+              rangeValue: vol.rangeValue,
+            });
+          }
+        } else {
+          this._enqueue(u);
+        }
+      }
+    }
     // 根瓦片先过一遍「值不值得请求」，再走常规的细化判定 —— 官方的遍历里
     // `pXe`（可见性）和 `calcPixFromCam`（`_isLessLodDis`）就发生在同一趟递归里。
     //
@@ -1934,6 +1969,7 @@ export class S3MTileset {
     this._rootOf.clear();
     this._source.dispose();
     for (const node of this.nodes.values()) disposeSubtree(node.group);
+    this._budget.disposeAllTrackedTextures();
     for (const tex of this.textureCache.values()) tex.dispose?.();
     this.textureCache.clear();
     this.nodes.clear();

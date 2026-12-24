@@ -110,22 +110,91 @@ export class TileBudget {
   private readonly _textureRefs = new Map<string, number>();
   /** 瓦片 URL → 它引用的纹理 key 清单 */
   private readonly _tileTextureKeys = new Map<string, string[]>();
+  /** 纹理对象实例 → 已落地瓦片的引用计数（解决高分替换同 key 时旧纹理泄漏问题） */
+  private readonly _texInstanceRefs = new Map<Texture, number>();
+  /** 瓦片 URL → 它实际持有的纹理对象实例集合 */
+  private readonly _tileTextures = new Map<string, Set<Texture>>();
+  /** 纹理对象实例 → 正在异步切片构建中的在途预占计数（防 breathe 间隙误 dispose） */
+  private readonly _inFlightTextures = new Map<Texture, number>();
+  /** 被高分替换移出 textureCache、等待旧瓦片淘汰归零后释放的纹理集合 */
+  private readonly _replacedTextures = new Set<Texture>();
 
   constructor(private readonly host: TileBudgetHost) {}
 
-  /** 记录瓦片引用的纹理 key，并递增其引用计数 */
-  registerTileTextures(url: string, textureKeys: string[]): void {
+  /** 预占在途构建中的纹理，防止异步切片间隙被同帧淘汰逻辑误释放 */
+  pinTexture(tex: Texture): void {
+    this._inFlightTextures.set(tex, (this._inFlightTextures.get(tex) ?? 0) + 1);
+  }
+
+  /** 释放预占；若该纹理已被替换且无任何驻留/在途引用，则立即释放 */
+  unpinTexture(tex: Texture): void {
+    const cur = this._inFlightTextures.get(tex);
+    if (cur === undefined) return;
+    const next = cur - 1;
+    if (next > 0) {
+      this._inFlightTextures.set(tex, next);
+      return;
+    }
+    this._inFlightTextures.delete(tex);
+    if ((this._texInstanceRefs.get(tex) ?? 0) <= 0 && this._replacedTextures.has(tex)) {
+      this._replacedTextures.delete(tex);
+      tex.dispose?.();
+    }
+  }
+
+  /** 高分图集替换同 key 旧纹理：若无任何瓦片或在途构建引用则立刻释放，否则待归零自动释放 */
+  onTextureReplaced(_key: string, prev: Texture): void {
+    const refs = this._texInstanceRefs.get(prev) ?? 0;
+    const pinned = this._inFlightTextures.get(prev) ?? 0;
+    if (refs <= 0 && pinned <= 0) {
+      this._replacedTextures.delete(prev);
+      prev.dispose?.();
+    } else {
+      this._replacedTextures.add(prev);
+    }
+  }
+
+  /** 数据集销毁时释放所有被高分替换但仍被跟踪的旧纹理，避免显存残留 */
+  disposeAllTrackedTextures(): void {
+    for (const tex of this._replacedTextures) tex.dispose?.();
+    this._replacedTextures.clear();
+    this._texInstanceRefs.clear();
+    this._tileTextures.clear();
+    this._inFlightTextures.clear();
+    this._textureRefs.clear();
+    this._tileTextureKeys.clear();
+  }
+
+  /** 记录瓦片引用的纹理 key 与纹理对象实例，并递增引用计数 */
+  registerTileTextures(url: string, textureKeys: string[], textures?: Texture[]): void {
     // 同一个 url 重新登记（LOD 重载 / 换高清图后重拼）时，先递增新键再递减旧键：
     // 既避免仍被本瓦片引用的共享纹理被误 dispose，又能在旧键归零时同步释放 GPU 纹理。
     const prev = this._tileTextureKeys.get(url);
+    const prevInstances = this._tileTextures.get(url);
     this._tileTextureKeys.set(url, textureKeys);
     const node = this.host.nodes.get(url);
     if (node) {
       node.textureKeys = textureKeys;
     }
+
+    const nextInstances = new Set<Texture>();
+    if (textures && textures.length > 0) {
+      for (const tex of textures) nextInstances.add(tex);
+    } else {
+      for (const key of textureKeys) {
+        const tex = this.host.textureCache.get(key);
+        if (tex) nextInstances.add(tex);
+      }
+    }
+    this._tileTextures.set(url, nextInstances);
+    for (const tex of nextInstances) {
+      this._texInstanceRefs.set(tex, (this._texInstanceRefs.get(tex) ?? 0) + 1);
+    }
+
     for (const key of textureKeys) {
       this._textureRefs.set(key, (this._textureRefs.get(key) ?? 0) + 1);
     }
+
     if (prev) {
       for (const key of prev) {
         const cur = this._textureRefs.get(key);
@@ -136,9 +205,29 @@ export class TileBudget {
         } else {
           this._textureRefs.delete(key);
           const tex = this.host.textureCache.get(key);
-          if (tex) {
+          if (tex && (this._texInstanceRefs.get(tex) ?? 0) <= 0 && (this._inFlightTextures.get(tex) ?? 0) <= 0) {
             tex.dispose?.();
             this.host.textureCache.delete(key);
+          }
+        }
+      }
+    }
+
+    if (prevInstances) {
+      for (const tex of prevInstances) {
+        const cur = this._texInstanceRefs.get(tex);
+        if (cur === undefined) continue;
+        const n = cur - 1;
+        if (n > 0) {
+          this._texInstanceRefs.set(tex, n);
+        } else {
+          this._texInstanceRefs.delete(tex);
+          if ((this._inFlightTextures.get(tex) ?? 0) <= 0) {
+            this._replacedTextures.delete(tex);
+            tex.dispose?.();
+            for (const [k, cached] of this.host.textureCache) {
+              if (cached === tex) this.host.textureCache.delete(k);
+            }
           }
         }
       }
@@ -167,18 +256,35 @@ export class TileBudget {
       this.host.stats.triangles = Math.max(0, this.host.stats.triangles - (victim.stats.triangles ?? 0));
     }
 
-    // 释放此瓦片引用的纹理计数；引用归零时从 GPU / 缓存彻底 dispose
+    // 释放此瓦片引用的纹理计数；实例引用与在途预占均归零时才真正从 GPU / 缓存 dispose
     const keys = victim.textureKeys ?? this._tileTextureKeys.get(victim.url) ?? (victim.group?.userData?.textureKeys as string[] | undefined);
+    const instances = this._tileTextures.get(victim.url);
     this._tileTextureKeys.delete(victim.url);
+    this._tileTextures.delete(victim.url);
+    const disposedSet = new Set<Texture>();
+
+    if (instances?.size) {
+      for (const tex of instances) {
+        const cur = this._texInstanceRefs.get(tex);
+        if (cur === undefined) continue;
+        const ref = cur - 1;
+        if (ref <= 0) {
+          this._texInstanceRefs.delete(tex);
+          if ((this._inFlightTextures.get(tex) ?? 0) <= 0) {
+            textureBytes += estimateTextureBytes(tex);
+            this._replacedTextures.delete(tex);
+            tex.dispose?.();
+            disposedSet.add(tex);
+          }
+        } else {
+          this._texInstanceRefs.set(tex, ref);
+        }
+      }
+    }
+
     if (keys?.length) {
       for (const key of keys) {
-        // ★ 没登记过的 key 一律不碰。
-        //
-        // 原来是 `(get(key) ?? 1) - 1` —— 猜一个初值，猜中就顺手 dispose。问题是
-        // `TextureSharing` 下同一张 `.texblock` 图集被多块瓦片共用：只要有一块瓦片的
-        // key 没进过计数（或者 keys 与注册时那份不一致），这里就会把**别人还在用**
-        // 的整张图集 dispose 掉，症状是路面/草坪出现黑色块和错位贴图。
-        // 少释放一份最多是多占一点显存，误删共享图集是直接画错 —— 取前者。
+        // ★ 没登记过的 key 一律不碰（见原有注释：防误删共享图集）。
         const cur = this._textureRefs.get(key);
         if (cur === undefined) continue;
         const ref = cur - 1;
@@ -186,13 +292,21 @@ export class TileBudget {
           this._textureRefs.delete(key);
           const tex = this.host.textureCache.get(key);
           if (tex) {
-            // 只有引用归零、真被 dispose 的那张才算释放；共享纹理还被别的瓦片引用时不扣
-            textureBytes += estimateTextureBytes(tex);
-            tex.dispose?.();
-            this.host.textureCache.delete(key);
+            if (disposedSet.has(tex)) {
+              this.host.textureCache.delete(key);
+            } else if ((this._texInstanceRefs.get(tex) ?? 0) <= 0 && (this._inFlightTextures.get(tex) ?? 0) <= 0) {
+              // 只有引用归零、真被 dispose 的那张才算释放；共享纹理还被别的瓦片或在途构建引用时不扣
+              textureBytes += estimateTextureBytes(tex);
+              tex.dispose?.();
+              this.host.textureCache.delete(key);
+            }
           }
         } else {
           this._textureRefs.set(key, ref);
+          const tex = this.host.textureCache.get(key);
+          if (tex && disposedSet.has(tex)) {
+            this.host.textureCache.delete(key);
+          }
         }
       }
     }

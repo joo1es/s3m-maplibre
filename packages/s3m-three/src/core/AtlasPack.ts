@@ -1,7 +1,7 @@
 import DXTTextureDecode from './DXTTextureDecode.js';
 import { takePredecodedAtlas } from './atlasDecodeCache.js';
 import { isSaneImageSize } from './imageLimits.js';
-import { dxtPixelFormatOf, resolveTextureKind } from './TextureFormat.js';
+import { dxtPixelFormatOf, resolveTextureKind, TextureCompress } from './TextureFormat.js';
 
 /**
  * 把「一个块里的多张图集」合并成一张。
@@ -40,6 +40,8 @@ export interface PackedAtlases {
   compressType?: number;
   /** 像素/块格式（28 = RGBA8，17 = DXT1，21 = DXT5） */
   pixelFormat?: number;
+  /** 是否为压缩块直拼产物（避免 compressType=0 的 DXT1 被误判为 RGBA8） */
+  compressed?: boolean;
 }
 
 /** 解码出的图集图像 + 行序约定 */
@@ -174,8 +176,9 @@ export function packAtlases(tp: Record<string, AtlasLike>): PackedAtlases | null
         height: shelf.height,
         data,
         offsets: shelf.offsets,
-        compressType: firstTex.compressType || (firstKind === 'dxt1' ? 0 : 14),
+        compressType: firstTex.compressType || (firstKind === 'dxt1' ? TextureCompress.DXT1_RGBA : 14),
         pixelFormat: dxtPixelFormatOf(firstKind),
+        compressed: true,
       };
     }
   }

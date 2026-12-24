@@ -135,14 +135,10 @@ export class OverlayLayer {
       },
       refresh: () => {
         if (!item.alive) return;
-        // 用**当前**的 spec.anchor 重摆，而不是 add() 那一刻捕获的副本 ——
-        // 使用者放了 anchor 之后又改了 `spec.anchor` 再 refresh，用旧副本会把
-        // 对象摆回旧经纬度。
-        //
-        // 注意**不要**顺手把 `item.root.position` 清零：那是重锚时累积的
-        // 「旧 ENU 框架补偿」（见 `_checkAnchor`）。覆盖物的语义是「跟着场景
-        // 的 ENU 框架走」（既有用例钉的是重锚后世界坐标平移 -Δ），清零会让
-        // 一次 refresh 把它悄悄拉回原位 —— 表现是刷新一下位置就跳一下。
+        // `_applyPose` 调用 `lngLatToPoint` 返回的是相对**当前最新锚点**的 ENU；
+        // 若此前重锚在 `item.root.position` 累积过旧锚点补偿位移，必须清零，
+        // 否则新 ENU + 旧位移会被叠加两次导致覆盖物飞出两倍距离。
+        item.root.position.set(0, 0, 0);
         this._applyPose(item.spec, item.pivot, item.content, item.rebuilt, normalizeAnchor(item.spec.anchor));
         if (item.spec.depth === 'always') applyAlwaysDepth(item.content);
         this._host.requestRepaint();
@@ -267,6 +263,7 @@ export class OverlayLayer {
     // 锚点从无到有：pivot 里存的 ENU 是当时按原点算的，已经不对
     if (!prev) {
       for (const item of this._items) {
+        item.root.position.set(0, 0, 0);
         this._applyPose(item.spec, item.pivot, item.content, item.rebuilt, normalizeAnchor(item.spec.anchor));
         if (item.rebuilt) this._rebuild(item);
       }

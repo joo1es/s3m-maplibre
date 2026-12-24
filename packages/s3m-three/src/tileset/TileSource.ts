@@ -20,8 +20,17 @@ import type { S3MBlockGroupSet } from '../core/S3MBlockParser.js';
 import type { ParsedTile } from '../core/types.js';
 import type { AssembleOptions, TileGeometryData } from '../core/TileGeometry.js';
 import { getSharedS3MWorker, S3MWorkerClient, WorkerDeadError } from '../worker/S3MWorkerClient.js';
+import { IndexedDBTileCache } from '../core/TileCache.js';
 import type { TileCache, TileCacheTier } from '../core/TileCache.js';
 import type { BuildTileFn } from './types.js';
+
+/** 内部哨兵：零拷贝 transfer 给 Worker 后 Worker 崩溃导致原 buffer 已 detach，需重新取源走主线程 */
+class DetachedTransferFallbackError extends Error {
+  constructor() {
+    super('Transferred buffer detached after worker crash');
+    this.name = 'DetachedTransferFallbackError';
+  }
+}
 
 /**
  * 瓦片在服务器上根本不存在（HTTP 404 / 410）。
@@ -122,13 +131,7 @@ export class TileSource {
     }
 
     const tileCache = this.host.tileCache?.() ?? null;
-    let buffer: ArrayBuffer | null = null;
-    if (tileCache) {
-      buffer = await tileCache.get(baseUrl);
-      if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
-    }
-
-    if (!buffer) {
+    const fetchFresh = async (): Promise<ArrayBuffer> => {
       const res = await authFetch(
         baseUrl,
         this.host.authenticate,
@@ -145,15 +148,45 @@ export class TileSource {
       if (ctype.includes('text/html')) {
         throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
       }
-      buffer = await res.arrayBuffer();
-      // 异步 fire-and-forget 落盘：在下游 Worker transfer/detach 原 buffer 之前拷贝并交出
-      if (tileCache) tileCache.put(baseUrl, buffer, cacheTier);
+      return res.arrayBuffer();
+    };
+
+    let buffer: ArrayBuffer | null = null;
+    if (tileCache) {
+      buffer = await tileCache.get(baseUrl);
+      if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
     }
-    this._freshBuffers.add(buffer);
+
+    if (!buffer) {
+      buffer = await fetchFresh();
+      // 异步 fire-and-forget 落盘：自定义内存缓存可能直接保存原引用，在下游 Worker transfer 前先拷贝
+      // （内置 IndexedDBTileCache 内部已同步 slice(0)，避免重复拷贝）。
+      if (tileCache) {
+        const toStore = tileCache instanceof IndexedDBTileCache ? buffer : buffer.slice(0);
+        tileCache.put(baseUrl, toStore, cacheTier);
+      }
+      // 只有本次新取回的独占缓冲才允许零拷贝 transfer；tileCache.get() 命中的外部缓冲绝不 detach
+      this._freshBuffers.add(buffer);
+    }
+
+    const reloadForFallback = async (): Promise<ArrayBuffer> => {
+      if (tileCache) {
+        const cached = await tileCache.get(baseUrl);
+        if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+        if (cached && cached.byteLength > 0) return cached;
+      }
+      return fetchFresh();
+    };
 
     // S3MBLOCK（TextureSharing / 单文件存储）走专用解析：容器 + 内嵌 v2 瓦片体 + 图集纹理
     if (isBlock) {
-      const set = await this.host.blockParser(buffer);
+      let set: S3MBlockGroupSet;
+      try {
+        set = await this.host.blockParser(buffer);
+      } catch (e) {
+        if (!(e instanceof DetachedTransferFallbackError)) throw e;
+        set = await this.host.blockParser(await reloadForFallback());
+      }
       this.rememberGroups(baseUrl, set);
       return {
         tile: set.tiles[groupIndex] ?? set.tiles[0]!,
@@ -163,7 +196,13 @@ export class TileSource {
       };
     }
 
-    const parsed = await this.host.classicParser(buffer);
+    let parsed: { tile: ParsedTile; geometry?: TileGeometryData };
+    try {
+      parsed = await this.host.classicParser(buffer);
+    } catch (e) {
+      if (!(e instanceof DetachedTransferFallbackError)) throw e;
+      parsed = await this.host.classicParser(await reloadForFallback());
+    }
     return { tile: parsed.tile, geometry: parsed.geometry, groupNames: [], baseUrl, isBlock };
   }
 
@@ -209,7 +248,10 @@ export class TileSource {
     const canTransfer = this._freshBuffers.has(buffer);
     return this._withWorker(
       (c) => c.parseTile(buffer, true, true, desc, canTransfer && Boolean((c as { verified?: boolean }).verified)),
-      async () => ({ tile: await parseS3MB(buffer, { vertexAttributeDescript: desc }) })
+      async () => {
+        if (buffer.byteLength === 0 && canTransfer) throw new DetachedTransferFallbackError();
+        return { tile: await parseS3MB(buffer, { vertexAttributeDescript: desc }) };
+      }
     );
   }
 
@@ -218,7 +260,10 @@ export class TileSource {
     const canTransfer = this._freshBuffers.has(buffer);
     return this._withWorker(
       (c) => c.parseBlock(buffer, canTransfer && Boolean((c as { verified?: boolean }).verified)),
-      () => parseS3MBlockGroups(buffer)
+      () => {
+        if (buffer.byteLength === 0 && canTransfer) throw new DetachedTransferFallbackError();
+        return parseS3MBlockGroups(buffer);
+      }
     );
   }
 

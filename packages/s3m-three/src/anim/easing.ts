@@ -109,7 +109,7 @@ const CURVES = {
 
   easeInBounce: inBounce,
   easeOutBounce: outBounce,
-  easeInOutBounce: (t) => (t < 0.5 ? (1 - inBounce(1 - 2 * t)) / 2 : (1 + inBounce(2 * t - 1)) / 2),
+  easeInOutBounce: (t) => (t < 0.5 ? (1 - outBounce(1 - 2 * t)) / 2 : (1 + outBounce(2 * t - 1)) / 2),
 } satisfies Record<string, EasingFn>;
 
 /** 全部内置曲线名（顺序稳定，方便做下拉框 / 遍历自检） */
