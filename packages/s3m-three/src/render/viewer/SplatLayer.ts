@@ -218,6 +218,7 @@ export class SplatLayer {
               })
               .catch(() => {
                 this._inFlight.delete(pc);
+                if (this._disposed.has(pc)) return;
                 this._workerCached.delete(pc);
                 this._lastDirs.delete(pc);
                 this._workerDisabled = true;

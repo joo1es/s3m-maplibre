@@ -446,7 +446,7 @@ function buildAtlasRects(
       const lr = locals[si] ?? { x: sub.offsetX, y: sub.offsetY, w: sub.width, h: sub.height };
       const src = (tex as { origin?: { width: number; height: number } }).origin;
       const srcArea = src ? src.width * src.height : tex.width * tex.height;
-      const wideSprite = srcArea > 0 && (sub.width * sub.height) / srcArea >= 0.5;
+      const wideSprite = srcArea > 0 && (lr.w * lr.h) / srcArea >= 0.5;
       const fit = {
         x: (off.x + lr.x) / tex.width,
         y: (off.y + lr.y) / tex.height,
@@ -551,8 +551,18 @@ export async function parseTexblockSegments(
         rec.data = crn.data;
         rec.width = crn.width;
         rec.height = crn.height;
-        rec.compressType = crn.dxtFormat === 1 ? TextureCompress.DXT1_RGBA : 14; // 14 = DXT5（见 TextureFormat 实测注释）
-        rec.pixelFormat = crn.dxtFormat === 1 ? PixelFormat.DXT1 : PixelFormat.DXT5;
+        rec.compressType =
+          crn.dxtFormat === 1
+            ? TextureCompress.DXT1_RGBA
+            : crn.dxtFormat === 3
+              ? TextureCompress.DXT3
+              : 14; // 14 = DXT5（见 TextureFormat 实测注释）
+        rec.pixelFormat =
+          crn.dxtFormat === 1
+            ? PixelFormat.DXT1
+            : crn.dxtFormat === 3
+              ? PixelFormat.DXT3
+              : PixelFormat.DXT5;
       } catch {
         // 保留原记录，交给下游缺失统计
       }
@@ -968,8 +978,10 @@ export async function parseS3MBlockGroups(
     let pickInfo: unknown = null;
     let extensions: unknown;
     if ((fileOptions & 1) === 1) {
-      if (version >= 3) t.u32(); // IDInfoOption
-      pickInfo = parsePickInfoEntries(t.subReader(t.u32()), geoPackage, version);
+      const idOpt = version >= 3 ? t.u32() : fileOptions; // IDInfoOption
+      if ((idOpt & 1) === 1) {
+        pickInfo = parsePickInfoEntries(t.subReader(t.u32()), geoPackage, version);
+      }
     }
     if (version >= 3) {
       const ext = t.string();

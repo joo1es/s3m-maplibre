@@ -361,11 +361,18 @@ async function decodeTextureDataRaw(
   if (kind === 'crn') {
     try {
       const crn = await transcodeCRN(tex.data, { width: tex.width, height: tex.height });
-      const pf = crn.dxtFormat === 1 ? PixelFormat.DXT1 : PixelFormat.DXT5;
-      const fmt = crn.dxtFormat === 1 ? 'dxt1' : 'dxt5';
-      if (canCompress && compressible(crn.data, crn.width, crn.height, fmt)) {
-        // CRN→DXT 的转码免不了（wasm），但后续的 DXT→RGBA 解块省掉，块数据直传 GPU
-        return compressedResult(`crn->dxt${crn.dxtFormat}(c)`, crn.width, crn.height, fmt, crn.data);
+      const pf =
+        crn.dxtFormat === 1
+          ? PixelFormat.DXT1
+          : crn.dxtFormat === 3
+            ? PixelFormat.DXT3
+            : PixelFormat.DXT5;
+      if (crn.dxtFormat !== 3) {
+        const fmt = crn.dxtFormat === 1 ? 'dxt1' : 'dxt5';
+        if (canCompress && compressible(crn.data, crn.width, crn.height, fmt)) {
+          // CRN→DXT 的转码免不了（wasm），但后续的 DXT→RGBA 解块省掉，块数据直传 GPU
+          return compressedResult(`crn->dxt${crn.dxtFormat}(c)`, crn.width, crn.height, fmt, crn.data);
+        }
       }
       const decoded = decodeDXT({
         width: crn.width,

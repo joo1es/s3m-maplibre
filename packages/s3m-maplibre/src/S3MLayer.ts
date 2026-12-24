@@ -324,6 +324,7 @@ export class S3MLayer extends HostRenderer {
   constructor(options: S3MLayerOptions = {}) {
     super(options);
     this._userGeo = options.geo ?? null;
+    if (this._userGeo) this.viewer.geo = this._userGeo;
     // 用户显式给过 depthMode 就一直以他为准：宿主契约的自动修正只补默认值
     this._depthModeExplicit = (options as { depthMode?: unknown }).depthMode != null;
   }

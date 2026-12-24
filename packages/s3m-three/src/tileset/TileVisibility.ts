@@ -919,8 +919,10 @@ export class TileVisibility {
         if (!node.group.visible) node.group.visible = true;
         this._setNodeFade(node, -(1 + this._nextCrossFade.get(url)!));
         // incremental 模式下 4 个兄弟子瓦可能不同步到达：前 3 块已 1.0 实心、第 4 块刚 0→1 时，
-        // 父瓦仍需保留 fallbackPolygonOffset，避免父瓦与前 3 块实心子瓦 Z-fighting
+        // 父瓦仍需保留 fallbackPolygonOffset 与对应层级 renderOrder，避免父瓦与前 3 块实心子瓦 Z-fighting
         const depth = this._nodeDepths.get(url) ?? 0;
+        const targetOrder = baseOrder + depth;
+        if (node.group.renderOrder !== targetOrder) node.group.renderOrder = targetOrder;
         if (!this.host.fallbackNodes.has(url) || this._lastFallbackDepths.get(url) !== depth) {
           if (this.applyFallbackPolygonOffset(node, depth)) changed = true;
         }
@@ -942,7 +944,7 @@ export class TileVisibility {
     for (const u of this._nextCrossFade.keys()) this._crossFadeNodes.add(u);
     this._lastFallbackDepths.clear();
     for (const [u, d] of this._nodeDepths) {
-      if (this._nextFallback.has(u)) {
+      if (this._nextFallback.has(u) || this._nextCrossFade.has(u)) {
         this._lastFallbackDepths.set(u, d);
       }
     }

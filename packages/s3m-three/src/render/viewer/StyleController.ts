@@ -308,6 +308,9 @@ export class StyleController {
       return;
     }
     this.applyStyleUniforms();
+    if (key === 'colorA') {
+      this.applyPointCloudStyles();
+    }
     if (key === 'selectElevation' || key === 'selectColor' || key === 'selectOpacity') {
       this.host.sel.syncStyle();
     }
@@ -345,8 +348,8 @@ export class StyleController {
   applyStyleEffects(patch: Partial<S3MStyle>): void {
     this.applyStyleUniforms();
     if ('opacity' in patch || 'depthWrite' in patch) this.applyOpacity();
-    // 点云不走 StyleMaterial 的 uMode，模式切换要单独同步它的材质
-    if ('mode' in patch) this.applyPointCloudStyles();
+    // 点云不走 StyleMaterial 的 uMode，模式或 SOLID 主色变化要单独同步它的材质
+    if ('mode' in patch || 'colorA' in patch) this.applyPointCloudStyles();
     if ('shading' in patch) this.applyShading();
     // 临界角变了要重建 CPU 棱线（EdgesGeometry 的参数），开 / 关走 setEdges 整体刷新。
     // 必须先 _disposeEdges()：setEdges 只挑「还没有棱线」的网格来建，
@@ -593,8 +596,11 @@ export class StyleController {
       const old = raw as StyledMaterial | undefined;
       if (!old?.userData?.isStyled || !old.userData?.s3mOpts) continue;
       const opts = old.userData.s3mOpts as StyledMaterialOptions;
-      // 数据集有自己的样式时，重建必须继续绑它那份 uniform，否则覆盖项会在重建后丢回图层级
-      const dsUniforms = this.host.datasets.get(p.datasetId)?.uniforms;
+      // 数据集有自己的样式时，重建必须继续绑它那份 uniform，否则覆盖项会在重建后丢回图层级；
+      // 同理，若数据集显式指定了 materialQuality，必须保留数据集档位，避免同数据集新旧瓦片光照模型分裂。
+      const dsEntry = this.host.datasets.get(p.datasetId);
+      const dsUniforms = dsEntry?.uniforms;
+      const dsQuality = dsEntry?.options?.materialQuality;
       const batchUniforms =
         old.userData.uBatchTex && old.userData.uBatchTex2 && old.userData.uBatchTexWidth && old.userData.uBatchTexActive
           ? {
@@ -609,7 +615,7 @@ export class StyleController {
       const fresh = createStyledMaterial({
         ...opts,
         uniforms: dsUniforms ?? this.host.uniforms,
-        materialQuality: this.host.materialQuality(),
+        materialQuality: dsQuality ?? this.host.materialQuality(),
         colorPipeline: this.host.colorPipeline(),
         batchUniforms,
       });

@@ -783,6 +783,8 @@ export class S3MViewer {
     this._lights.dispose();
     this.outlineMaterial.dispose();
     this._edges.disposeGpuEdge();
+    this._edges.disposeEdgeGeometry();
+    this._commits.reset();
     this._motionBlur?.dispose();
     this._motionBlur = null;
     // presenter 的 RT 绑在旧上下文上，直接丢掉，下一次 render 按需重建

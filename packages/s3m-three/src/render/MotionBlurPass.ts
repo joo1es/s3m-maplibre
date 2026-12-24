@@ -311,8 +311,10 @@ export class MotionBlurPass {
     if (!rtScene) return;
 
     // ---- 1. 场景 → RT（线性空间，透明底） ----
+    const prevTarget = typeof renderer.getRenderTarget === 'function' ? renderer.getRenderTarget() : null;
     const prevClearColor = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
+    let completed = false;
     try {
       renderer.setRenderTarget(rtScene);
       renderer.setViewport(0, 0, w, h);
@@ -344,8 +346,10 @@ export class MotionBlurPass {
         this.quad.render(renderer, this.compositeMat, null, w, h);
         [this.rtPrevRead, this.rtPrevWrite] = [this.rtPrevWrite, this.rtPrevRead];
       }
+      completed = true;
     } finally {
-      // 清屏色是宿主的：这一帧之后还有别的图层要画，中途抛错也必须还原
+      // 清屏色与异常退出时的 renderTarget 是宿主的：中途抛错也必须还原
+      if (!completed) renderer.setRenderTarget(prevTarget);
       renderer.setClearColor(prevClearColor, prevClearAlpha);
     }
     this._prevMvp.copy(params.mvp);

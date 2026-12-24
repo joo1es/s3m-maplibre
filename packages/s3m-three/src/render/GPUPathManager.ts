@@ -59,9 +59,9 @@ export class GPUPathManager {
   private _dirty = false;
   private _linearFilter = true;
 
-  /** 默认空纹理，防止 WebGL 未绑定报错 */
+  /** 默认空纹理，防止 WebGL 未绑定报错（全 0 无需线性过滤，兼容无 OES_texture_float_linear 的上下文） */
   static readonly DUMMY_PATH_TEX: THREE.DataTexture = (() => {
-    const tex = createPathDataTexture(new Float32Array(SAMPLES_PER_PATH * 4), 1);
+    const tex = createPathDataTexture(new Float32Array(SAMPLES_PER_PATH * 4), 1, false);
     tex.needsUpdate = true;
     return tex;
   })();

@@ -49,6 +49,17 @@ export class CommitScheduler {
   private _frameCount = 0;
   private readonly _gateBound = new WeakSet<object>();
 
+  /** 卸载/重置场景时复位交互与编译调度态，避免重挂载后提交闸门或 isIdle 永久卡死 */
+  reset(): void {
+    this.interacting = false;
+    this.cameraMoving = false;
+    this.compilePending = false;
+    this._lastSeenMeshes = -1;
+    this._lastCompileAt = -Infinity;
+    this.lastMovingAt = 0;
+    this._lastFlushAt = 0;
+  }
+
   /** 绑定到各 `S3MTileset.setCommitGate` 的稳定闭包 */
   readonly commitGateFn = (): boolean =>
     this.calmWhileInteracting && (this.interacting || this.cameraMoving);

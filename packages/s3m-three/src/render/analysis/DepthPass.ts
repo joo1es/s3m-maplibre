@@ -33,7 +33,10 @@ export interface DepthCaptureContext {
 function attachProxy(scene: THREE.Scene, include?: readonly THREE.Object3D[]): () => void {
   if (!include?.length) return () => {};
   const added = include.filter((o) => o && !o.parent);
-  for (const o of added) scene.add(o);
+  for (const o of added) {
+    scene.add(o);
+    o.updateMatrixWorld(true);
+  }
   return () => {
     for (const o of added) scene.remove(o);
   };

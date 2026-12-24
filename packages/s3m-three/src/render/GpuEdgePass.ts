@@ -171,8 +171,10 @@ export class GpuEdgePass {
     const h = size.height;
     const rt = this.ensureTarget(w, h);
 
+    const prevTarget = typeof renderer.getRenderTarget === 'function' ? renderer.getRenderTarget() : null;
     const prevClear = renderer.getClearColor(new THREE.Color());
     const prevClearAlpha = renderer.getClearAlpha();
+    let completed = false;
     try {
       runWithAuxSceneMaterials(scene, this.normalMaterial, { mode: 'normal' }, () => {
         renderer.setRenderTarget(rt);
@@ -180,8 +182,10 @@ export class GpuEdgePass {
         renderer.clear(true, true, true);
         renderer.render(scene, camera);
       });
+      completed = true;
     } finally {
-      // 清屏色是「借来的」：中途抛错也必须还回去（overrideMaterial 与网格材质已由 runWithAuxSceneMaterials 还原）
+      // 清屏色与异常退出时的 renderTarget 是「借来的」：中途抛错也必须还回去
+      if (!completed) renderer.setRenderTarget(prevTarget);
       renderer.setClearColor(prevClear, prevClearAlpha);
     }
 

@@ -469,7 +469,7 @@ export class FeatureStyleManager {
       // 空 ramp 会让 sampleRamp 拿到空 stops；回到默认色带，不崩
       const ramp = options.ramp?.length ? options.ramp : DEFAULT_RAMP;
       const stops = ramp.map((c) => new THREE.Color(c));
-      const count = Math.max(2, options.stops ?? 5);
+      const count = Number.isFinite(options.stops) ? Math.max(2, Math.floor(options.stops!)) : 5;
 
       for (let i = 0; i < count; i++) {
         const t0 = i / count;
@@ -1032,7 +1032,11 @@ export class FeatureStyleManager {
       const mat = styledMaterialOf(mesh);
       if (!mat) continue;
       const record = this._meshBatchTextures.get(mesh);
-      if (!record || !record.data2 || !record.texture2) continue;
+      if (!record || !record.data2 || !record.texture2) {
+        // 交叉淡化期间新加载进来的网格尚未分配双纹理，提交时直接应用目标样式避免遗漏
+        this.applyOverridesToMesh(mesh);
+        continue;
+      }
 
       record.data.set(record.data2);
       record.texture.needsUpdate = true;
