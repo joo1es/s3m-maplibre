@@ -212,9 +212,9 @@ export class MeshBVH {
     maxT: number,
     side: THREE.Side = THREE.FrontSide
   ): BVHRayHit | null {
-    const invX = dx !== 0 ? 1 / dx : 1e30;
-    const invY = dy !== 0 ? 1 / dy : 1e30;
-    const invZ = dz !== 0 ? 1 / dz : 1e30;
+    const invX = 1 / dx;
+    const invY = 1 / dy;
+    const invZ = 1 / dz;
 
     const bounds = this.bounds;
     const meta = this.meta;
@@ -300,24 +300,39 @@ function slabHit(
   invX: number, invY: number, invZ: number,
   maxT: number
 ): number {
-  let tx1 = (bounds[off]! - ox) * invX;
-  let tx2 = (bounds[off + 3]! - ox) * invX;
-  let tmin = tx1 < tx2 ? tx1 : tx2;
-  let tmax = tx1 > tx2 ? tx1 : tx2;
+  let tmin = -Infinity;
+  let tmax = Infinity;
 
-  let ty1 = (bounds[off + 1]! - oy) * invY;
-  let ty2 = (bounds[off + 4]! - oy) * invY;
-  const tyMin = ty1 < ty2 ? ty1 : ty2;
-  const tyMax = ty1 > ty2 ? ty1 : ty2;
-  if (tyMin > tmin) tmin = tyMin;
-  if (tyMax < tmax) tmax = tyMax;
+  if (Number.isFinite(invX)) {
+    const tx1 = (bounds[off]! - ox) * invX;
+    const tx2 = (bounds[off + 3]! - ox) * invX;
+    tmin = tx1 < tx2 ? tx1 : tx2;
+    tmax = tx1 > tx2 ? tx1 : tx2;
+  } else if (ox < bounds[off]! || ox > bounds[off + 3]!) {
+    return Infinity;
+  }
 
-  let tz1 = (bounds[off + 2]! - oz) * invZ;
-  let tz2 = (bounds[off + 5]! - oz) * invZ;
-  const tzMin = tz1 < tz2 ? tz1 : tz2;
-  const tzMax = tz1 > tz2 ? tz1 : tz2;
-  if (tzMin > tmin) tmin = tzMin;
-  if (tzMax < tmax) tmax = tzMax;
+  if (Number.isFinite(invY)) {
+    const ty1 = (bounds[off + 1]! - oy) * invY;
+    const ty2 = (bounds[off + 4]! - oy) * invY;
+    const tyMin = ty1 < ty2 ? ty1 : ty2;
+    const tyMax = ty1 > ty2 ? ty1 : ty2;
+    if (tyMin > tmin) tmin = tyMin;
+    if (tyMax < tmax) tmax = tyMax;
+  } else if (oy < bounds[off + 1]! || oy > bounds[off + 4]!) {
+    return Infinity;
+  }
+
+  if (Number.isFinite(invZ)) {
+    const tz1 = (bounds[off + 2]! - oz) * invZ;
+    const tz2 = (bounds[off + 5]! - oz) * invZ;
+    const tzMin = tz1 < tz2 ? tz1 : tz2;
+    const tzMax = tz1 > tz2 ? tz1 : tz2;
+    if (tzMin > tmin) tmin = tzMin;
+    if (tzMax < tmax) tmax = tzMax;
+  } else if (oz < bounds[off + 2]! || oz > bounds[off + 5]!) {
+    return Infinity;
+  }
 
   if (tmax >= 0 && tmax >= tmin && tmin <= maxT) {
     return tmin > 0 ? tmin : 0;

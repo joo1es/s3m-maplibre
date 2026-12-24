@@ -281,7 +281,7 @@ function packTexturePackage(texturePackage: Record<string, S3MBlockTexture>): Pa
   const packKey =
     `${packed.width}x${packed.height}#${[...packed.offsets.keys()].sort().join(',')}` +
     (leafSigs.length ? `@${[...leafSigs].sort().join(',')}` : '');
-  const isCompressed = (packed.compressType ?? 0) !== 0;
+  const isCompressed = packed.compressed ?? ((packed.compressType ?? 0) !== 0);
   for (const [id, tex] of Object.entries(texturePackage)) {
     // `packAtlases` 只拼**有像素**的条目（`data == null` 的是外部图集，像素在独立的
     // `.texblock` 里，由 `_fillExternalAtlases` 补）。这些条目没参与拼图，绝不能跟着
