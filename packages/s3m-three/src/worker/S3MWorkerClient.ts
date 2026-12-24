@@ -294,25 +294,32 @@ export class S3MWorkerPool {
   /** 挑出当前在途任务最少的存活 Worker；现有全忙且未达上限时懒扩容一个新线程 */
   private _acquire(): S3MWorkerClient | null {
     if (this.dead) return null;
-    for (let i = this._workers.length - 1; i >= 0; i--) {
-      if (this._workers[i]!.dead) this._workers.splice(i, 1);
+    for (let i = 0; i < this._workers.length; i++) {
+      if (this._workers[i]?.dead) this._workers[i] = null as unknown as S3MWorkerClient;
     }
 
     let best: S3MWorkerClient | null = null;
-    for (const w of this._workers) {
+    let emptySlot = -1;
+    for (let i = 0; i < this._workers.length; i++) {
+      const w = this._workers[i];
+      if (!w) {
+        if (emptySlot < 0) emptySlot = i;
+        continue;
+      }
       if (!best || w.pendingCount < best.pendingCount) {
         best = w;
         if (best.pendingCount === 0) return best;
       }
     }
 
-    if (this._workers.length < this._maxWorkers) {
+    if (emptySlot >= 0 || this._workers.length < this._maxWorkers) {
       const created = this._factory();
       if (created && !created.dead) {
-        this._workers.push(created);
+        if (emptySlot >= 0) this._workers[emptySlot] = created;
+        else this._workers.push(created);
         return created;
       }
-      if (this._workers.length === 0) {
+      if (!best) {
         this.dead = true;
         return null;
       }
@@ -322,24 +329,28 @@ export class S3MWorkerPool {
   }
 
   get verified(): boolean {
-    return this._workers.some((w) => !w.dead && w.verified);
+    return this._workers.some((w) => !!w && !w.dead && w.verified);
   }
 
   get pendingCount(): number {
     let sum = 0;
-    for (const w of this._workers) if (!w.dead) sum += w.pendingCount;
+    for (const w of this._workers) if (w && !w.dead) sum += w.pendingCount;
     return sum;
   }
 
   private async _dispatch<T>(fn: (w: S3MWorkerClient) => Promise<T>): Promise<T> {
     const worker = this._acquire();
     if (!worker) throw new WorkerDeadError('s3m 解析 Worker 池不可用，退回主线程解析');
+    const wasVerified = worker.verified;
     try {
       return await fn(worker);
     } catch (e) {
       if (e instanceof WorkerDeadError) {
-        const alive = this._workers.some((w) => !w.dead);
-        if (!alive && this._workers.length >= this._maxWorkers) this.dead = true;
+        // 未曾成功往返过的 Worker 脚本加载/初始化失败（404 / CSP / 语法错），直接熔断退回主线程，避免无限重建循环
+        const alive = this._workers.some((w) => !!w && !w.dead);
+        if (!alive && (!wasVerified || this._workers.length >= this._maxWorkers)) {
+          this.dead = true;
+        }
       }
       throw e;
     }
@@ -384,25 +395,29 @@ export class S3MWorkerPool {
    */
   acquirePinned(slot: number): S3MWorkerClient | null {
     if (this.dead) return null;
-    for (let i = this._workers.length - 1; i >= 0; i--) {
-      if (this._workers[i]!.dead) this._workers.splice(i, 1);
-    }
     const targetIdx = Math.abs(slot) % this._maxWorkers;
-    while (this._workers.length <= targetIdx && this._workers.length < this._maxWorkers) {
-      const created = this._factory();
-      if (!created || created.dead) break;
-      this._workers.push(created);
+    // 定长槽位就地替换，绝不 splice，保证其他已绑定 3DGS meshId 的槽位下标不偏移
+    while (this._workers.length <= targetIdx) {
+      this._workers.push(null as unknown as S3MWorkerClient);
     }
-    if (this._workers.length === 0) {
-      this.dead = true;
-      return null;
+    const existing = this._workers[targetIdx];
+    if (existing && !existing.dead) return existing;
+    const created = this._factory();
+    if (created && !created.dead) {
+      this._workers[targetIdx] = created;
+      return created;
     }
-    return this._workers[Math.abs(slot) % this._workers.length] ?? null;
+    this._workers[targetIdx] = null as unknown as S3MWorkerClient;
+    for (const w of this._workers) {
+      if (w && !w.dead) return w;
+    }
+    this.dead = true;
+    return null;
   }
 
   dispose(): void {
     this.dead = true;
-    for (const w of this._workers) w.dispose();
+    for (const w of this._workers) w?.dispose();
     this._workers.length = 0;
   }
 }

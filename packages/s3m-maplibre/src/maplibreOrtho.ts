@@ -159,8 +159,8 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
   const pixelView = n.clone().multiply(new Matrix4().makeScale(1, 1, ppm));
   const pixelMatrix = new Matrix4().fromArray(clipToPixels as number[]).multiply(pixelView);
 
-  // 像素矩阵之后还要沿相机 z 抬高 elevation，得到真正喂给渲染的 viewProj
-  const viewProj = n.clone().multiply(new Matrix4().makeTranslation(0, 0, -elevation));
+  // 像素矩阵之后还要沿相机 z 抬高 elevation，得到真正喂给渲染的 viewProj（必须保留 pixelView 的 ppm 垂直米制缩放）
+  const viewProj = pixelView.clone().multiply(new Matrix4().makeTranslation(0, 0, -elevation));
   const pixelMatrix3D = new Matrix4().fromArray(clipToPixels as number[]).multiply(viewProj);
 
   // 对齐版：抵消半像素偏移，避免符号层抖动

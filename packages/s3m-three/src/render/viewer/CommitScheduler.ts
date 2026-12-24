@@ -136,7 +136,7 @@ export class CommitScheduler {
   /** 每帧放闸：停稳 80ms 且上一帧自身耗时 <= 16ms 时放行 1 块暂缓瓦片 */
   flushHeldCommits(): void {
     const now = performance.now();
-    if (this.cameraMoving) {
+    if (this.cameraMoving || (this.calmWhileInteracting && this.interacting)) {
       this.lastMovingAt = now;
       return;
     }

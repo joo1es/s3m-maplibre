@@ -213,6 +213,10 @@ function openDB(dbName: string): Promise<IDBDatabase | null> {
           db.close();
           dbCache.delete(dbName);
         };
+        // 浏览器因站点清理/磁盘回收/移动端后台挂起异常关闭连接时触发 onclose，必须清缓存以支持自愈重连
+        db.onclose = () => {
+          dbCache.delete(dbName);
+        };
         resolve(db);
       };
       req.onerror = () => {

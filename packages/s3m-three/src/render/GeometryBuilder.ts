@@ -667,7 +667,8 @@ export async function buildTileObjects(
       diffuseAlpha: diffuse.a ?? 1,
       transparentSorting: m?.transparentsorting === true,
       vertexAlphaMin,
-      isWaterWithoutMap: isWater && !map,
+      // 配置里 alpha >= 0.999 时水面就是不透明的：直接传 false，防止进 TileRegistry 后被 restoreBaseBlendState 踩回透明
+      isWaterWithoutMap: isWater && !map && waterOpacity < 0.999,
     });
 
     // S3M 的 shininess 是旧式 0~128 高光指数，粗略映射到粗糙度

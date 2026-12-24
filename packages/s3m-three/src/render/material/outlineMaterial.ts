@@ -15,6 +15,7 @@ import {
 } from './sharedUniforms.js';
 
 const OUTLINE_VERT = /* glsl */ `
+  #include <clipping_planes_pars_vertex>
   attribute float aBatchId;
   ${glslSelectionUniforms('uElevation')}
   uniform float uWidth;
@@ -39,15 +40,19 @@ const OUTLINE_VERT = /* glsl */ `
     p += normal * uWidth * vSel;
     p = s3mRot * ( p - s3mPivot ) + s3mPivot + s3mCustomOffset;
     p.z += vSel * uElevation;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4( p, 1.0 );
+    vec4 mvPosition = modelViewMatrix * vec4( p, 1.0 );
+    #include <clipping_planes_vertex>
+    gl_Position = projectionMatrix * mvPosition;
   }
 `;
 
 const OUTLINE_FRAG = /* glsl */ `
+  #include <clipping_planes_pars_fragment>
   uniform vec3 uColor;
   uniform float uOpacity;
   varying float vSel;
   void main() {
+    #include <clipping_planes_fragment>
     if ( vSel < 0.5 ) discard;
     if ( uOpacity <= 0.003 ) discard;
     gl_FragColor = vec4( uColor, uOpacity );
@@ -126,6 +131,7 @@ export function createOutlineMaterial(
     },
     vertexShader: OUTLINE_VERT,
     fragmentShader: OUTLINE_FRAG,
+    clipping: true,
     side: THREE.BackSide,
     depthWrite: false,
     transparent,

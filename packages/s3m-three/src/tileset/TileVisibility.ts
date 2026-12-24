@@ -509,8 +509,6 @@ export class TileVisibility {
       }
       this.host.fallbackNodes.clear();
       for (const u of this._nextCrossFade.keys()) this.host.fallbackNodes.add(u);
-      this._crossFadeNodes.clear();
-      for (const u of this._nextCrossFade.keys()) this._crossFadeNodes.add(u);
     }
 
     // 防御：若有任何未被 root 树访问到的游离瓦片，全部隐藏
@@ -532,6 +530,10 @@ export class TileVisibility {
         this.host.primaryNodes.delete(url);
       }
     }
+
+    // 游离节点还原完毕后再同步本帧的 _crossFadeNodes，避免游离的退场父瓦漏还原负值 uTileFade
+    this._crossFadeNodes.clear();
+    for (const u of this._nextCrossFade.keys()) this._crossFadeNodes.add(u);
 
     // 显示职责已经分配完毕，现在才裁预算（make-before-break）：
     // 此时「谁在负责显示这块地」是确定的，只踢没人依赖的那块，不会开出洞来
@@ -940,8 +942,6 @@ export class TileVisibility {
     for (const u of this._nextFallback) this.host.fallbackNodes.add(u);
     // 退场中的父瓦同样纳入 fallbackNodes 保护，防止预算淘汰在过渡中途把它踢出洞
     for (const u of this._nextCrossFade.keys()) this.host.fallbackNodes.add(u);
-    this._crossFadeNodes.clear();
-    for (const u of this._nextCrossFade.keys()) this._crossFadeNodes.add(u);
     this._lastFallbackDepths.clear();
     for (const [u, d] of this._nodeDepths) {
       if (this._nextFallback.has(u) || this._nextCrossFade.has(u)) {

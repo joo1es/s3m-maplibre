@@ -142,7 +142,9 @@ export function resolveCameraEnu(p: ResolveCameraEnuInput): [number, number, num
   // 的差值算出来是 0.99（≈ 4 万公里），而真实距离只有 20 公里 —— camEnu 一错，
   // 整片瓦片被判成「远到该回收」，镜头一转过来全是粗模。
   let dxWorld = mx - p.anchor.x;
-  if (Math.abs(dxWorld) > 0.5) dxWorld -= Math.round(dxWorld);
+  if ((!p.worldFromLngLat || Math.abs(p.sEast) < 1e-4) && Math.abs(dxWorld) > 0.5) {
+    dxWorld -= Math.round(dxWorld);
+  }
 
   // 中心点高程：旧实现写死 0，高海拔锚点（山城、矿区）上相机的垂直位置整个偏掉，
   // 斜视时 LOD 距离误差可达几百米。`transform.elevation` 是**海拔**，

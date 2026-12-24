@@ -647,6 +647,25 @@ export class StyleController {
         const u = fresh.userData.uFlatShading as { value: number } | undefined;
         if (u) u.value = dsShading !== 'smooth' ? 1 : 0;
       }
+      // 搬运水体标记与深度偏移（数据集 polygonOffset / incremental LOD fallback 偏移），避免重建后丢失或父子 Z-fighting
+      if ((old.userData as { s3mWater?: boolean }).s3mWater) {
+        (fresh.userData as { s3mWater?: boolean }).s3mWater = true;
+      }
+      if (old.polygonOffset) {
+        fresh.polygonOffset = true;
+        fresh.polygonOffsetFactor = old.polygonOffsetFactor;
+        fresh.polygonOffsetUnits = old.polygonOffsetUnits;
+      }
+      if ((old.userData as { _basePolygonOffset?: unknown })._basePolygonOffset !== undefined) {
+        (fresh.userData as { _basePolygonOffset?: unknown })._basePolygonOffset = (
+          old.userData as { _basePolygonOffset?: unknown }
+        )._basePolygonOffset;
+      }
+      if ((old.userData as { _fallbackOffsetKey?: unknown })._fallbackOffsetKey !== undefined) {
+        (fresh.userData as { _fallbackOffsetKey?: unknown })._fallbackOffsetKey = (
+          old.userData as { _fallbackOffsetKey?: unknown }
+        )._fallbackOffsetKey;
+      }
       // 移交克隆纹理所有权：避免 old.dispose() 触发监听器把 fresh.map 正在引用的克隆纹理销毁
       const ownedClones = (old.userData as { s3mOwnedTextures?: THREE.Texture[] }).s3mOwnedTextures;
       if (ownedClones?.length) {

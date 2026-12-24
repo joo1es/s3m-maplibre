@@ -728,10 +728,13 @@ function dropCoincidentTrianglesFallback(
   positions: ArrayLike<number>,
   batchIds: ArrayLike<number> | null,
   inv: number,
-  triCount: number
+  triCount: number,
+  stride = 3
 ): { index: Uint16Array | Uint32Array; dropped: number } {
-  const keyOf = (v: number): string =>
-    `${Math.round(positions[v * 3] * inv)},${Math.round(positions[v * 3 + 1] * inv)},${Math.round(positions[v * 3 + 2] * inv)}`;
+  const keyOf = (v: number): string => {
+    const o = v * stride;
+    return `${Math.round(positions[o] * inv)},${Math.round(positions[o + 1] * inv)},${Math.round(positions[o + 2] * inv)}`;
+  };
   const seen = new Set<string>();
   const out = new (index instanceof Uint32Array ? Uint32Array : Uint16Array)(index.length);
   let w = 0;
@@ -771,7 +774,8 @@ export function dropCoincidentTriangles(
   index: Uint16Array | Uint32Array,
   positions: ArrayLike<number>,
   batchIds: ArrayLike<number> | null,
-  quantum = 1e-3
+  quantum = 1e-3,
+  stride = 3
 ): { index: Uint16Array | Uint32Array; dropped: number } {
   const triCount = Math.floor(index.length / 3);
   if (triCount === 0) return { index, dropped: 0 };
@@ -779,11 +783,12 @@ export function dropCoincidentTriangles(
   // 「同一个面」全删。宁可原样返回，也不要静默把几何删空。
   if (!(quantum > 0) || !Number.isFinite(quantum)) return { index, dropped: 0 };
 
+  const step = stride >= 3 ? Math.floor(stride) : 3;
   const inv = 1 / quantum;
-  const vertCount = Math.floor(positions.length / 3);
+  const vertCount = Math.floor(positions.length / step);
   // 编码 `(keptIdx << 2) | rot` 需要 keptIdx < 2^29，且所有量化坐标需落在 int32 范围内
   if (triCount > 0x1fffffff || vertCount === 0) {
-    return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount);
+    return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount, step);
   }
 
   const qLen = vertCount * 3;
@@ -792,12 +797,32 @@ export function dropCoincidentTriangles(
   }
   const qPos = _dedupQPos;
   const INT32_SAFE = 2147483640;
-  for (let i = 0; i < qLen; i++) {
-    const q = Math.round(positions[i] * inv);
-    if (!(q >= -INT32_SAFE && q <= INT32_SAFE)) {
-      return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount);
+  if (step === 3) {
+    for (let i = 0; i < qLen; i++) {
+      const q = Math.round(positions[i] * inv);
+      if (!(q >= -INT32_SAFE && q <= INT32_SAFE)) {
+        return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount, step);
+      }
+      qPos[i] = q;
     }
-    qPos[i] = q;
+  } else {
+    for (let v = 0; v < vertCount; v++) {
+      const src = v * step;
+      const dst = v * 3;
+      const qx = Math.round(positions[src] * inv);
+      const qy = Math.round(positions[src + 1] * inv);
+      const qz = Math.round(positions[src + 2] * inv);
+      if (
+        !(qx >= -INT32_SAFE && qx <= INT32_SAFE) ||
+        !(qy >= -INT32_SAFE && qy <= INT32_SAFE) ||
+        !(qz >= -INT32_SAFE && qz <= INT32_SAFE)
+      ) {
+        return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount, step);
+      }
+      qPos[dst] = qx;
+      qPos[dst + 1] = qy;
+      qPos[dst + 2] = qz;
+    }
   }
 
   // 开放寻址哈希表：容量取 >= triCount * 2 的 2 的幂，负载因子 <= 0.5
@@ -823,7 +848,7 @@ export function dropCoincidentTriangles(
     const b = index[base + 1];
     const c = index[base + 2];
     if (a >= vertCount || b >= vertCount || c >= vertCount) {
-      return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount);
+      return dropCoincidentTrianglesFallback(index, positions, batchIds, inv, triCount, step);
     }
     const ao = a * 3, bo = b * 3, co = c * 3;
     const ax = qPos[ao], ay = qPos[ao + 1], az = qPos[ao + 2];
@@ -1019,7 +1044,8 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
       const positions = p.attributes.position?.array;
       if (!positions) continue;
       const batchIds = p.attributes.aBatchId?.array ?? null;
-      const { index, dropped } = dropCoincidentTriangles(p.index, positions, batchIds);
+      const posStride = p.attributes.position.components ?? 3;
+      const { index, dropped } = dropCoincidentTriangles(p.index, positions, batchIds, 1e-3, posStride);
       if (dropped > 0) {
         p.index = index;
         p.indexCount = index.length;

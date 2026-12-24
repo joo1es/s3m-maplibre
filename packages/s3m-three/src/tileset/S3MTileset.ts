@@ -1168,10 +1168,43 @@ export class S3MTileset {
   /** 把之前彻底失败的瓦片全部放回队列（网络恢复后手动调一次） */
   retryFailed(): number {
     const count = this.failed.size;
+    const recovered = [...this.failed];
     this.failed.clear();
     this._retryCount.clear();
     this._retryAt.clear();
     this._lastStatus.clear();
+
+    if (recovered.length > 0) {
+      const recoveredSet = new Set(recovered);
+      // 1) 恢复已失败的根瓦片：回收到 _rootCandidates（或无包围盒者直接重新入队）
+      for (const u of recovered) {
+        if (!this._rootUrlSet.has(u) || this.nodes.has(u)) continue;
+        const vol = this._lazyRoots ? this._rootVolumeMap.get(u) : undefined;
+        if (vol) {
+          if (!this._rootCandidates.some((c) => c.url === u)) {
+            this._rootCandidates.push({
+              url: vol.url,
+              center: { ...vol.center },
+              radius: vol.radius,
+              rangeValue: vol.rangeValue,
+            });
+          }
+        } else {
+          this._enqueue(u);
+        }
+      }
+      // 2) 恢复曾被从父节点 childUrls 中摘除的失败子瓦片
+      for (const node of this.nodes.values()) {
+        if (!node.declaredChildUrls?.length) continue;
+        const missing = node.declaredChildUrls.filter(
+          (u) => recoveredSet.has(u) && !(node.childUrls ?? []).includes(u)
+        );
+        if (missing.length > 0) {
+          node.childUrls = [...(node.childUrls ?? []), ...missing];
+          if (!node.childUrl) node.childUrl = node.childUrls[0] ?? null;
+        }
+      }
+    }
     return count;
   }
 
@@ -1408,8 +1441,11 @@ export class S3MTileset {
       // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
       // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
       await this._slicer.breathe();
-      // 销毁或被远端回收主动中止后必须停手
-      if (this._disposed || tileCtrl.signal.aborted) return;
+      if (this._disposed) return;
+      if (tileCtrl.signal.aborted) {
+        if (timedOut) throw new Error(`加载瓦片超时 (${this._tileTimeoutMs}ms): ${url}`);
+        return;
+      }
 
       // 取源与解析全在 tileset/TileSource.ts：`#N` 组引用、块缓存、Worker 降级都在那里；
       // Root 根瓦片以最高权重 tier=2 缓存，确保超限淘汰时优先保住首屏粗模轮廓。
@@ -1423,14 +1459,20 @@ export class S3MTileset {
         cacheTier,
         authCtx
       );
-      if (this._disposed || tileCtrl.signal.aborted) return;
+      // 取源已完成，立即清掉网络超时定时器，避免后续大瓦片图集拼装/构建误触发网络超时
+      clearTimeout(loadTimeout);
+      if (this._disposed) return;
+      if (tileCtrl.signal.aborted) {
+        if (timedOut) throw new Error(`加载瓦片超时 (${this._tileTimeoutMs}ms): ${url}`);
+        return;
+      }
       if (isBlock) {
         // 子瓦片的图集像素在独立 .texblock 里，必须先补齐，否则整块无贴图。
         // `atlasLod: false` 关掉的就是这一步（会省掉一串 .texblock 请求，代价是贴图停留在
         // 块内嵌的低清版本）；旧实现里这个选项只赋了值、从来没人读，等于永远开着。
         if (this.atlasLod) {
           await this._fillExternalAtlases(tile, baseUrl);
-          if (this._disposed) return;
+          if (this._disposed || tileCtrl.signal.aborted) return;
         } else {
           // 从 _groupCache 重载时上一轮 build 后已 unpackBlockTextures 清空 tile.textures，需重建
           const blockTile = tile as S3MBlockTile;
@@ -1441,7 +1483,7 @@ export class S3MTileset {
         }
         // 块图集解码 + 拼装是主线程最大的单笔开销（实测整场 2.7s），让一次再继续
         await this._slicer.breathe();
-        if (this._disposed) return;
+        if (this._disposed || tileCtrl.signal.aborted) return;
       }
 
       // 解析成功但能力不完整的（目前只有 3DGS），在花力气建几何之前先决定处置
@@ -1462,11 +1504,11 @@ export class S3MTileset {
           tileAnchor: this.anchor,
           tileCenter: lod?.boundingSphere?.center,
         });
-        if (this._disposed) return;
+        if (this._disposed || tileCtrl.signal.aborted) return;
       }
       // build 里要做几何包装、建纹理，进去之前先让一次
       await this._slicer.breathe();
-      if (this._disposed) return;
+      if (this._disposed || tileCtrl.signal.aborted) return;
       const build = await this._source.builder();
       const buildRes = await build(tile, {
         textureCache: this.textureCache,
@@ -1491,12 +1533,14 @@ export class S3MTileset {
         for (const t of builtTextures) this._budget.unpinTexture(t);
       };
       const { group, stats } = buildRes;
-      if (this._disposed) {
+      if (this._disposed || tileCtrl.signal.aborted) {
         releasePins();
-        // 销毁之后建出来的东西没人接手：自己释放掉，别留成显存垃圾
+        // 销毁或已被主动中止之后建出来的东西没人接手：自己释放掉，别留成显存垃圾
         disposeSubtree(group);
-        for (const tex of this.textureCache.values()) tex.dispose?.();
-        this.textureCache.clear();
+        if (this._disposed) {
+          for (const tex of this.textureCache.values()) tex.dispose?.();
+          this.textureCache.clear();
+        }
         return;
       }
       const texKeys = (buildRes as any).textureKeys ?? (group.userData?.textureKeys as string[] | undefined) ?? Object.keys(tile.textures ?? {});

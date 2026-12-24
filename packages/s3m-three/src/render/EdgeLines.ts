@@ -98,6 +98,7 @@ export interface ThickLineShaderExtras {
 }
 
 const VERT = /* glsl */ `
+  #include <clipping_planes_pars_vertex>
   attribute vec3 aOther;
   attribute float aSide;
   attribute float aBatchId;
@@ -130,7 +131,9 @@ const VERT = /* glsl */ `
 
     // 选中单体平移/拔高：与着色器里 transformed += uTranslation 保持同一口径（物体空间）
     vec3 offset = uTranslation + vec3( 0.0, 0.0, uElevation );
-    vec4 clipA = projectionMatrix * modelViewMatrix * vec4( s3mA + offset, 1.0 );
+    vec4 mvPosition = modelViewMatrix * vec4( s3mA + offset, 1.0 );
+    #include <clipping_planes_vertex>
+    vec4 clipA = projectionMatrix * mvPosition;
     vec4 clipB = projectionMatrix * modelViewMatrix * vec4( s3mB + offset, 1.0 );
 
     if ( clipA.w <= 0.0 || clipB.w <= 0.0 ) {
@@ -158,10 +161,12 @@ const VERT = /* glsl */ `
 `;
 
 const FRAG = /* glsl */ `
+  #include <clipping_planes_pars_fragment>
   uniform vec3 uColor;
   uniform float uOpacity;
 
   void main() {
+    #include <clipping_planes_fragment>
     if ( uOpacity <= 0.003 ) discard;
     gl_FragColor = vec4( uColor, uOpacity );
   }
@@ -209,6 +214,7 @@ export function createThickLineMaterial(
     },
     vertexShader: patchVertex(VERT, extras),
     fragmentShader: patchFragment(extras?.fragmentShader ?? FRAG, extras),
+    clipping: true,
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
