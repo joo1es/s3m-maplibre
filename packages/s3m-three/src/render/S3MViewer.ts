@@ -203,7 +203,10 @@ export function normalizeDepthMode(mode?: unknown): DepthMode {
 const FEATURE_PROPS = ['translation', 'elevation', 'opacity', 'color', 'rotation'] as const;
 type FeatureProp = (typeof FEATURE_PROPS)[number];
 
-/** 单体沿折线运动的参数 */
+/**
+ * 宿主无关的 SuperMap S3M Three.js 渲染内核。
+ * 负责瓦片树调度、几何/纹理构建、着色器样式、GPU 单体拾取、空间分析、动画与覆盖物管理。
+ */
 export class S3MViewer {
   readonly options: S3MViewerOptions;
   readonly pickable: boolean;

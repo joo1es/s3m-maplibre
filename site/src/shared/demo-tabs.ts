@@ -90,6 +90,21 @@ const CSS = `
  */
 export function mountDemoTabs(current: DemoPageId): void {
   if (typeof document === 'undefined') return;
+  // 嵌入文档站「演示中心」时隐藏独立顶栏，并把各页左侧面板上移对齐，避免双层导航打架
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('inDocs') === '1') {
+    document.documentElement.classList.add('s3m-in-docs');
+    if (!document.getElementById('demo-indocs-style')) {
+      const style = document.createElement('style');
+      style.id = 'demo-indocs-style';
+      style.textContent = `
+        html.s3m-in-docs .demo-tabs { display: none !important; }
+        html.s3m-in-docs #panel,
+        html.s3m-in-docs .panel { top: 14px !important; max-height: calc(100% - 28px) !important; }
+      `;
+      document.head.appendChild(style);
+    }
+    return;
+  }
   if (document.querySelector('.demo-tabs')) return;
 
   if (!document.getElementById('demo-tabs-style')) {

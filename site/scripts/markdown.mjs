@@ -13,6 +13,7 @@ import { readFile } from 'node:fs/promises';
 import MarkdownIt from 'markdown-it';
 import { createHighlighter } from 'shiki';
 import { buildChangelogPage } from './changelog.mjs';
+import { extractApiReference } from './extract-api.mjs';
 
 export const SHIKI_THEMES = { light: 'github-light', dark: 'github-dark' };
 
@@ -158,7 +159,16 @@ export const PAGES = [
     md: 'site/docs/guide-demos.md',
     title: '交互演示与调试参数',
     pageTitle: '交互演示与调试参数',
-    description: '四个在线交互演示的导览说明，以及常用 URL 调试参数（底图、预算、正交、棱线）速查。',
+    description: '四个在线交互演示的导览说明，以及常用 URL 调试参数（底图、预算、正交、棱线、压缩与拾取缓存）速查。',
+  },
+  {
+    entry: 'guide-troubleshooting.html',
+    layout: 'doc',
+    section: '实战演示',
+    md: 'site/docs/guide-troubleshooting.md',
+    title: '常见问题与排错指南',
+    pageTitle: '常见问题与排错',
+    description: '按症状速查：模型不显示 / 406、悬空与偏移、贴近裁切、移动端闪退、底图遮挡、拾取偏位与 401 续期。',
   },
   // ── API 参考（直接复用包内权威 API.md，单一真相源） ──
   {
@@ -180,6 +190,17 @@ export const PAGES = [
     title: 's3m-three API 参考',
     pageTitle: 's3m-three 内核 API',
     description: '宿主无关的 S3MViewer、parseS3MB、S3MTileset、空间分析、动画调度器与性能调优完整 API 参考。',
+  },
+  {
+    entry: 'api-reference.html',
+    layout: 'doc',
+    kind: 'api-ref',
+    section: 'API 参考',
+    md: null,
+    badge: 'TS',
+    title: '源码符号与类型参考',
+    pageTitle: '源码符号参考',
+    description: '由 TypeScript 源码与 JSDoc 自动提取的双包完整导出清单、方法签名、接口字段与源码行号。',
   },
   // ── 更新日志（构建期从 Git Tag + Commit 自动生成） ──
   {
@@ -382,8 +403,62 @@ function stripHtmlToText(html) {
     .trim();
 }
 
+/** 修复 CommonMark 在中文字符紧贴全角标点时左右边界加粗（`字**「……」**` / `**……）**字`）解析失效的问题 */
+function fixCjkBold(source) {
+  return source
+    .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
+    .map((chunk, i) => {
+      if (i % 2 === 1) return chunk;
+      return chunk
+        .replace(
+          /(?<=[\u4e00-\u9fa5A-Za-z0-9])\*\*([（【「『“‘][^*\n]+?)\*\*/g,
+          '<strong>$1</strong>',
+        )
+        .replace(
+          /\*\*([^*\n]+?[）】」』”’、。！？；：])\*\*(?=[\u4e00-\u9fa5A-Za-z0-9])/g,
+          '<strong>$1</strong>',
+        );
+    })
+    .join('');
+}
+
+/** 从章节 HTML 中提取配置项名、API 方法名与行内代码标识符，供全站搜索精准命中 */
+function extractSectionKeywords(sectionHtml) {
+  const found = new Set();
+  const addToken = (raw) => {
+    const t = raw.trim();
+    if (!t || t.length < 3 || t.length > 44) return;
+    if (/^(true|false|null|undefined|string|number|boolean|void|const|let|var|new|async|await|import|from|return|export|interface|type|default|function|class|console|window|document|http|https)$/.test(t)) return;
+    found.add(t);
+  };
+
+  // 1. 行内 <code> 里的标识符（涵盖所有 API 选项表第一列与正文提及的方法名）
+  for (const m of sectionHtml.matchAll(/<code(?:\s[^>]*)?>([^<]{2,64})<\/code>/g)) {
+    const raw = m[1]
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    for (const id of raw.matchAll(/\b[A-Za-z_][A-Za-z0-9_]{2,39}\b/g)) {
+      addToken(id[0]);
+    }
+  }
+
+  // 2. <pre> 代码块中的方法签名（如 setPickCacheSize(...) / layer.flyToFeature(...) / STYLE.HEIGHT）
+  for (const pre of sectionHtml.matchAll(/<pre[\s\S]*?<\/pre>/g)) {
+    const plain = pre[0].replace(/<[^>]+>/g, '');
+    for (const m of plain.matchAll(/(?:^|\n|\.)\s*([a-zA-Z_][a-zA-Z0-9_]{2,35})\s*\(/gm)) {
+      addToken(m[1]);
+    }
+    for (const m of plain.matchAll(/\b(STYLE\.[A-Z_]+|SELECT_MODE\.[A-Z_]+|S3M[A-Za-z0-9_]+)\b/g)) {
+      addToken(m[1]);
+    }
+  }
+
+  return [...found].slice(0, 48);
+}
+
 const HERO_SAMPLE_CODE = `import maplibregl from 'maplibre-gl';
-import { S3MLayer } from 's3m-maplibre';
+import { S3MLayer, STYLE } from 's3m-maplibre';
 
 const SERVICE =
   'https://www.supermapol.com/realspace/services/3D-CBD-2';
@@ -397,7 +472,10 @@ const map = new maplibregl.Map({
 });
 
 map.on('load', async () => {
-  const layer = new S3MLayer({ id: 'cbd', shading: 'lit' });
+  const layer = new S3MLayer({
+    id: 'cbd',
+    style: { mode: STYLE.TEXTURE, shading: 'flat' },
+  });
   map.addLayer(layer);
 
   await layer.addDataset({
@@ -488,7 +566,7 @@ export async function createRenderer() {
   function render(source) {
     headings = [];
     seen = new Map();
-    const withGroups = preprocessCodeGroups(source, renderFence);
+    const withGroups = preprocessCodeGroups(fixCjkBold(source), renderFence);
     let html = md.render(withGroups);
     html = upgradeCallouts(html);
     html = upgradeInlineMath(html);
@@ -520,6 +598,27 @@ export async function buildSearchIndex(renderer, rootDir) {
       const cl = await getChangelogCached(renderer, rootDir);
       html = cl.html;
       toc = cl.toc;
+    } else if (page.kind === 'api-ref') {
+      const ref = getApiRefCached(renderer, rootDir);
+      entries.push({
+        pageTitle: page.pageTitle,
+        section: page.section,
+        heading: page.title,
+        href: `./${page.entry}`,
+        snippet: page.description,
+      });
+      for (const sym of ref.symbols) {
+        const kws = [sym.name, ...(sym.members ?? []).slice(0, 60).map((m) => m.name)];
+        entries.push({
+          pageTitle: page.pageTitle,
+          section: page.section,
+          heading: `${sym.name}（${sym.pkg}）`,
+          href: `./${page.entry}#${sym.id}`,
+          snippet: sym.doc || sym.signature || `${sym.pkg} 导出 ${sym.kind}`,
+          keywords: kws,
+        });
+      }
+      continue;
     } else if (page.md) {
       const source = await readFile(path.resolve(rootDir, page.md), 'utf8');
       const rendered = renderer.render(source);
@@ -537,24 +636,30 @@ export async function buildSearchIndex(renderer, rootDir) {
       snippet: page.description,
     });
 
-    // 按 h2/h3 id 切出每节摘要
+    // 按 h2/h3 id 切出每节摘要与 API 关键词
     const parts = html.split(/(?=<h[23]\s+id="[^"]+")/);
     const snippetById = new Map();
+    const keywordsById = new Map();
     for (const part of parts) {
       const m = part.match(/^<h[23]\s+id="([^"]+)"[^>]*>[\s\S]*?<\/h[23]>([\s\S]*)$/);
       if (m) {
-        const text = stripHtmlToText(m[2]).slice(0, 140);
+        const body = m[2];
+        const text = stripHtmlToText(body).slice(0, 180);
         snippetById.set(m[1], text);
+        const kws = extractSectionKeywords(body);
+        if (kws.length > 0) keywordsById.set(m[1], kws);
       }
     }
 
     for (const item of toc) {
+      const kws = keywordsById.get(item.id);
       entries.push({
         pageTitle: page.pageTitle,
         section: page.section,
         heading: item.text,
         href: `./${page.entry}#${item.id}`,
         snippet: snippetById.get(item.id) || page.description,
+        ...(kws ? { keywords: kws } : {}),
       });
     }
   }
@@ -585,6 +690,18 @@ async function getChangelogCached(renderer, rootDir, pkgVersions) {
   return result;
 }
 
+const apiRefCache = new WeakMap();
+function getApiRefCached(renderer, rootDir) {
+  if (renderer && typeof renderer === 'object' && apiRefCache.has(renderer)) {
+    return apiRefCache.get(renderer);
+  }
+  const result = extractApiReference(rootDir);
+  if (renderer && typeof renderer === 'object') {
+    apiRefCache.set(renderer, result);
+  }
+  return result;
+}
+
 /** 构造单页数据（序列化后客户端原样取回） */
 export async function buildPageData(page, renderer, rootDir) {
   const [maplibrePkg, threePkg] = await Promise.all([
@@ -594,8 +711,8 @@ export async function buildPageData(page, renderer, rootDir) {
 
   const nav = buildNavSections();
   const docPages = PAGES.filter((p) => p.layout === 'doc');
-  // 渐进阅读翻页链不包含独立的更新日志页
-  const readingPages = docPages.filter((p) => p.kind !== 'changelog');
+  // 渐进阅读翻页链不包含独立的更新日志页与自动生成的源码符号索引页
+  const readingPages = docPages.filter((p) => p.kind !== 'changelog' && p.kind !== 'api-ref');
   const idx = readingPages.findIndex((p) => p.entry === page.entry);
   const prevPage = idx > 0 ? readingPages[idx - 1] : null;
   const nextPage = idx >= 0 && idx < readingPages.length - 1 ? readingPages[idx + 1] : null;
@@ -670,6 +787,34 @@ export async function buildPageData(page, renderer, rootDir) {
       analysisHref: '../demo/analysis.html',
       threeDemoHref: '../demo/three.html',
       smartCityHref: '../smart-city/index.html',
+      fallbackSearch,
+    };
+  }
+
+  if (page.kind === 'api-ref') {
+    const apiRef = getApiRefCached(renderer, rootDir);
+    const introHtml = `<h1 id="源码符号与类型参考" data-heading>源码符号与类型参考</h1><p>以下全部导出由构建脚本直接通过 TypeScript Compiler API 从 <code>packages/s3m-maplibre/src/index.ts</code> 与 <code>packages/s3m-three/src/index.ts</code> 及其 JSDoc 注释自动提取，与当前代码 100% 同步。想看场景配方与设计原理，请结合手写的 <a href="./api-maplibre.html">s3m-maplibre API</a> 与 <a href="./three.html">s3m-three 内核 API</a> 阅读。</p>`;
+    return {
+      layout: 'doc',
+      entry: page.entry,
+      section: page.section,
+      brand: 's3m-maplibre',
+      version: maplibrePkg.version,
+      threeVersion: threePkg.version,
+      title: `${page.title} · s3m-maplibre`,
+      pageTitle: page.pageTitle,
+      description: page.description,
+      readMinutes: 1,
+      contentHtml: introHtml,
+      toc: [],
+      nav,
+      topNav: TOP_NAV,
+      repo: REPO_URL,
+      demoHref: '../demo/index.html',
+      analysisHref: '../demo/analysis.html',
+      threeDemoHref: '../demo/three.html',
+      smartCityHref: '../smart-city/index.html',
+      apiRef,
       fallbackSearch,
     };
   }

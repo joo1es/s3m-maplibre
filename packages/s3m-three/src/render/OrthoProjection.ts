@@ -284,13 +284,18 @@ export function buildBlendedMVP(input: OrthoInput, params: OrthoParams, t: numbe
   if (clampedT >= 1) {
     out = new THREE.Matrix4().multiplyMatrices(_orthoMat, view);
   } else {
-    // 广义齐次投影矩阵元素插值：P(t) = (1 - t) * P_persp + t * P_ortho
+    // 广义齐次投影矩阵插值：必须先把正交矩阵按焦平面 w（透视下 w = -ePersp[11]*distance + ePersp[15] ≈ distance）
+    // 归一化到与透视矩阵同一齐次量级，否则 P_ortho 元素比 P_persp 小 ~1/distance（~1/1000），
+    // t∈[0, 0.95] 阶段 NDC 视觉进度 <1%，表现成前半秒静止、最后两帧瞬间跳变。
     const ePersp = pMat.elements;
     const eOrtho = _orthoMat.elements;
     const eBlend = _scaledMat.elements;
     const oneMinusT = 1 - clampedT;
+    const rawFocalW = -(ePersp[11] as number) * distance + (ePersp[15] as number);
+    const orthoScale = Number.isFinite(rawFocalW) && rawFocalW > 0 ? rawFocalW : distance;
+    const tScaled = clampedT * orthoScale;
     for (let i = 0; i < 16; i++) {
-      eBlend[i] = oneMinusT * ePersp[i]! + clampedT * eOrtho[i]!;
+      eBlend[i] = oneMinusT * ePersp[i]! + tScaled * eOrtho[i]!;
     }
     out = new THREE.Matrix4().multiplyMatrices(_scaledMat, view);
   }

@@ -62,18 +62,16 @@ const COMMON = /* glsl */ `
   uniform float uSpeed;
   uniform float uChroma;
 
-  varying float vAlong;
-  varying float vSeg;
-  varying float vSide;
-
-  float energy() {
-    // 每条棱用 vSeg 错开相位，否则 12 条棱会像被同一根绳子牵着一起闪
-    float head  = fract( uTime * uSpeed + vSeg * 0.083 );
-    float trail = fract( head - vAlong );
+  // vAlong / vSeg / vSide 由 createThickLineMaterial 通过 varyingDeclarations 注入到 void main() 之前，
+  // 辅助函数放在 main() 之前时通过参数传入，避免前置声明引发 redefinition 或顺序错位。
+  float energy( float along, float seg ) {
+    // 每条棱用 seg 错开相位，否则 12 条棱会像被同一根绳子牵着一起闪
+    float head  = fract( uTime * uSpeed + seg * 0.083 );
+    float trail = fract( head - along );
     float flow  = exp( -trail * 9.0 );
-    // vAlong 两端即立方体的 8 个角点，给它们额外的热点
-    float node  = exp( -min( vAlong, 1.0 - vAlong ) * 34.0 );
-    float pulse = 0.88 + 0.12 * sin( uTime * 1.7 + vSeg * 0.9 );
+    // along 两端即立方体的 8 个角点，给它们额外的热点
+    float node  = exp( -min( along, 1.0 - along ) * 34.0 );
+    float pulse = 0.88 + 0.12 * sin( uTime * 1.7 + seg * 0.9 );
     return ( 0.62 + flow * 0.85 + node * 0.55 ) * pulse;
   }
 `;
@@ -97,7 +95,7 @@ const HALO_FRAG = /* glsl */ `
               + exp( -k3 * d2 ) * 0.22;
 
     vec3 tint = mix( uColor, vec3( 1.0 ), 0.18 );
-    vec3 rgb  = halo * tint * energy() * uGlow;
+    vec3 rgb  = halo * tint * energy( vAlong, vSeg ) * uGlow;
     if ( max( rgb.r, max( rgb.g, rgb.b ) ) < 0.002 ) discard;
     // additive 是 src.rgb * src.a + dst，能量已经算在 rgb 里，a 只当总开关
     ${NAN_GUARD}
@@ -112,7 +110,7 @@ const CORE_FRAG = /* glsl */ `
     float d2   = vSide * vSide;
     float core = exp( -10.0 * d2 );
     float hot  = exp( -42.0 * d2 );
-    float e    = energy();
+    float e    = energy( vAlong, vSeg );
     vec3  rgb  = mix( uColor, vec3( 1.0 ), 0.42 + 0.5 * hot )
                * ( core * 1.15 + hot * 1.9 ) * e * ( 0.85 + uGlow * 0.25 );
     if ( max( rgb.r, max( rgb.g, rgb.b ) ) < 0.003 ) discard;

@@ -36,6 +36,8 @@ export interface SearchEntry {
   heading: string;
   href: string;
   snippet: string;
+  /** 本节包含的 API 方法名 / 配置项名 / 关键词，用于精确检索长参数表与代码块 */
+  keywords?: string[];
 }
 
 export interface HomeHeroCode {
@@ -52,6 +54,38 @@ export interface HomeInstallTab {
 export interface HomeData {
   heroCode: HomeHeroCode;
   installTabs: HomeInstallTab[];
+}
+
+export interface ApiMember {
+  name: string;
+  kind: 'constructor' | 'method' | 'property';
+  signature: string;
+  optional?: boolean;
+  doc?: string;
+}
+
+export interface ApiSymbol {
+  id: string;
+  name: string;
+  pkg: 's3m-maplibre' | 's3m-three';
+  kind: 'class' | 'interface' | 'type' | 'function' | 'const';
+  doc: string;
+  signature?: string;
+  source: { file: string; line: number };
+  members?: ApiMember[];
+}
+
+export interface ApiRefData {
+  stats: {
+    total: number;
+    maplibre: number;
+    three: number;
+    classes: number;
+    interfaces: number;
+    functions: number;
+    consts: number;
+  };
+  symbols: ApiSymbol[];
 }
 
 export interface PageData {
@@ -81,6 +115,8 @@ export interface PageData {
   sourcePath?: string;
   /** 仅首页携带的代码展示数据 */
   home?: HomeData;
+  /** 仅源码符号参考页携带的自动提取数据 */
+  apiRef?: ApiRefData;
   /** 搜索兜底索引（所有页面标题与首段，file:// 离线也能搜） */
   fallbackSearch: SearchEntry[];
 }

@@ -4,24 +4,26 @@
 
 ---
 
-## 1. 样式、棱线与投影平滑过渡
+## 1. 样式、模式、棱线与投影平滑过渡
 
-几乎所有视觉属性切换都接受可选的第二个参数 `TransitionOptions`（`duration` 毫秒、`easing` 缓动曲线或 `spring` 物理弹簧）：
+可插值的视觉标量与颜色（如 `opacity`、`colorA/B/C`、`texMix`、`edgeWidth`、`selectElevation`）都接受可选的第二个参数 `TransitionOptions`（`duration` 毫秒、`easing` 缓动曲线或 `spring` 物理弹簧）；结构切换类（`mode` / `colorPipeline`）则使用专用的 fade-through 过渡接口：
 
 ```ts [transitions.ts]
-// 1. 样式平滑过渡：700ms 渐变到高度着色
+import { STYLE } from 's3m-maplibre';
+
+// 1. 标量与颜色直接插值：700ms 渐变透明度与主色
 layer.setStyle(
-  { mode: 'height', opacity: 0.9 },
+  { opacity: 0.9, colorA: '#1e3a5f', colorB: '#38bdf8' },
   { duration: 700, easing: 'easeInOutCubic' },
 );
 
-// 2. 光照日照角平滑扫过（模拟日出到日落）
-layer.setLighting(
-  { azimuth: 210, elevation: 28 },
-  { duration: 2400, easing: 'easeInOutSine' },
-);
+// 2. 着色模式平滑切换（压暗 → 切模式 → 亮回来，避免突兀跳变）
+await layer.setMode(STYLE.HEIGHT, { duration: 400, dim: 0.25 });
 
-// 3. 透视 ↔ 正交平滑过渡（零跳变）
+// 3. 棱线淡入 / 淡出
+layer.setEdges('line', { duration: 300 });
+
+// 4. 透视 ↔ 正交平滑过渡（零跳变）
 layer.setProjection('orthographic', { duration: 600, easing: 'easeOutCubic' });
 ```
 
@@ -35,37 +37,50 @@ layer.setProjection('orthographic', { duration: 600, easing: 'easeOutCubic' });
 
 ```ts [feature-anim.ts]
 // 把 SMID=1042 的建筑用弹簧动效向上抬起 25 米并标红
-layer.animateFeatureStyle(
+layer.animateFeature(
   1042,
-  { heightOffset: 25, color: '#f97316' },
+  { elevation: 25, color: '#f97316' },
   { spring: { stiffness: 180, damping: 18 } },
+);
+
+// 批量编排多个单体（如逐层展开）
+layer.animateFeatures(
+  [
+    { smid: 1042, style: { elevation: 10 } },
+    { smid: 1043, style: { elevation: 20 } },
+  ],
+  { duration: 600, easing: 'easeOutCubic' },
 );
 ```
 
 ---
 
-## 3. 路径运动（CPU 单体 / 覆盖物）
+## 3. 路径运动（CPU 单体跟随）
 
-对于几十到几百个运动目标（如巡检无人机、重点车辆、动画镜头标的），可以使用 CPU 路径跟随，沿经纬度或 ENU 折线自动插值位置与切线朝向：
+对于几十到几百个运动单体（如重点巡检设备、场景内可动构件），可以使用 `followPath` 让指定 `SMID` 单体沿 ENU 折线自动平移与对齐前进方向：
 
 ```ts [path-follow.ts]
-const handle = layer.followPath({
-  target: myDroneMesh, // Three.js Object3D 或覆盖物句柄
-  points: [
-    [116.455, 39.910, 45],
-    [116.458, 39.913, 60],
-    [116.462, 39.911, 50],
+// 让 SMID=2048 的单体沿 ENU 路径循环运动
+layer.followPath(
+  2048,
+  [
+    [0, 0, 0],
+    [120, 40, 0],
+    [200, -30, 0],
   ],
-  duration: 12000,
-  loop: true,
-  orientToPath: true, // 自动对齐前进方向
-});
+  {
+    duration: 12000,
+    loop: true,
+    easing: 'linear',
+  },
+);
 
-// 随时暂停、恢复或销毁
-handle.pause();
-handle.resume();
-handle.dispose();
+// 随时停止该单体的路径运动
+layer.stopPath(2048);
 ```
+
+> [!TIP]
+> 如果要驱动的是外部自定义 `THREE.Object3D`（例如 glTF 无人机/车辆）沿经纬度飞行，推荐使用 **[三维覆盖物 `layer.overlay.add()`](./guide-analysis-overlays.md#3-三维覆盖物overlay)** 配合 `Path` 工具类在 `update` 回调中逐帧更新位置。
 
 ---
 
@@ -73,23 +88,34 @@ handle.dispose();
 
 在智慧交通或大规模物流可视化中，如果需要在画布上同时驱动 **5,000 ~ 50,000 辆车/光点** 沿路网流动，CPU 逐帧算矩阵会成为瓶颈。
 
-内核提供 **GPU 路径管理器**，将路径采样点打包进数据纹理，由顶点着色器根据统一时钟 `uTime` 在 GPU 上并行计算每条实例的位置与朝向，**单次 Draw Call 即可流畅驱动万级移动目标**。详细 API 与数据布局见 **[s3m-three API · GPU 路径动画（万级）](./three.md#gpu-路径动画万级)**。
+内核提供 **GPU 路径管理器**（`registerGPUPath` / `bindGPUPath` / `setGPUPathTime`），将路径采样点打包进数据纹理，由顶点着色器根据统一时钟 `uPathTime` 在 GPU 上并行计算每个单体的位置与朝向，**单次 Draw Call 即可流畅驱动万级移动目标**。详细 API 与数据布局见 **[s3m-three API · GPU 路径动画（万级）](./three.md#gpu-路径动画万级)**。
 
 ---
 
 ## 5. 整批样式交叉淡化（`crossFadeStyles`）
 
-当需要在两套大规模业务指标配色（例如「2020 年人流热力」→「2026 年人流热力」）之间做电影级切换时，逐个单体开动画代价太高。`crossFadeStyles` 使用双状态纹理在片元着色器内直接按权重插值，**无论 100 栋还是 10 万栋建筑，切换开销恒定 O(1)**。
+当需要在两套大规模业务指标配色（例如「2020 年人流热力」→「2026 年人流热力」）之间做电影级切换时，逐个单体开动画代价太高。`crossFadeStyles` 使用双状态纹理在片元着色器内直接按权重插值，**无论 100 栋还是 10 万栋建筑，切换开销恒定 O(1)**：
+
+```ts [cross-fade.ts]
+layer.crossFadeStyles(
+  new Map([
+    [1001, { color: '#22c55e' }],
+    [1002, { color: '#ef4444', elevation: 12 }],
+  ]),
+  { duration: 800, easing: 'easeInOutCubic' },
+);
+```
 
 ---
 
 ## 6. 调度器直连与生命周期
 
-你可以通过 `layer.animation` 直接访问底层 `Animator` 实例，注册自定义数值通道、统一取消所有在途动画或跳至终点：
+你可以通过 `layer.animation` 直接访问底层 `Animator` 实例，注册自定义数值通道、取消指定通道或一键清空全部在途动画：
 
-```ts
-// 图层销毁时所有动画自动清理，也可手动取消某条通道
-layer.animation.cancelAll();
+```ts [animator-ctrl.ts]
+// 取消单条通道，或清空全部在途动画（图层销毁时也会自动清理）
+layer.animation.cancel('style.opacity');
+layer.animation.clear();
 ```
 
 ---

@@ -11,8 +11,13 @@ export default function DemoApp() {
 
   if (isBrowser) {
     onMount(() => {
-      // 页面级导航：三个演示之间的横向入口，和另外两页共用同一份实现
-      mountDemoTabs('demo');
+      const isEmbed = new URLSearchParams(window.location.search).get('embed') === '1';
+      if (isEmbed) {
+        document.documentElement.classList.add('s3m-embed');
+      } else {
+        // 页面级导航：三个演示之间的横向入口，和另外两页共用同一份实现
+        mountDemoTabs('demo');
+      }
 
       let dispose: (() => void) | undefined;
       let disposed = false;
@@ -25,6 +30,7 @@ export default function DemoApp() {
 
       onCleanup(() => {
         disposed = true;
+        if (isEmbed) document.documentElement.classList.remove('s3m-embed');
         dispose?.();
       });
     });

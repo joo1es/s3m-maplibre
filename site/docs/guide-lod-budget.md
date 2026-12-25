@@ -65,32 +65,80 @@ layer.trimMemory({ includeVisible: false, keepRoots: true }); // 主动显存瘦
 
 ---
 
-## 3. 移动端与低配设备调优配方
+## 3. 四大场景生产配方（即抄即用）
 
-在手机浏览器或集成显卡设备上，显存带宽和片元着色器开销是主要瓶颈。以下是一套经过验证的降档组合（全部默认关闭，仅显式传参时生效）：
+默认全部可选优化与刹车开关均处于关闭状态（严守默认行为不变）。按你的目标运行环境直接切换对应标签页复制配置即可；也可以先打开 **[演示工作台（顶点压缩 + 拾取缓存）](../demo/index.html?compressAttrs=1&pickCache=32)** 实测效果：
 
-```ts [mobile-preset.ts]
-const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+::: code-group
+
+```ts [移动端 / 无 S3TC 防闪退]
+import { S3MLayer } from 's3m-maplibre';
 
 const layer = new S3MLayer({
   id: 'mobile-s3m',
-  // 1. 截断 LOD 判定用的像素比（高分屏 3x DPR 下防止过度拉高 LOD）
-  lodPixelRatioCap: isMobile ? 1.5 : Infinity,
-  // 2. 限制单张纹理最大边长（超限自动缩图，显著降显存）
-  maxTextureSize: isMobile ? 1024 : Infinity,
-  // 3. 限制各向异性过滤倍数
-  anisotropyCap: isMobile ? 2 : Infinity,
-  // 4. 材质降档：lambert 比 pbr 少大量高光/环境计算
-  materialQuality: isMobile ? 'lambert' : 'pbr',
-  // 5. 预算控制
-  maxTiles: isMobile ? 64 : 256,
-  maxTriangles: isMobile ? 500_000 : Infinity,
-  maxMemory: isMobile ? 128 * 1024 * 1024 : Infinity,
+  compressAttributes: true,         // 硬件归一化压缩，几何显存省 ~38%
+  lodPixelRatioCap: 1.5,            // 截断 3x DPR 屏超采样，瓦片量直降 40%~60%
+  maxTextureSize: 1024,             // 非图集贴图封顶 1024px，显存降到 1/4
+  anisotropyCap: 4,                 // 各向异性过滤封顶 4x
+  materialQuality: 'lambert',       // 省掉 PBR 高光/环境计算，片元开销减半
+  maxTiles: 64,
+  maxTriangles: 500_000,
+  maxMemory: 128 * 1024 * 1024,     // 128 MB 显存硬刹车，防 iOS/安卓闪退
+  maxGlobalConcurrent: 4,
 });
 ```
 
+```ts [桌面大屏 / 高画质交互]
+import { S3MLayer } from 's3m-maplibre';
+
+const layer = new S3MLayer({
+  id: 'desktop-s3m',
+  compressAttributes: true,         // 几乎无肉眼精度损失，显存与传输体积省 ~38%
+  pickCacheSize: 32,                // 高频 mousemove 悬停拾取零 readPixels 停顿
+  materialQuality: 'pbr',
+  lodTransition: 'incremental',     // 子瓦就绪即显，无整块跳变
+  maxTiles: 384,
+  maxTriangles: 2_500_000,
+  maxGlobalConcurrent: 6,
+  tileCache: true,                  // 开启双表 IndexedDB 持久化缓存，二次打开秒开
+});
+```
+
+```ts [弱网 / 公网 iServer]
+import { S3MLayer } from 's3m-maplibre';
+
+const layer = new S3MLayer({
+  id: 'wan-s3m',
+  cullRefine: true,                 // 视野外瓦片不细化，省带宽
+  tileTimeoutMs: 8000,              // 半开连接 8 秒快速熔断重试
+  maxGlobalConcurrent: 6,           // 防止打满浏览器同域连接池拖垮底图
+  maxEnqueuePerFrame: 4,            // 停稳瞬间平滑放流，避免主线程峰值卡顿
+  movingSliceBudgetMs: 2,           // 相机运动中每帧切片压至 2ms
+  tileCache: { maxBytes: 256 * 1024 * 1024 },
+});
+```
+
+```ts [超大城市多图层共用]
+import { S3MLayer, GlobalConcurrencyPool } from 's3m-maplibre';
+
+// 多图层 / 离屏截图共用同一个并发池，总并发严格受控
+const sharedPool = new GlobalConcurrencyPool(6);
+
+const layer = new S3MLayer({
+  id: 'metro-city',
+  concurrencyPool: sharedPool,
+  totalMaxTiles: 320,               // 跨数据集动态均衡总瓦片配额
+  maxMemory: 384 * 1024 * 1024,
+  compressAttributes: true,
+  cullRefine: true,
+  tileCache: true,
+});
+```
+
+:::
+
 > [!TIP]
-> 在大范围倾斜摄影场景中，把 `lodPixelRatioCap` 设为 `1.5` 往往可以在几乎看不出画质损失的前提下，减少 40%~60% 的瓦片请求与显存占用。
+> 在大范围倾斜摄影场景中，把 `lodPixelRatioCap` 设为 `1.5` 并开启 `compressAttributes: true`，往往可以在几乎看不出画质损失的前提下减少 50%+ 显存占用。遇到移动端闪退或粗模卡住时可参考 **[常见问题与排错指南](./guide-troubleshooting.md)**。
 
 ---
 

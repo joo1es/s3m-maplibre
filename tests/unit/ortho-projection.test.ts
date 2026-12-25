@@ -379,11 +379,24 @@ describe('8. 接线：真实类上的行为', () => {
     expect(t1).toBeTruthy();
     expect(matrixDiff(t1!.matrix, pureOrtho!.matrix)).toBeLessThan(1e-6);
 
-    // 0 < t < 1 时平滑连续插值
+    // 0 < t < 1 时平滑连续插值（齐次空间必须按焦平面 w 对齐，不能在 t=0.5 时仍滞留在 99% 透视）
     const tMid = buildBlendedMVP(input, params, 0.5);
     expect(tMid).toBeTruthy();
     expect(matrixDiff(tMid!.matrix, mvp)).toBeGreaterThan(0.01);
     expect(matrixDiff(tMid!.matrix, pureOrtho!.matrix)).toBeGreaterThan(0.01);
+
+    // 验证离焦平面点（例如 300m 高楼屋顶）在 NDC 空间的真实视觉进度：
+    // 旧实现直接混合 P_persp(w≈distance) 与未缩放的 P_ortho(w=1)，t=0.5 时 NDC 进度 <1%，表现成前半秒卡住最后瞬间跳变。
+    const roof = new THREE.Vector3(120, 80, 300);
+    const p0 = roof.clone().applyMatrix4(t0!.matrix);
+    const pMid = roof.clone().applyMatrix4(tMid!.matrix);
+    const p1 = roof.clone().applyMatrix4(t1!.matrix);
+    const totalShift = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    const midShift = Math.hypot(pMid.x - p0.x, pMid.y - p0.y);
+    expect(totalShift).toBeGreaterThan(1e-3);
+    const progressAtHalf = midShift / totalShift;
+    expect(progressAtHalf).toBeGreaterThan(0.35);
+    expect(progressAtHalf).toBeLessThan(0.7);
 
     // S3MLayer setProjection 支持动画过渡参数
     const layer = new S3MLayer({ id: 'layer-ortho-anim' });
