@@ -160,17 +160,27 @@ new S3MLayer(options?: S3MLayerOptions)
 | `tileTimeoutMs` | `number` | `15000` | 单块瓦片与 `.texblock` 子图集防半开连接超时（毫秒），内网代理场景可设 `6000~8000` 快速熔断重试 |
 | `tileCache` | `boolean \| IndexedDBTileCacheOptions \| TileCache` | `undefined` | 本地持久化瓦片缓存（默认关闭）。双表 IndexedDB（touch 零写放大、裁剪零反序列化、低配额 `QuotaExceededError` 紧急裁剪）+ Worker 异步落盘，自动去 token 并按「叶子 → 图集 → Root 根瓦片」分层加权 LRU 淘汰 |
 | `totalMaxTiles` | `number` | — | 多数据集全局瓦片总预算，在可见数据集间动态均衡分配配额，防止多图层叠合爆显存 |
+| `lightingPreset` | `'default' \| 'supermap'` | `'default'` | 光照预设；`'supermap'` 对齐官方 iClient3D 观感（并切到 `direct` 颜色管线），显式 `light` 优先生效 |
 | `light` | `LightOptions` | — | 场景光照配置（环境光、主光、方位角、高度角及 headlamp/fixed 模式） |
+| `toneMapping` | `THREE.ToneMapping` | `THREE.NoToneMapping` | 色调映射模式（如 `THREE.ACESFilmicToneMapping`），默认关闭以保持与底图色彩一致 |
+| `toneMappingExposure` | `number` | `1.0` | 色调映射曝光度 |
+| `polygonOffset` | `{ factor: number; units: number }` | — | 三角面材质深度偏移（消除共面摩尔纹），数据集级可覆盖 |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
+| `useWorker` | `boolean` | `true` | 用 Web Worker 异步解析瓦片与解码纹理（崩溃自动降级主线程），数据集级可覆盖 |
+| `unsupported` | `'warn' \| 'throw' \| 'silent'` | `'warn'` | 能力降级处置策略（默认告警不中断），数据集级可覆盖 |
+| `authenticate` | `AuthenticateFn` | — | 鉴权适配钩子（支持 URL 改写、Header 注入与 401 重试上下文 `ctx.lastStatus` 续期），覆盖配置/瓦片/子图集/棱线/属性查询 |
 | `compressAttributes` | `boolean` | `false` | 硬件归一化顶点属性压缩（默认关闭，不变式 ①）：`aColor` 用 `Uint8Array×4` normalized（省 75%）、`normal` 用 `Int16Array×3` normalized（省 50%）、`aBatchId` 自动用 `Int16Array`（超界回退 Float32），典型瓦片顶点属性显存与 Worker 传输体积省 ~38%，数据集级可覆盖 |
-| `pickCacheSize` | `number` | `0` | GPU 拾取局部区域缓存边长（像素，默认 `0` 关闭，不变式 ①）。推荐 `32` / `64`，用于高频 `mousemove` 悬停拾取：区域内 O(1) 查表，消除同步 `readPixels` GPU 停顿；相机、瓦片、样式、选区、裁剪与动画变化时自动失效 |
+| `pickCacheSize` | `number` | `0` | GPU 拾取局部区域缓存边长（像素，默认 `0` 关闭，不变式 ①）。推荐 `32` / `64`，用于高频 `mousemove` 悬停拾取：区域内 O(1) 查表，消除同步 `readPixels` GPU 停顿；相机、瓦片、样式（含 `selectElevation`）、选区、裁剪与动画变化时自动失效；运行时可用 `setPickCacheSize()` / `invalidatePickCache()` 控制 |
 | `perTilePlacement` | `boolean` | `true` | 瓦片级切平面放置与拾取反解（**默认开启**）。每块瓦片用自身中心纬度计算墨卡托比例并反解拾取，消除大跨度（距场景锚点 20 km 处约 26 m）下的累积尺度误差。可传 `false` 回退旧版行为 |
 | `bakeMercator` | `boolean` | `undefined`（自动） | 全球大尺度下逐顶点烘焙精确 Web 墨卡托偏移（Issue #15）。消除大范围单瓦片内因墨卡托纬度非线性缩放导致的视差游动与呼吸效应。默认 `undefined`：根半径 > 25 km 时自动启用，<= 25 km 保持关闭（顶点缓冲逐字节与旧版相同）。传 `true` / `false` 强制开关 |
 | `lodRangeScale` | `number` | `1.0` | LOD 切换距离缩放系数，> 1 更倾向保留粗模，< 1 提前细化 |
 | `lodTransition` | `'binary' \| 'incremental'` | `'binary'` | LOD 细化过渡策略。`'binary'`（默认）：整节点二值切换；`'incremental'`：增量细化（primary / fallback 双列表 + LEQUAL 深度推移），子瓦片就绪一个显示一个，未就绪区域由最近父瓦片（fallback）垫底填充，消除整块跳变与慢 child 阻塞 |
 | `fallbackOffset` | `{ factor?: number; units?: number }` | `{ factor: 1, units: 2 }` | 增量细化模式下 fallback 兜底瓦片的材质深度偏移系数，向远处推移深度配合 gl.LEQUAL 消除共面 z-fighting |
-| `cullRefine` | `boolean` | `false` | **细化**视锥剔除（Issue #25）：开启后视野外瓦片跳过细化，减少转头无效下载与上传。默认 `false`。**它只管请求，不管绘制**——视野外的瓦片不画是默认行为（每帧按宿主 MVP 的正确视锥剔除，Issue #36），与本开关无关 |
+| `cullRefine` / `frustumCullRefine` | `boolean` | `false` | **细化**视锥剔除（Issue #25，`frustumCullRefine` 为别名）：开启后视野外瓦片跳过细化，减少转头无效下载与上传。默认 `false`。**它只管请求，不管绘制**——视野外的瓦片不画是默认行为（每帧按宿主 MVP 的正确视锥剔除，Issue #36），与本开关无关 |
 | `calmWhileInteracting` | `boolean` | `true` | **手势期间静默**：用户拖拽 / 缩放 / 旋转进行中时，暂停新瓦片入队并跳过瓦片淡入，松手后自动补齐。拖拽时视野每帧都变、触发的请求最多，而解析与上传都在主线程，正好和拖拽渲染抢线程——开启后拖拽只剩渲染。代价是松手后晚一个 LOD 周期才补精度。**默认 `true`**（0.4.x 起）：动画与交互优先，视野外瓦片晚到看不见，而拖拽掉帧立刻能感觉到；要旧行为显式传 `false`。图层用**容器上的真实输入事件**（wheel / pointerdown / pointermove / touchstart / touchmove / keydown）判定手势，带 260ms 尾窗：`flyTo` / `easeTo` 这类程序驱动的镜头动画不会被误判成用户手势，照常细化 |
+| `loadSliceBudgetMs` | `number` | `8` | 加载期主线程每帧切片时间预算（毫秒，0 = 关闭切片） |
+| `movingSliceBudgetMs` | `number` | 同 `loadSliceBudgetMs` | 相机运动（含 `flyTo` / `easeTo`）期间的切片时间预算（典型值 `2~3` ms） |
+| `maxEnqueuePerFrame` | `number` | `Infinity` | 单帧最多新建瓦片请求数（典型值 `3~6`，摊平镜头停稳瞬间的请求峰值） |
 | `lodPixelRatioCap` | `number` | `Infinity` | LOD 判定屏幕高度的 DPR 上限（不截断）。默认按绘图缓冲物理像素算，3x DPR 手机上会显著多拉瓦片；传 `2` 即按「CSS 高度 × 2」截断，见[移动端 / 差设备](../s3m-three/docs/API.md#移动端--差设备) |
 | `anisotropyCap` | `number` | `Infinity` | 各向异性过滤上限（不封顶 = GPU 最大值，通常 16）。移动端 4 / 8 通常肉眼无差，见[移动端 / 差设备](../s3m-three/docs/API.md#移动端--差设备) |
 | `maxTextureSize` | `number` | `Infinity` | 纹理长边像素上限（不限制）。手机上 1024 即可，显存降到 1/4；图集与 DXT 直传不受影响 |
@@ -179,6 +189,8 @@ new S3MLayer(options?: S3MLayerOptions)
 | `motionBlur` | `{ mode?: 'afterimage' \| 'velocity'; damp?: number \| 'auto'; maxOffset?: number }` | 不传 = 关闭 | 可选运动模糊后处理，**默认关闭**。低端设备低帧率时用帧间残影在感知层面填补卡顿：`afterimage`（缺省）几乎零边际成本、`velocity` 按相机运动方向模糊；`damp: 'auto'` 按实时 FPS 自适应；`maxOffset`（仅 velocity）为拖影上限（屏宽百分比，缺省 0.05）。运行时 `setMotionBlur(null)` 关闭，详见[s3m-three 构造函数选项](../s3m-three/docs/API.md#构造函数)。仅 WebGL2 |
 | `depthMode` | `'scene' \| 'clear' \| 'auto'` | `'scene'` | 本层绘制前深度缓冲处理策略。`'scene'` 保留宿主深度（建筑/管线等离散对象被地形正确遮挡）；`'clear'` 先清深度再画（贴地倾斜摄影/DEM化网格消除与宿主 DEM 的共面 z-fighting）；`'auto'` 按 ground 覆盖或倾斜摄影数据集自动推断。详见[深度策略](#深度策略按数据类型区分保留与清空)。**0.4.42 起不再因「Mapbox v3 的自定义层契约」自动切成 `clear`**：自动切会连带清掉底图/地形深度、并让 GPU 描边整段跳过，而当时的根因是渲染矩阵多乘了一次视图平移（camEnu），与深度无关。现在只识别 + 告警一次，需要时显式传 `depthMode: 'clear'` |
 | `attributes` | `AttributeQueryOptions` | — | 业务属性查询配置，见[s3m-three 业务字段章节](../s3m-three/docs/API.md#业务字段锚点在库内对应关系在外部) |
+| `buildTile` | `BuildTileFn \| null` | — | 自定义瓦片构建器（透传给内部 `S3MViewer`，多用于测试/离线管线） |
+| `onRequestRepaint` | `() => void` | 由宿主绑定 | 覆盖内核重绘回调（常规使用由 `S3MLayer` 自动绑定至 `map.triggerRepaint()`） |
 | `projection` | `'perspective' \| 'orthographic'` | `'perspective'` | 投影模式，见[投影](#投影) |
 | `nearPlaneScale` | `number` | `1` | 近裁剪面缩放系数（`0 < scale < 1`，1 = 不改）。MapLibre 的 near 是硬编码的 `canvasHeight/50`，zoom 16.5 时约合 13 米，相机贴近模型会把楼面整片裁掉；缩放后 fov / far 不变，见[近裁剪面](#近裁剪面贴脸看时不消失) |
 | `geo` | `GeoAdapter` | 自动推断 | 自定义 GeoAdapter，完全接管「经纬度 → 宿主世界坐标」的换算。传入后本层不再从 MapLibre 自动推断投影、也不在 `projectiontransition` 时自动重建，把任意坐标系 / 任意投影的换算自由交给调用方（如用 proj4 把模型自带的 3857 墨卡托米反解为经纬度再委托宿主 helper，即可在 CGCS2000 / 4547 等分带投影下渲染非本地 CRS 模型）。见[自定义 GeoAdapter](#自定义-geoadapter) |
@@ -203,12 +215,25 @@ setDatasetVisible(id: string, visible: boolean): void
 
 ```ts
 interface S3MDatasetOptions {
-  id: string;           // 唯一标识
-  name?: string;        // 展示名
-  configUrl: string;    // .scp 地址，或 iServer 的数据源 config（见下）
-  visible?: boolean;    // 默认 true
-  maxTiles?: number;    // 覆盖图层级配置
-  nonBlockingInit?: boolean;  // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
+  id: string;                           // 唯一标识
+  name?: string;                        // 展示名
+  configUrl: string;                    // .scp 地址，或 iServer 的数据源 config（见下）
+  visible?: boolean;                    // 默认 true
+  maxTiles?: number;                    // 覆盖图层级配置
+  maxGroupCache?: number;               // S3MBLOCK 组缓存 LRU 上限（默认 24）
+  heightOffset?: number;                // 初始应用层附加垂直偏移（米，叠加在 align 基准之上）
+  align?: DatasetAlignment;             // 垂直对齐基准（'origin' | 'bottom' | 'top' | 'center'）
+  anchorOverride?: AnchorOverride;      // 局部平面工程数据显式经纬度锚点覆盖
+  nonBlockingInit?: boolean;            // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
+  style?: Partial<S3MStyle>;            // 数据集级外观覆盖（patch 合并）
+  renderOrder?: number;                 // 数据集之间的绘制顺序，默认 0
+  polygonOffset?: { factor: number; units: number }; // 覆盖图层级材质深度偏移
+  enableEdges?: boolean;                // 是否允许对该数据集自动构建 CPU 棱线（默认 true）
+  waterEffect?: boolean;                // 是否自动解析数据集级 *.water 附件（默认 true）
+  useWorker?: boolean;                  // 覆盖图层级 Worker 开关
+  compressAttributes?: boolean;         // 覆盖图层级硬件归一化顶点属性压缩开关
+  unsupported?: UnsupportedPolicy;      // 覆盖图层级降级处置策略
+  authenticate?: AuthenticateFn;        // 覆盖图层级鉴权钩子
 }
 ```
 
@@ -274,6 +299,9 @@ drillPick(x: number, y: number, limit?: number): PickResult[]
 select(result: PickResult | null, opts?: { silent?: boolean }): void
 getFeatureBounds(smid: number): [[number, number], [number, number]] | null
 flyToFeature(smid: number, options?: Record<string, unknown>): boolean
+setPickCacheSize(size: number): void                   // 运行时开关/调整 Hover 拾取区域缓存边长（0 = 关闭，2~256 = 启用）
+readonly pickCacheSize: number                         // 当前 Hover 拾取区域缓存边长（像素，0 = 未开启）
+invalidatePickCache(): void                            // 主动令 GPU 拾取区域缓存失效
 ```
 
 `pick` 的坐标是**相对 canvas 左上角的 CSS 像素**。`pickFromEvent` 接受 MapLibre 的 `MouseEvent` 或原生事件，自动换算。返回值包含单体属性、中心经纬度、以及精确交点世界坐标（`point: [x,y,z]`, `lngLat: [lng,lat]`, `altitude: number`），结构见 [s3m-three 拾取章节](../s3m-three/docs/API.md#拾取与属性)。
@@ -390,6 +418,9 @@ skyline(opts?: { width?; height?; step?; include?: Object3D[] }): SkylineResult 
 viewshed(opts: { origin; radius; grid?; eyeHeight?; size?; include? }): ViewshedResult | null  // 6 次 pass
 setMaxTextureSize(n: number): void                        // 纹理长边像素上限，Infinity = 不限制（默认）
 readonly maxTextureSize: number
+setPickCacheSize(size: number): void                      // Hover 拾取区域缓存边长（像素），0 = 关闭（默认）
+readonly pickCacheSize: number
+invalidatePickCache(): void                               // 主动失效 GPU 拾取区域缓存
 readonly maxImageCache: number
 readonly stats: Stats
 readonly fps: number

@@ -85,7 +85,7 @@ import type {
 } from './StyleMaterial.js';
 import { isOwnedPointCloudMaterial } from './PointCloudMaterial.js';
 import type { DegradationKind, UnsupportedPolicy } from '../core/degradations.js';
-import { Picker } from './Picker.js';
+import { Picker, normalizePickCacheSize } from './Picker.js';
 import { disposeDepthPassResources } from './analysis/DepthPass.js';
 import type { GpuEdgePass } from './GpuEdgePass.js';
 import { MotionBlurPass, normalizeMotionBlur, autoMotionBlurDamp } from './MotionBlurPass.js';
@@ -664,6 +664,7 @@ export class S3MViewer {
       materialQuality: () => this.materialQuality,
       setEdges: (edges, transition) => this.setEdges(edges, transition),
       select: (r, opts) => this.select(r, opts),
+      invalidatePickCache: () => this.picker?.invalidateCache(),
       requestRepaint: repaint,
     });
 
@@ -2631,6 +2632,26 @@ export class S3MViewer {
     setTextureSizeCap(next);
     this._datasetManager.setRenderProfile({ textureOptions: this._styles.textureOptions() });
     this._requestRepaint();
+  }
+
+  /** 当前 GPU 拾取局部区域缓存边长（像素，0 = 未开启） */
+  get pickCacheSize(): number {
+    return this.picker ? this.picker.cachePatchSize : normalizePickCacheSize(this.options.pickCacheSize);
+  }
+
+  /**
+   * 运行时调整 GPU 拾取局部区域缓存边长（像素，默认 0 = 关闭）。
+   * 传 `>= 2`（推荐 32 或 64）原地启用/调整缓存并失效旧补丁；传 `0` / 负数 / 非有限值关闭并释放缓存。
+   */
+  setPickCacheSize(size: number): void {
+    const next = normalizePickCacheSize(size);
+    this.options.pickCacheSize = next;
+    this.picker?.setCachePatchSize(next);
+  }
+
+  /** 主动失效 GPU 拾取局部区域缓存（例如外部直接修改了挂入 scene 的可拾取对象变换后调用） */
+  invalidatePickCache(): void {
+    this.picker?.invalidateCache();
   }
 
   /** 当前是否开启细化视锥剔除（第一期，issue #25） */

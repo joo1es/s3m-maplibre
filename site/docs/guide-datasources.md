@@ -92,14 +92,12 @@ if (bounds) map.fitBounds(bounds, { pitch: 58 });
 ```ts
 const layer = new S3MLayer({
   id: 'private-s3m',
-  authenticate: async (url, init) => {
-    const token = await getAccessToken();
+  authenticate: async (url, kind, ctx) => {
+    // 401 重试时可按 ctx.lastStatus === 401 强制刷新 Token，实现长会话无感续期
+    const token = await getAccessToken({ forceRefresh: ctx?.lastStatus === 401 });
     return {
       url: `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`,
-      init: {
-        ...init,
-        headers: { ...init?.headers, Authorization: `Bearer ${token}` },
-      },
+      headers: { Authorization: `Bearer ${token}` },
     };
   },
 });

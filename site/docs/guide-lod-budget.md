@@ -32,19 +32,35 @@
 | `maxTriangles` | `Infinity` | 驻留三角形总数软上限 | 精模/高密度白模刹车，建议 `800_000 ~ 2_000_000` |
 | `maxMemory` | `Infinity` | 估算几何+纹理显存字节上限 | 移动端防 OOM，建议 `128 * 1024 * 1024`（128 MB） |
 | `lodRangeScale` | `1.0` | LOD 细化灵敏度缩放 | 数值越小越精细（如 `0.8`），越大越早停在粗层省显存（如 `2.0`） |
+| `compressAttributes` | `false` | 硬件归一化顶点属性压缩 | `aColor` Uint8×4、`normal` Int16×3、`aBatchId` Int16，几何显存与 Worker 传输体积省 ~38% |
+| `maxGlobalConcurrent` | `Infinity` | 跨数据集全局总并发下载上限 | 多服务同屏建议 `6 ~ 8`；跨图层可传共享 `concurrencyPool: new GlobalConcurrencyPool(6)` |
+| `tileTimeoutMs` | `15000` | 单瓦片/子图集防半开连接超时（ms） | 内网代理偶发卡尾包时建议 `6000 ~ 8000` 快速熔断重试 |
+| `tileCache` | `undefined` | 本地持久化 IndexedDB + Worker 瓦片缓存 | 重复访问秒开；自动剥离动态 token，按「叶子 → 图集 → Root 根瓦片」分层加权 LRU 淘汰 |
 
 ```ts [budget.ts]
+import { S3MLayer, GlobalConcurrencyPool } from 's3m-maplibre';
+
+const sharedPool = new GlobalConcurrencyPool(6);
+
 const layer = new S3MLayer({
   id: 'city',
   maxTiles: 256,
   maxTriangles: 1_500_000,
   maxMemory: 256 * 1024 * 1024, // 256 MB
   lodRangeScale: 1.2,
+  compressAttributes: true,     // 硬件归一化压缩，几何显存省 ~38%
+  concurrencyPool: sharedPool,  // 多图层共享全局并发池
+  tileTimeoutMs: 8000,
+  tileCache: true,              // 开启双表 IndexedDB 持久化缓存
 });
 
-// 运行时也可按需动态调整
+// 运行时动态调整与主动瘦身
 layer.setMaxTriangles(1_000_000);
 layer.setMaxMemory(160 * 1024 * 1024);
+layer.setMaxGlobalConcurrent(8);
+layer.setTileTimeoutMs(6000);
+layer.evictHidden();            // 回收所有隐藏数据集的瓦片显存
+layer.trimMemory({ includeVisible: false, keepRoots: true }); // 主动显存瘦身
 ```
 
 ---
@@ -78,18 +94,26 @@ const layer = new S3MLayer({
 
 ---
 
-## 4. 实时观测加载进度与显存统计
+## 4. 实时观测加载进度、诊断快照与硬件压缩能力
 
-通过 `onProgress` 回调或随时读取 `layer.stats`，你可以给 UI 绘制真实的加载进度条与性能面板：
+通过 `onStats` 回调、`layer.stats` 或只读诊断快照 `layer.getDiagnostics()`，你可以给 UI 绘制真实加载进度条并在线排障：
 
 ```ts [stats.ts]
 const layer = new S3MLayer({
   id: 's3m',
-  onProgress: (stats) => {
+  onStats: (stats) => {
     const pct = stats.required > 0 ? Math.round((stats.ready / stats.required) * 100) : 100;
     console.log(`进度 ${pct}% | 瓦片 ${stats.tiles} | 三角面 ${stats.triangles} | DrawCalls ${stats.drawCalls}`);
   },
 });
+
+// 运行态深度诊断（含每数据集并发、排队、超时、提交闸门积压、IDB 命中率与 S3TC 硬件压缩支持度）
+const diag = layer.getDiagnostics();
+if (diag.s3tcSupported === false) {
+  // 无 WEBGL_compressed_texture_s3tc 扩展（常见于 iOS Safari / 部分安卓）：DXT 会回退 4 B/px RGBA
+  layer.setMaxMemory(128 * 1024 * 1024);
+  layer.setLodPixelRatioCap(1.5);
+}
 ```
 
 ---

@@ -202,12 +202,20 @@ export interface PickerOptions {
   cachePatchSize?: number;
 }
 
+/** 规范化 Hover 拾取区域缓存边长（< 2 / 非有限值 → 0 关闭，最大 256） */
+export function normalizePickCacheSize(raw: number | undefined): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 2 ? Math.min(256, Math.floor(raw)) : 0;
+}
+
 export class Picker {
   readonly renderer: THREE.WebGLRenderer;
   /** 拾取用的渲染目标边长（像素），默认 1 —— 只要点击点那一格 */
   readonly size: number;
   /** Hover 局部区域缓存边长（像素，0 = 未开启缓存） */
-  readonly cachePatchSize: number;
+  private _cachePatchSize: number;
+  get cachePatchSize(): number {
+    return this._cachePatchSize;
+  }
   private target: THREE.WebGLRenderTarget | null = null;
   private readonly buf = new Uint8Array(4);
   /** 复用 scratch，避免每次 pick() 在热路径分配临时向量/矩阵/数组/Set */
@@ -243,9 +251,16 @@ export class Picker {
   constructor(renderer: THREE.WebGLRenderer, options: PickerOptions = {}) {
     this.renderer = renderer;
     this.size = Math.max(1, Math.floor(options.size ?? 1));
-    const rawPatch = options.cachePatchSize ?? 0;
-    this.cachePatchSize =
-      Number.isFinite(rawPatch) && rawPatch >= 2 ? Math.min(256, Math.floor(rawPatch)) : 0;
+    this._cachePatchSize = normalizePickCacheSize(options.cachePatchSize);
+  }
+
+  /** 运行时调整 Hover 局部区域缓存边长（0 = 关闭并释放缓存缓冲，2~256 = 启用/切换尺寸） */
+  setCachePatchSize(size: number): void {
+    const next = normalizePickCacheSize(size);
+    if (next === this._cachePatchSize) return;
+    this._cachePatchSize = next;
+    this.invalidateCache();
+    if (next === 0) this._cacheBuf = null;
   }
 
   /** 主动令局部区域缓存失效（瓦片增删、样式隐藏、剖切或动画变更后调用） */

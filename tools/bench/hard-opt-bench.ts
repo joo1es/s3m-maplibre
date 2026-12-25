@@ -7,7 +7,8 @@
  *   5. Picker.pick 悬停连续拾取（500 网格 × 60 次 hover，默认 vs cachePatchSize: 32）
  *
  * 运行：
- *   NODE_OPTIONS= bun run tools/bench/hard-opt-bench.ts
+ *   NODE_OPTIONS= bun run bench:hard-opt
+ *   NODE_OPTIONS= bun run bench:hard-opt:check   # 超阈值退出码 1（CI 用）
  */
 import * as THREE from 'three';
 import {
@@ -19,9 +20,10 @@ import {
 import { Picker } from '../../packages/s3m-three/src/render/Picker';
 import type { ParsedTile, VertexAttribute } from '../../packages/s3m-three/src/core/types';
 
+const CHECK = process.argv.includes('--check');
 const ROUNDS = 11;
 
-function bench(name: string, fn: () => void, rounds = ROUNDS): number {
+function bench(name: string, fn: () => void, budgetMs?: number, rounds = ROUNDS): { ms: number; ok: boolean } {
   for (let i = 0; i < 3; i++) fn();
   const times: number[] = [];
   for (let i = 0; i < rounds; i++) {
@@ -31,8 +33,11 @@ function bench(name: string, fn: () => void, rounds = ROUNDS): number {
   }
   times.sort((a, b) => a - b);
   const ms = times[rounds >> 1]!;
-  console.log(`  ${name.padEnd(50)} ${ms.toFixed(3).padStart(9)} ms`);
-  return ms;
+  const ok = budgetMs === undefined ? true : ms <= budgetMs;
+  const mark = budgetMs === undefined ? '    ' : ok ? 'ok  ' : 'SLOW';
+  const suffix = budgetMs === undefined ? '' : `   (预算 ${budgetMs} ms)`;
+  console.log(`${mark} ${name.padEnd(50)} ${ms.toFixed(3).padStart(9)} ms${suffix}`);
+  return { ms, ok };
 }
 
 function measurePrimitivesBytes(primitives: PrimitiveData[]): { total: number; attrs: Record<string, number> } {
@@ -309,51 +314,81 @@ function makePickerBench(meshCount: number, cachePatchSize?: number) {
 /* ---------------------------------------------------------- 运行基准 */
 
 console.log('\n==================== Hard Optimization Benchmark ====================');
+let allOk = true;
 
 console.log('\n[1] TileGeometry.deinterleave（100k 交错顶点，stride=36B）');
 const streams = makeInterleavedStreams(100_000);
-bench('deinterleave pos(f32×3)+norm(f32×3)+uv(f32×2)+col(u8×4)', () => {
-  deinterleave(streams.pos);
-  deinterleave(streams.normal);
-  deinterleave(streams.uv);
-  deinterleave(streams.color);
-});
+allOk =
+  bench(
+    'deinterleave pos(f32×3)+norm(f32×3)+uv(f32×2)+col(u8×4)',
+    () => {
+      deinterleave(streams.pos);
+      deinterleave(streams.normal);
+      deinterleave(streams.uv);
+      deinterleave(streams.color);
+    },
+    25
+  ).ok && allOk;
 
 console.log('\n[2] assembleTileGeometry — 单骨架无预算法线（224×224 = 50k 顶点 / 100k 面）');
 const gridTile = makeGridTileNoNormal(224, 224);
 let gridRes = assembleTileGeometry(gridTile, { dedupeCoincident: false });
-bench('默认模式 (Float32 attrs, dedupe=false)', () => {
-  gridRes = assembleTileGeometry(gridTile, { dedupeCoincident: false });
-});
+allOk =
+  bench(
+    '默认模式 (Float32 attrs, dedupe=false)',
+    () => {
+      gridRes = assembleTileGeometry(gridTile, { dedupeCoincident: false });
+    },
+    30
+  ).ok && allOk;
 const gridMemDefault = measurePrimitivesBytes(gridRes.primitives);
 console.log(`    → 显存占用: ${(gridMemDefault.total / 1024 / 1024).toFixed(2)} MB`, gridMemDefault.attrs);
 
-let gridResComp = assembleTileGeometry(gridTile, { dedupeCoincident: false, compressAttributes: true } as any);
-bench('压缩模式 (compressAttributes=true)', () => {
-  gridResComp = assembleTileGeometry(gridTile, { dedupeCoincident: false, compressAttributes: true } as any);
-});
+let gridResComp = assembleTileGeometry(gridTile, { dedupeCoincident: false, compressAttributes: true });
+allOk =
+  bench(
+    '压缩模式 (compressAttributes=true)',
+    () => {
+      gridResComp = assembleTileGeometry(gridTile, { dedupeCoincident: false, compressAttributes: true });
+    },
+    30
+  ).ok && allOk;
 const gridMemComp = measurePrimitivesBytes(gridResComp.primitives);
+const gridSaveRatio = 1 - gridMemComp.total / gridMemDefault.total;
+if (gridSaveRatio < 0.2) allOk = false;
 console.log(
-  `    → 显存占用: ${(gridMemComp.total / 1024 / 1024).toFixed(2)} MB (节省 ${((1 - gridMemComp.total / gridMemDefault.total) * 100).toFixed(1)}%)`,
+  `    → 显存占用: ${(gridMemComp.total / 1024 / 1024).toFixed(2)} MB (节省 ${(gridSaveRatio * 100).toFixed(1)}%)`,
   gridMemComp.attrs
 );
 
 console.log('\n[3] assembleTileGeometry — 16 Geode 矩阵合批（100k 顶点）');
 const multiTile = makeMultiGeodeTile(16, 6_250);
 let multiRes = assembleTileGeometry(multiTile, { dedupeCoincident: false });
-bench('默认模式 (Float32 attrs, 16 geodes → 1 mesh)', () => {
-  multiRes = assembleTileGeometry(multiTile, { dedupeCoincident: false });
-});
+allOk =
+  bench(
+    '默认模式 (Float32 attrs, 16 geodes → 1 mesh)',
+    () => {
+      multiRes = assembleTileGeometry(multiTile, { dedupeCoincident: false });
+    },
+    45
+  ).ok && allOk;
 const multiMemDefault = measurePrimitivesBytes(multiRes.primitives);
 console.log(`    → 显存占用: ${(multiMemDefault.total / 1024 / 1024).toFixed(2)} MB`, multiMemDefault.attrs);
 
-let multiResComp = assembleTileGeometry(multiTile, { dedupeCoincident: false, compressAttributes: true } as any);
-bench('压缩模式 (compressAttributes=true, 16 geodes)', () => {
-  multiResComp = assembleTileGeometry(multiTile, { dedupeCoincident: false, compressAttributes: true } as any);
-});
+let multiResComp = assembleTileGeometry(multiTile, { dedupeCoincident: false, compressAttributes: true });
+allOk =
+  bench(
+    '压缩模式 (compressAttributes=true, 16 geodes)',
+    () => {
+      multiResComp = assembleTileGeometry(multiTile, { dedupeCoincident: false, compressAttributes: true });
+    },
+    55
+  ).ok && allOk;
 const multiMemComp = measurePrimitivesBytes(multiResComp.primitives);
+const multiSaveRatio = 1 - multiMemComp.total / multiMemDefault.total;
+if (multiSaveRatio < 0.3) allOk = false;
 console.log(
-  `    → 显存占用: ${(multiMemComp.total / 1024 / 1024).toFixed(2)} MB (节省 ${((1 - multiMemComp.total / multiMemDefault.total) * 100).toFixed(1)}%)`,
+  `    → 显存占用: ${(multiMemComp.total / 1024 / 1024).toFixed(2)} MB (节省 ${(multiSaveRatio * 100).toFixed(1)}%)`,
   multiMemComp.attrs
 );
 
@@ -376,20 +411,40 @@ for (const [x, y] of hoverLocal) pBase.picker.pick(pBase.scene, pBase.camera, x,
 console.log('    → 默认模式 GPU 统计:', pBase.getCounters());
 
 const pCache = makePickerBench(500, 32);
-bench('区域缓存 (cachePatchSize=32, 60 次局部 hover)', () => {
-  pCache.picker.invalidateCache();
-  for (const [x, y] of hoverLocal) pCache.picker.pick(pCache.scene, pCache.camera, x, y);
-});
+allOk =
+  bench(
+    '区域缓存 (cachePatchSize=32, 60 次局部 hover)',
+    () => {
+      pCache.picker.invalidateCache();
+      for (const [x, y] of hoverLocal) pCache.picker.pick(pCache.scene, pCache.camera, x, y);
+    },
+    5
+  ).ok && allOk;
 pCache.picker.invalidateCache();
 pCache.resetCounters();
 for (const [x, y] of hoverLocal) pCache.picker.pick(pCache.scene, pCache.camera, x, y);
-console.log('    → 局部 hover GPU 统计:', pCache.getCounters());
+const localCounts = pCache.getCounters();
+if (localCounts.renderCalls !== 1 || localCounts.readPixelsCalls !== 1) allOk = false;
+console.log('    → 局部 hover GPU 统计:', localCounts);
 
-bench('区域缓存 (cachePatchSize=32, 60px 连续横扫)', () => {
-  pCache.picker.invalidateCache();
-  for (const [x, y] of hoverSweep) pCache.picker.pick(pCache.scene, pCache.camera, x, y);
-});
+allOk =
+  bench(
+    '区域缓存 (cachePatchSize=32, 60px 连续横扫)',
+    () => {
+      pCache.picker.invalidateCache();
+      for (const [x, y] of hoverSweep) pCache.picker.pick(pCache.scene, pCache.camera, x, y);
+    },
+    15
+  ).ok && allOk;
 pCache.picker.invalidateCache();
 pCache.resetCounters();
 for (const [x, y] of hoverSweep) pCache.picker.pick(pCache.scene, pCache.camera, x, y);
-console.log('    → 连续横扫 GPU 统计:', pCache.getCounters());
+const sweepCounts = pCache.getCounters();
+if (sweepCounts.renderCalls > 5 || sweepCounts.readPixelsCalls > 5) allOk = false;
+console.log('    → 连续横扫 GPU 统计:', sweepCounts);
+
+if (CHECK && !allOk) {
+  console.error('\n有硬优化基准超出预算或未达显存/GPU 减负不变量。');
+  process.exit(1);
+}
+console.log(allOk ? '\n全部在预算内。' : '\n有项目超出预算（未开 --check，仅提示）。');

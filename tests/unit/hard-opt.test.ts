@@ -12,6 +12,7 @@ import * as THREE from 'three';
 import {
   assembleTileGeometry,
   deinterleave,
+  _getNormAccumScratchLength,
   type PlainAttribute,
 } from '../../packages/s3m-three/src/core/TileGeometry';
 import { minVertexAlpha, isTransparentMaterial } from '../../packages/s3m-three/src/render/materialAlpha';
@@ -294,6 +295,117 @@ describe('TileGeometry 硬件归一化顶点属性压缩（compressAttributes）
       bytesOf(base.attributes as unknown as Record<string, PlainAttribute | undefined>) * 0.65
     );
   });
+
+  test('compressAttributes: true 非 Float32（u8 归一化）法线流在单图元与多 Geode 合批下均不失真', () => {
+    const pos = f32Bytes([0, 0, 0, 2, 0, 0, 0, 2, 0]);
+    const idx = new Uint8Array(new Uint16Array([0, 1, 2]).buffer);
+    // u8 归一化法线：(0, 128, 255) ≈ (0, 0.502, 1.0)
+    const u8Norm = new Uint8Array([0, 128, 255, 0, 128, 255, 0, 128, 255]);
+    const makeGeo = (name: string) => ({
+      vertexPackage: {
+        verticesCount: 3,
+        vertexAttributes: [
+          { semantic: 'position', components: 3, dtype: 'f32', stride: 12, offsetInBytes: 0, data: pos },
+          { semantic: 'normal', components: 3, dtype: 'u8', stride: 3, offsetInBytes: 0, data: u8Norm },
+        ],
+        instanceIndex: -1,
+      },
+      indexPackages: [
+        { primitiveType: 4, indexCount: 3, indexType: 0, useIndex: 1, indices: idx, passNames: ['M0'] },
+      ],
+    });
+    const tile = {
+      version: 3,
+      compressedType: 0,
+      options: 0,
+      groupNode: {
+        pageLods: [
+          {
+            geodes: [
+              { matrix: null, skeletonNames: ['g0'] },
+              // 绕 Z 转 90°：(0, 0.502, 1.0) → (-0.502, 0, 1.0)，归一化后约 (-0.4486, 0, 0.8937)
+              { matrix: [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1], skeletonNames: ['g1'] },
+            ],
+          },
+        ],
+      },
+      geoPackage: { g0: makeGeo('g0'), g1: makeGeo('g1') },
+      textures: {},
+      materials: { materials: [{ material: { id: 'M0', textureStates: [] } }] },
+      pickInfo: {},
+      bytesRead: 0,
+      bytesTotal: 0,
+    } as unknown as ParsedTile;
+
+    const merged = assembleTileGeometry(tile, { compressAttributes: true, batching: true }).primitives[0]!;
+    expect(merged.attributes.normal!.array).toBeInstanceOf(Int16Array);
+    expect(merged.attributes.normal!.normalized).toBe(true);
+    const n = merged.attributes.normal!.array;
+    // 第 1 个 geode（无矩阵）：必须保留 (0, 128/255, 1)，不能被错钳成 (0, 1, 1)
+    expect(n[0]! / 32767).toBeCloseTo(0, 3);
+    expect(n[1]! / 32767).toBeCloseTo(128 / 255, 2);
+    expect(n[2]! / 32767).toBeCloseTo(1, 3);
+    // 第 2 个 geode（绕 Z 转 90° + 归一化）：nx 必须为负
+    const expectedLen = Math.hypot(128 / 255, 1);
+    expect(n[9]! / 32767).toBeCloseTo(-(128 / 255) / expectedLen, 2);
+    expect(n[10]! / 32767).toBeCloseTo(0, 3);
+    expect(n[11]! / 32767).toBeCloseTo(1 / expectedLen, 2);
+
+    // 单图元路径（batching: false）同样统一量化为 Int16 normalized
+    const single = assembleTileGeometry(tile, { compressAttributes: true, batching: false }).primitives[0]!;
+    expect(single.attributes.normal!.array).toBeInstanceOf(Int16Array);
+    expect(single.attributes.normal!.array[1]! / 32767).toBeCloseTo(128 / 255, 2);
+  });
+
+  test('compressAttributes: true 超大瓦片计算 Int16 法线后释放高水位 scratch，常规瓦片继续复用', () => {
+    // 1. 常规小瓦片（300 顶点）→ scratch 保留复用
+    const smallPos = new Float32Array(300 * 3);
+    for (let i = 0; i < 300; i++) {
+      smallPos[i * 3] = i % 30;
+      smallPos[i * 3 + 1] = (i / 30) | 0;
+      smallPos[i * 3 + 2] = (i % 3) * 0.5;
+    }
+    const smallTile = {
+      version: 3, compressedType: 0, options: 0,
+      groupNode: { pageLods: [{ geodes: [{ matrix: null, skeletonNames: ['s'] }] }] },
+      geoPackage: {
+        s: {
+          vertexPackage: {
+            verticesCount: 300,
+            vertexAttributes: [{ semantic: 'position', components: 3, dtype: 'f32', stride: 12, offsetInBytes: 0, data: new Uint8Array(smallPos.buffer) }],
+            instanceIndex: -1,
+          },
+          indexPackages: [{ primitiveType: 4, indexCount: 0, indexType: 0, useIndex: 0, indices: null, passNames: ['M0'] }],
+        },
+      },
+      textures: {}, materials: { materials: [{ material: { id: 'M0', textureStates: [] } }] },
+      pickInfo: {}, bytesRead: 0, bytesTotal: 0,
+    } as unknown as ParsedTile;
+    assembleTileGeometry(smallTile, { compressAttributes: true, dedupeCoincident: false });
+    expect(_getNormAccumScratchLength()).toBeGreaterThanOrEqual(900);
+
+    // 2. 超高水位瓦片（70,000 顶点 > 65,536 阈值）→ 用完立即收缩为 0，不永久驻留
+    const hugeV = 70_000;
+    const hugePos = new Float32Array(hugeV * 3);
+    const hugeTile = {
+      version: 3, compressedType: 0, options: 0,
+      groupNode: { pageLods: [{ geodes: [{ matrix: null, skeletonNames: ['h'] }] }] },
+      geoPackage: {
+        h: {
+          vertexPackage: {
+            verticesCount: hugeV,
+            vertexAttributes: [{ semantic: 'position', components: 3, dtype: 'f32', stride: 12, offsetInBytes: 0, data: new Uint8Array(hugePos.buffer) }],
+            instanceIndex: -1,
+          },
+          indexPackages: [{ primitiveType: 4, indexCount: 0, indexType: 0, useIndex: 0, indices: null, passNames: ['M0'] }],
+        },
+      },
+      textures: {}, materials: { materials: [{ material: { id: 'M0', textureStates: [] } }] },
+      pickInfo: {}, bytesRead: 0, bytesTotal: 0,
+    } as unknown as ParsedTile;
+    assembleTileGeometry(hugeTile, { compressAttributes: true, dedupeCoincident: false });
+    expect(_getNormAccumScratchLength()).toBe(0);
+  });
 });
 
 describe('Picker 局部区域缓存（cachePatchSize）', () => {
@@ -494,5 +606,57 @@ describe('上层透传：S3MLayer / S3MViewer / S3MTileset', () => {
     // 3. 选中变更触发 invalidateCache
     viewer.select(null);
     expect(invalidations).toBeGreaterThan(afterStyle);
+    const afterSelect = invalidations;
+
+    // 4. setStyle({ selectElevation }) 会改变 PICK_VERT 中的顶点 Z 偏移，必须触发 invalidateCache
+    viewer.setStyle({ selectElevation: 12 });
+    expect(invalidations).toBeGreaterThan(afterSelect);
+    const afterElev = invalidations;
+
+    // 5. 纯视觉样式（如 colorA）不改变拾取几何，不应无谓清空缓存
+    viewer.setStyle({ colorA: '#ff0000' });
+    expect(invalidations).toBe(afterElev);
+
+    // 6. 公共方法 invalidatePickCache() 可主动失效缓存
+    viewer.invalidatePickCache();
+    expect(invalidations).toBe(afterElev + 1);
+  });
+
+  test('S3MLayer 与 S3MViewer 运行时 setPickCacheSize / pickCacheSize / invalidatePickCache 边界与透传', () => {
+    const layer = new S3MLayer({ id: 'runtime-pick-cache' });
+    expect(layer.pickCacheSize).toBe(0);
+
+    const fakeRenderer = {
+      domElement: { width: 800, height: 600, clientWidth: 800, clientHeight: 600 },
+    } as unknown as THREE.WebGLRenderer;
+    const picker = new Picker(fakeRenderer, { cachePatchSize: 0 });
+    layer.viewer.picker = picker;
+
+    // 运行时开启缓存并原地同步到 picker
+    layer.setPickCacheSize(48);
+    expect(layer.pickCacheSize).toBe(48);
+    expect(picker.cachePatchSize).toBe(48);
+
+    // 超上限钳位到 256
+    layer.setPickCacheSize(1024);
+    expect(layer.pickCacheSize).toBe(256);
+    expect(picker.cachePatchSize).toBe(256);
+
+    // 非法/关闭值（0 / 1 / 负数 / NaN / Infinity）全部归一为 0
+    for (const bad of [0, 1, -8, Number.NaN, Number.POSITIVE_INFINITY]) {
+      layer.setPickCacheSize(bad);
+      expect(layer.pickCacheSize).toBe(0);
+      expect(picker.cachePatchSize).toBe(0);
+    }
+
+    // invalidatePickCache 透传到 picker.invalidateCache
+    let called = 0;
+    const orig = picker.invalidateCache.bind(picker);
+    picker.invalidateCache = () => {
+      called++;
+      orig();
+    };
+    layer.invalidatePickCache();
+    expect(called).toBe(1);
   });
 });

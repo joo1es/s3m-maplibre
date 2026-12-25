@@ -16,7 +16,15 @@
    // 切回透视
    layer.setProjection('perspective', { duration: 600 });
    ```
-2. **全局正交（beta，选配）**：同步接管 MapLibre 底图与矢量建筑（`fill-extrusion`）的投影矩阵，使底图与 S3M 保持严格一致的正交对齐（可在 demo URL 加 `?ortho=global` 体验，详见 **[s3m-maplibre API · 全局正交](./api-maplibre.md#全局正交beta选配)**）。
+2. **全局正交（beta，选配）**：通过 `enableMapLibreOrtho(map)` 同步接管 MapLibre 底图、注记符号与矢量建筑（`fill-extrusion`）的投影矩阵（兼容 MapLibre v5 与 v6.20+ `projectedCamera`），使底图与 S3M 保持严格一致的正交对齐（可在 demo URL 加 `?ortho=global` 体验，详见 **[s3m-maplibre API · 全局正交](./api-maplibre.md#全局正交beta选配)**）：
+   ```ts
+   import { enableMapLibreOrtho } from 's3m-maplibre';
+
+   const ortho = enableMapLibreOrtho(map);
+   // 切回透视或卸载
+   ortho.setEnabled(false);
+   ortho.dispose();
+   ```
 
 ---
 
@@ -26,9 +34,9 @@ MapLibre 在绘制不同图层时，自定义图层面临「是否保留底图�
 
 | `DepthMode` | 行为 | 适用场景 |
 |---|---|---|
-| `'auto'`（默认） | 自动感知宿主深度契约（MapLibre v5 矢量建筑共存时保留深度，其余场景安全清深） | 99% 默认场景，开箱即用 |
-| `'scene'` | 保留并复用宿主深度缓冲 | S3M 与 MapLibre `fill-extrusion` 建筑前后穿插遮挡 |
-| `'clear'` | 渲染 S3M 前清空深度缓冲 | 避免某些自定义底图写入的异常深度把 S3M 截断 |
+| `'scene'`（默认） | 保留并复用宿主深度缓冲 | 建筑/管线等离散对象，与地形和 MapLibre `fill-extrusion` 建筑前后穿插遮挡 |
+| `'clear'` | 渲染 S3M 前清空深度缓冲 | 贴地倾斜摄影、开挖地表、大范围 DEM 化模型消除与底图的共面 z-fighting |
+| `'auto'` | 按 `ground` 覆盖或倾斜摄影数据集类型自动推断 `'clear'` / `'scene'` | 混合数据快速接入 |
 
 ```ts
 layer.setDepthMode('scene');
@@ -58,11 +66,11 @@ layer.setNearPlaneScale(1);
 
 ---
 
-## 4. 等待空闲（`waitForIdle`）
+## 4. 空闲判定与等待（`isIdle` / `waitForIdle`）
 
 在**自动截图、PDF 导出、自动化回归测试或 AI 智能体采集画面**时，你不能靠 `setTimeout(5000)` 盲等。
 
-`layer.waitForIdle()` 会联合检查 **MapLibre 底图状态（加载完成 + 相机静止）** 与 **S3M 内核状态（所有可见瓦片下载解析完成 + 纹理上传完毕 + 淡入动画结束）**，并在连续稳定 `settleMs` 后精准返回：
+`layer.isIdle()` 可同步检查当前是否已空闲；`layer.waitForIdle()` 会联合检查 **MapLibre 底图状态（加载完成 + 相机静止）** 与 **S3M 内核状态（所有可见瓦片下载解析完成 + 纹理上传完毕 + 淡入动画结束）**，并在连续稳定 `settleMs` 后精准返回：
 
 ```ts [screenshot.ts]
 map.jumpTo({ center: [116.458, 39.912], zoom: 16, pitch: 58, bearing: -25 });

@@ -143,6 +143,7 @@ const ctx = self as unknown as Worker;
 /** 缓存在本 Worker 线程内的 3DGS 局部中心坐标（首轮注册一次，后续旋转每帧只收 4 个轴参数） */
 const splatCenters = new Map<number, Float32Array>();
 /** Worker 内复用的 3DGS 排序下标暂存缓冲，避免每次旋转都重新分配 Uint32Array(count) */
+const SPLAT_SCRATCH_MAX_KEEP = 65536;
 let _splatIdxScratch = new Uint32Array(0);
 
 /** 纹理解码响应的传输清单：RGBA 像素 buffer + WEBP 的 ImageBitmap 都走零拷贝 */
@@ -205,6 +206,9 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
         const idx = splatDepthOrderAxis(centers, safeCount, msg.r0, msg.r1, msg.r2, msg.r3 ?? 0, _splatIdxScratch);
         const order = new Float32Array(safeCount);
         for (let i = 0; i < safeCount; i++) order[i] = idx[i]!;
+        if (_splatIdxScratch.length > SPLAT_SCRATCH_MAX_KEEP) {
+          _splatIdxScratch = new Uint32Array(0);
+        }
         ctx.postMessage({ id, ok: true, order }, [order.buffer]);
       }
     } else if (msg.type === 'unregisterSplats') {
