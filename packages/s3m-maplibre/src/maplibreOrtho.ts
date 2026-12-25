@@ -54,6 +54,12 @@ export interface MapLibreOrthoOptions {
 }
 
 const MERCATOR_MAX_LAT = 85.051129;
+/** 略高于 MapLibre 的 maxMercatorHorizonAngle (89.25°)，防止 pitch → 90° 时 tan/1/cos 溢出 */
+const MAX_ORTHO_PITCH_RAD = (89.5 * Math.PI) / 180;
+
+function finiteOrZero(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
 
 /** 纬度 → mercator y（0..1，北为小） */
 function mercatorY(lat: number): number {
@@ -108,13 +114,36 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
   }
 
   const offset = t.centerOffset ?? { x: 0, y: 0 };
-  const elevation: number = t.elevation ?? 0;
+  const ox = finiteOrZero(offset.x);
+  const oy = finiteOrZero(offset.y);
+  const elevation = finiteOrZero(t.elevation);
+  const roll = finiteOrZero(t.rollInRadians);
+  const pitch = finiteOrZero(t.pitchInRadians);
+  const bearing = finiteOrZero(t.bearingInRadians);
   // 注意单位：`_viewProjMatrix` / `_pixelMatrix` 吃的是**像素空间**（mercator ×
   // worldSize），不是 0..1 的 mercator —— 证据是 `_mercatorMatrix = viewProj ×
   // scale(worldSize)`，那份才是给 0..1 输入用的。写成 0..1 时中心点仍然正确
   // （偏差被平移到中心抵消），所以容易漏，但所有偏移量都会错 worldSize 倍。
   const mx = ((center.lng + 180) / 360) * worldSize;
   const my = mercatorY(center.lat) * worldSize;
+
+  // 正交裁剪深度范围（单位：视图空间像素）：
+  // MapLibre 算出的 `near`（硬编码 height/50 > 0）和 `far` 是按透视视锥推导的。
+  // 正交视线彼此平行、没有近大远小，高 pitch（> ~71°）下屏幕下半部的地面会沿
+  // `z_view = y1 * tan(pitch) - camDist` 冲到相机前方乃至相机背后（z_view > -near），
+  // 直接沿用正数 `near` 会把近处底图与建筑硬切掉，且连带触发 `coveringTiles` 视锥剔除；
+  // 极端 pitch / roll / padding 下远端也可能撞上透视 `far`。
+  // 正交投影没有 z = 0 透视除零奇点，深度缓冲呈线性，允许 `orthoNear < 0`（置于相机后方）：
+  //   - `y1Max` 为视口四角反旋 roll 后在 pitch 作用轴上的最大半跨度（像素）；
+  //   - `groundHalfZ = y1Max * tan(|pitch|)` 覆盖整个视口内的地面深度跨度；
+  //   - 额外预留 `y1Max / cos(|pitch|)` 覆盖前景/远景高层建筑与地形高程（相当于屏幕半高像素的立体余量）。
+  const halfViewW = width * 0.5 + Math.abs(ox);
+  const halfViewH = height * 0.5 + Math.abs(oy);
+  const y1Max = halfViewW * Math.abs(Math.sin(roll)) + halfViewH * Math.abs(Math.cos(roll));
+  const absPitch = Math.min(Math.abs(pitch), MAX_ORTHO_PITCH_RAD);
+  const halfDepthSpan = y1Max * Math.tan(absPitch) + y1Max / Math.cos(absPitch);
+  const orthoNear = Math.min(near, camDist - halfDepthSpan);
+  const orthoFar = Math.max(far, camDist + halfDepthSpan);
 
   // ---- 唯一改动处：正交而非透视 ----------------------------------------
   // 标准 ortho，x/y 缩放 2/w、2/h 保证中心平面与透视完全重合（见文件头）。
@@ -139,15 +168,15 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
     (2 * camDist) / width,
     0,
     0,
-    (2 * offset.x * camDist) / width,
+    (2 * ox * camDist) / width,
     0,
     (2 * camDist) / height,
     0,
-    (-2 * offset.y * camDist) / height,
+    (-2 * oy * camDist) / height,
     0,
     0,
-    (-2 * camDist) / (far - near),
-    (-(far + near) * camDist) / (far - near),
+    (-2 * camDist) / (orthoFar - orthoNear),
+    (-(orthoFar + orthoNear) * camDist) / (orthoFar - orthoNear),
     0,
     0,
     0,
@@ -159,9 +188,9 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
   // ---- 以下逐字复刻 MapLibre 的 view 链（都是右乘 = three 的 multiply）----
   n.multiply(new Matrix4().makeScale(1, -1, 1));
   n.multiply(new Matrix4().makeTranslation(0, 0, -camDist));
-  n.multiply(new Matrix4().makeRotationZ(-(t.rollInRadians ?? 0)));
-  n.multiply(new Matrix4().makeRotationX(t.pitchInRadians ?? 0));
-  n.multiply(new Matrix4().makeRotationZ(-(t.bearingInRadians ?? 0)));
+  n.multiply(new Matrix4().makeRotationZ(-roll));
+  n.multiply(new Matrix4().makeRotationX(pitch));
+  n.multiply(new Matrix4().makeRotationZ(-bearing));
   n.multiply(new Matrix4().makeTranslation(-mx, -my, 0));
 
   const mercatorMatrix = n.clone().multiply(new Matrix4().makeScale(worldSize, worldSize, worldSize));
@@ -176,8 +205,8 @@ export function applyOrthoMatrices(t: AnyTransform): boolean {
   // 对齐版：抵消半像素偏移，避免符号层抖动
   const halfW = (width % 2) / 2;
   const halfH = (height % 2) / 2;
-  const cosB = Math.cos(t.bearingInRadians ?? 0);
-  const sinB = Math.sin(-(t.bearingInRadians ?? 0));
+  const cosB = Math.cos(bearing);
+  const sinB = Math.sin(-bearing);
   const sx = mx - Math.round(mx) + cosB * halfW + sinB * halfH;
   const sy = my - Math.round(my) + cosB * halfH + sinB * halfW;
   const aligned = viewProj

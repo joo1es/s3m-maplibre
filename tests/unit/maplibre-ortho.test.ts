@@ -292,4 +292,148 @@ describe('MapLibre 正交接管', () => {
     );
     expect(out).toBeNull();
   });
+
+  /**
+   * 回归：高俯仰角（pitch > ~71°）下，正交视线平行无近大远小，屏幕下半部地面在视图空间里会
+   * 冲到相机前方甚至相机背后（z_view > -nearZ）。若直接沿用 MapLibre 透视的 _nearZ = H/50，
+   * 底图与地面会被近裁剪面水平削掉一大片；远端在极端视角下也可能撞上透视 _farZ。
+   */
+  test('高 pitch（75° / 80° / 85°）：视口底边到顶边地面及前景建筑不被近/远裁剪面截断', () => {
+    // MapLibre 默认 fov ≈ 36.87°（tan(fov/2) = 1/3 → camDist = 1.5 * H），nearZ = H / 50
+    const mlFov = 0.6435011087932844;
+    const mlCamDist = (0.5 / Math.tan(mlFov / 2)) * H;
+    const mlNear = H / 50;
+    const ppm = 2.0; // 1 米 = 2 像素（约 zoom 17）
+
+    for (const pitchDeg of [75, 80, 85]) {
+      const pitchRad = (pitchDeg * Math.PI) / 180;
+      const t = makeTransform({
+        pitchInRadians: pitchRad,
+        _helper: {
+          _width: W,
+          _height: H,
+          _nearZ: mlNear,
+          // 刻意给一个偏紧的透视 farZ（例如 3 * camDist），验证远端同样会按正交跨度扩展
+          _farZ: mlCamDist * 3,
+          cameraToCenterDistance: mlCamDist,
+          _pixelPerMeter: ppm,
+        },
+      });
+      expect(applyOrthoMatrices(t)).toBe(true);
+
+      const vp = new Matrix4().fromArray(t._viewProjMatrix);
+      const [mx, my] = centerMercator(t);
+      const cosP = Math.cos(pitchRad);
+
+      // 分别取投影到屏幕底边（y_ndc = -1）、中心（0）、顶边（+1）的地面点（bearing = 0，南向为 +dy）
+      const dyBottom = (H / 2) / cosP;
+      const dyTop = -(H / 2) / cosP;
+      const pBottom = ndc(vp, mx, my + dyBottom, 0);
+      const pCenter = ndc(vp, mx, my, 0);
+      const pTop = ndc(vp, mx, my + dyTop, 0);
+
+      // 屏幕坐标仍严格落在 [-1, 1] 边界
+      expect(pBottom[1]).toBeCloseTo(-1, 9);
+      expect(pCenter[1]).toBeCloseTo(0, 9);
+      expect(pTop[1]).toBeCloseTo(1, 9);
+
+      // 关键断言：近/远裁剪面不得截断（z_ndc 必须严格落在 (-1, 1) 内）
+      expect(pBottom[2]).toBeGreaterThan(-1);
+      expect(pBottom[2]).toBeLessThan(1);
+      expect(pCenter[2]).toBeGreaterThan(-1);
+      expect(pCenter[2]).toBeLessThan(1);
+      expect(pTop[2]).toBeGreaterThan(-1);
+      expect(pTop[2]).toBeLessThan(1);
+
+      // 深度单调性不变量：近处地面（屏幕底边）深度严格小于中心与远处（屏幕顶边）
+      expect(pBottom[2]).toBeLessThan(pCenter[2]);
+      expect(pCenter[2]).toBeLessThan(pTop[2]);
+
+      // 视口底边的前景高层建筑（100m = 200px）也不应被近平面切掉
+      const pBuildingTop = ndc(vp, mx, my + dyBottom, 100);
+      expect(pBuildingTop[2]).toBeGreaterThan(-1);
+      expect(pBuildingTop[2]).toBeLessThan(1);
+    }
+  });
+
+  test('高 pitch 叠加 roll、bearing 与 centerOffset：视口四角对应地面均落在裁剪体内', () => {
+    const pitchRad = (85 * Math.PI) / 180;
+    const rollRad = (45 * Math.PI) / 180;
+    const bearingRad = (37 * Math.PI) / 180;
+    const offset = { x: 80, y: -120 };
+    const mlFov = 0.6435011087932844;
+    const mlCamDist = (0.5 / Math.tan(mlFov / 2)) * H;
+
+    const t = makeTransform({
+      pitchInRadians: pitchRad,
+      rollInRadians: rollRad,
+      bearingInRadians: bearingRad,
+      centerOffset: offset,
+      _helper: {
+        _width: W,
+        _height: H,
+        _nearZ: H / 50,
+        _farZ: mlCamDist * 2,
+        cameraToCenterDistance: mlCamDist,
+        _pixelPerMeter: 1,
+      },
+    });
+    expect(applyOrthoMatrices(t)).toBe(true);
+
+    const vp = new Matrix4().fromArray(t._viewProjMatrix);
+    const invVp = new Matrix4().fromArray(t._invViewProjMatrix);
+
+    // 用 invViewProj 把屏幕四角（x_ndc=±1, y_ndc=±1）反求射线与 z=0 地面的交点，再正投影校验 z_ndc
+    const unproject = (x: number, y: number, z: number): [number, number, number] => {
+      const e = invVp.elements;
+      const wx = e[0] * x + e[4] * y + e[8] * z + e[12];
+      const wy = e[1] * x + e[5] * y + e[9] * z + e[13];
+      const wz = e[2] * x + e[6] * y + e[10] * z + e[14];
+      const ww = e[3] * x + e[7] * y + e[11] * z + e[15];
+      return [wx / ww, wy / ww, wz / ww];
+    };
+
+    for (const [sx, sy] of [
+      [-1, -1],
+      [1, -1],
+      [1, 1],
+      [-1, 1],
+    ]) {
+      const p0 = unproject(sx, sy, -1);
+      const p1 = unproject(sx, sy, 1);
+      const k = (0 - p0[2]) / (p1[2] - p0[2]);
+      const gx = p0[0] + (p1[0] - p0[0]) * k;
+      const gy = p0[1] + (p1[1] - p0[1]) * k;
+      const projected = ndc(vp, gx, gy, 0);
+
+      expect(projected[0]).toBeCloseTo(sx, 6);
+      expect(projected[1]).toBeCloseTo(sy, 6);
+      expect(projected[2]).toBeGreaterThan(-1);
+      expect(projected[2]).toBeLessThan(1);
+    }
+  });
+
+  test('极端 pitch 边界（89.25° / 90° / -85° / NaN）：矩阵有限可逆且无 NaN/Infinity', () => {
+    for (const pitchRad of [(89.25 * Math.PI) / 180, Math.PI / 2, (-85 * Math.PI) / 180, Number.NaN]) {
+      const t = makeTransform({ pitchInRadians: pitchRad });
+      expect(applyOrthoMatrices(t)).toBe(true);
+
+      for (const key of ['_projectionMatrix', '_invProjMatrix', '_viewProjMatrix', '_invViewProjMatrix']) {
+        const arr = t[key] as ArrayLike<number>;
+        for (let i = 0; i < 16; i++) {
+          expect(Number.isFinite(arr[i])).toBe(true);
+        }
+      }
+      for (const c of t._cameraPosition as number[]) {
+        expect(Number.isFinite(c)).toBe(true);
+      }
+
+      const vpMul = new Matrix4()
+        .fromArray(t._viewProjMatrix)
+        .multiply(new Matrix4().fromArray(t._invViewProjMatrix));
+      for (let i = 0; i < 16; i++) {
+        expect(vpMul.elements[i]).toBeCloseTo(i % 5 === 0 ? 1 : 0, 6);
+      }
+    }
+  });
 });
