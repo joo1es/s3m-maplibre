@@ -42,7 +42,7 @@ function bytesPerElement(dtype: AttrDType): number {
 
 /** 解交错后的属性流：数组 + 分量数 + 是否归一化（对应 THREE.BufferAttribute 三参） */
 export interface PlainAttribute {
-  array: Float32Array | Uint8Array | Uint16Array | Uint32Array;
+  array: Float32Array | Int8Array | Uint8Array | Int16Array | Uint16Array | Uint32Array;
   components: number;
   normalized: boolean;
 }
@@ -56,6 +56,31 @@ const TYPED_ARRAY = {
   // 只为把源数据正确解出来，最终上传出去的一定是 f32。
   f64: Float32Array,
 } as const;
+
+/** u8 → [0, 1] 查找表：避免热路径每通道做浮点除法 */
+const U8_TO_F32 = new Float32Array(256);
+for (let i = 0; i < 256; i++) U8_TO_F32[i] = i / 255;
+
+/** 复用累加缓冲：compressAttributes 计算 Int16 归一化法线时避免分配长命 Float32Array */
+let _normAccumScratch = new Float32Array(0);
+
+function quantizeNormalI16(v: number): number {
+  const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
+  const scaled = clamped * 32767;
+  return scaled >= 0 ? (scaled + 0.5) | 0 : (scaled - 0.5) | 0;
+}
+
+function encodeNormalsToI16(src: Float32Array, vertexCount: number): Int16Array {
+  const len = vertexCount * 3;
+  const out = new Int16Array(len);
+  for (let i = 0; i < len; i++) {
+    const v = src[i]!;
+    const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
+    const scaled = clamped * 32767;
+    out[i] = scaled >= 0 ? (scaled + 0.5) | 0 : (scaled - 0.5) | 0;
+  }
+  return out;
+}
 
 function plainF32(src: number | Float32Array, components: number): PlainAttribute {
   return { array: typeof src === 'number' ? new Float32Array(src) : src, components, normalized: false };
@@ -83,21 +108,125 @@ export function deinterleave(attr: VertexAttribute): PlainAttribute {
       ? Math.floor((data.byteLength - actualOffset - itemBytes) / actualStride) + 1
       : 0;
   const out = new Ctor(count * components);
+  if (count === 0) return { array: out, components, normalized };
+
+  // 快路径 1：u8 直接按字节下标读取（无需 DataView，天然 1 字节对齐）
+  if (dtype === 'u8') {
+    const dst = out as Uint8Array;
+    if (components === 4) {
+      for (let i = 0, s = actualOffset, d = 0; i < count; i++, s += actualStride, d += 4) {
+        dst[d] = data[s]!;
+        dst[d + 1] = data[s + 1]!;
+        dst[d + 2] = data[s + 2]!;
+        dst[d + 3] = data[s + 3]!;
+      }
+      return { array: dst, components, normalized };
+    }
+    if (components === 3) {
+      for (let i = 0, s = actualOffset, d = 0; i < count; i++, s += actualStride, d += 3) {
+        dst[d] = data[s]!;
+        dst[d + 1] = data[s + 1]!;
+        dst[d + 2] = data[s + 2]!;
+      }
+      return { array: dst, components, normalized };
+    }
+    if (components === 2) {
+      for (let i = 0, s = actualOffset, d = 0; i < count; i++, s += actualStride, d += 2) {
+        dst[d] = data[s]!;
+        dst[d + 1] = data[s + 1]!;
+      }
+      return { array: dst, components, normalized };
+    }
+    if (components === 1) {
+      for (let i = 0, s = actualOffset; i < count; i++, s += actualStride) dst[i] = data[s]!;
+      return { array: dst, components, normalized };
+    }
+    for (let i = 0, s = actualOffset, d = 0; i < count; i++, s += actualStride, d += components) {
+      for (let c = 0; c < components; c++) dst[d + c] = data[s + c]!;
+    }
+    return { array: dst, components, normalized };
+  }
+
+  const absOffset = data.byteOffset + actualOffset;
+
+  // 快路径 2：4 字节对齐的 f32 直读 Float32Array 视图（跳过 DataView 与内层 dtype 分支）
+  if (dtype === 'f32' && (absOffset & 3) === 0 && (actualStride & 3) === 0) {
+    const step = actualStride >> 2;
+    const src = new Float32Array(data.buffer, absOffset, (count - 1) * step + components);
+    const dst = out as Float32Array;
+    if (components === 3) {
+      for (let i = 0, s = 0, d = 0; i < count; i++, s += step, d += 3) {
+        dst[d] = src[s]!;
+        dst[d + 1] = src[s + 1]!;
+        dst[d + 2] = src[s + 2]!;
+      }
+      return { array: dst, components, normalized };
+    }
+    if (components === 2) {
+      for (let i = 0, s = 0, d = 0; i < count; i++, s += step, d += 2) {
+        dst[d] = src[s]!;
+        dst[d + 1] = src[s + 1]!;
+      }
+      return { array: dst, components, normalized };
+    }
+    if (components === 4) {
+      for (let i = 0, s = 0, d = 0; i < count; i++, s += step, d += 4) {
+        dst[d] = src[s]!;
+        dst[d + 1] = src[s + 1]!;
+        dst[d + 2] = src[s + 2]!;
+        dst[d + 3] = src[s + 3]!;
+      }
+      return { array: dst, components, normalized };
+    }
+    if (components === 1) {
+      for (let i = 0, s = 0; i < count; i++, s += step) dst[i] = src[s]!;
+      return { array: dst, components, normalized };
+    }
+    for (let i = 0, s = 0, d = 0; i < count; i++, s += step, d += components) {
+      for (let c = 0; c < components; c++) dst[d + c] = src[s + c]!;
+    }
+    return { array: dst, components, normalized };
+  }
+
+  // 快路径 3：2 字节对齐的 u16
+  if (dtype === 'u16' && (absOffset & 1) === 0 && (actualStride & 1) === 0) {
+    const step = actualStride >> 1;
+    const src = new Uint16Array(data.buffer, absOffset, (count - 1) * step + components);
+    const dst = out as Uint16Array;
+    for (let i = 0, s = 0, d = 0; i < count; i++, s += step, d += components) {
+      for (let c = 0; c < components; c++) dst[d + c] = src[s + c]!;
+    }
+    return { array: dst, components, normalized };
+  }
+
+  // 快路径 4：4 字节对齐的 u32
+  if (dtype === 'u32' && (absOffset & 3) === 0 && (actualStride & 3) === 0) {
+    const step = actualStride >> 2;
+    const src = new Uint32Array(data.buffer, absOffset, (count - 1) * step + components);
+    const dst = out as Uint32Array;
+    for (let i = 0, s = 0, d = 0; i < count; i++, s += step, d += components) {
+      for (let c = 0; c < components; c++) dst[d + c] = src[s + c]!;
+    }
+    return { array: dst, components, normalized };
+  }
+
+  // 非对齐兜底：dtype 分派提到外层，避免每分量重复分支
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  for (let i = 0; i < count; i++) {
-    const base = i * actualStride + actualOffset;
-    for (let c = 0; c < components; c++) {
-      const o = base + c * bpe;
-      out[i * components + c] =
-        dtype === 'u8'
-          ? dv.getUint8(o)
-          : dtype === 'u16'
-            ? dv.getUint16(o, true)
-            : dtype === 'u32'
-              ? dv.getUint32(o, true)
-              : dtype === 'f64'
-                ? dv.getFloat64(o, true)
-                : dv.getFloat32(o, true);
+  if (dtype === 'u16') {
+    for (let i = 0, base = actualOffset, d = 0; i < count; i++, base += actualStride, d += components) {
+      for (let c = 0; c < components; c++) out[d + c] = dv.getUint16(base + c * 2, true);
+    }
+  } else if (dtype === 'u32') {
+    for (let i = 0, base = actualOffset, d = 0; i < count; i++, base += actualStride, d += components) {
+      for (let c = 0; c < components; c++) out[d + c] = dv.getUint32(base + c * 4, true);
+    }
+  } else if (dtype === 'f64') {
+    for (let i = 0, base = actualOffset, d = 0; i < count; i++, base += actualStride, d += components) {
+      for (let c = 0; c < components; c++) out[d + c] = dv.getFloat64(base + c * 8, true);
+    }
+  } else {
+    for (let i = 0, base = actualOffset, d = 0; i < count; i++, base += actualStride, d += components) {
+      for (let c = 0; c < components; c++) out[d + c] = dv.getFloat32(base + c * 4, true);
     }
   }
   return { array: out, components, normalized };
@@ -119,24 +248,103 @@ function colorData(attr: VertexAttribute | null, vertexCount: number): Float32Ar
     return out;
   }
   const comp = attr.components ?? 4;
-  const scale = attr.dtype === 'u8' ? 1 / 255 : 1;
-  // 非 u8 或含步长/偏移的交错属性先走 deinterleave 按真实 dtype 解包，避免把 f32 原始字节当 RGB
+  const isU8 = attr.dtype === 'u8';
   const needsDeinterleave =
-    attr.dtype !== 'u8' ||
+    !isU8 ||
     (attr.stride != null && attr.stride !== 0 && attr.stride !== comp) ||
     (attr.offsetInBytes != null && attr.offsetInBytes !== 0);
   const src: ArrayLike<number> = needsDeinterleave ? deinterleave(attr).array : attr.data;
-  const fallbackVal = attr.dtype === 'u8' ? 255 : 1;
-  // 只有 RGB 的旧数据补 alpha = 1，避免留下 0（那会整片全透明）
+  if (isU8) {
+    const srcLen = src.length;
+    if (comp === 4 && srcLen >= vertexCount * 4) {
+      for (let i = 0, n = vertexCount * 4; i < n; i++) out[i] = U8_TO_F32[src[i]!]!;
+      return out;
+    }
+    const hasAlpha = comp >= 4;
+    for (let i = 0; i < vertexCount; i++) {
+      const o = i * comp;
+      const d = i * 4;
+      out[d] = o < srcLen ? U8_TO_F32[src[o]!]! : 1;
+      out[d + 1] = o + 1 < srcLen ? U8_TO_F32[src[o + 1]!]! : 1;
+      out[d + 2] = o + 2 < srcLen ? U8_TO_F32[src[o + 2]!]! : 1;
+      out[d + 3] = hasAlpha && o + 3 < srcLen ? U8_TO_F32[src[o + 3]!]! : 1;
+    }
+    return out;
+  }
   const hasAlpha = comp >= 4;
   for (let i = 0; i < vertexCount; i++) {
     const o = i * comp;
-    out[i * 4] = (src[o] ?? fallbackVal) * scale;
-    out[i * 4 + 1] = (src[o + 1] ?? fallbackVal) * scale;
-    out[i * 4 + 2] = (src[o + 2] ?? fallbackVal) * scale;
-    out[i * 4 + 3] = hasAlpha ? (src[o + 3] ?? fallbackVal) * scale : 1;
+    const d = i * 4;
+    out[d] = src[o] ?? 1;
+    out[d + 1] = src[o + 1] ?? 1;
+    out[d + 2] = src[o + 2] ?? 1;
+    out[d + 3] = hasAlpha ? (src[o + 3] ?? 1) : 1;
   }
   return out;
+}
+
+/**
+ * 硬件归一化顶点色（Uint8Array × 4, normalized = true）：4 B/顶点（比 Float32 省 75% 显存与带宽）。
+ * WebGL2 采样时由硬件免费归一到 [0, 1]，着色器里的 `attribute vec4 aColor` 无需任何改动。
+ */
+function colorDataU8(attr: VertexAttribute | null, vertexCount: number): Uint8Array {
+  const n4 = vertexCount * 4;
+  if (!attr) {
+    return new Uint8Array(n4).fill(255);
+  }
+  const comp = attr.components ?? 4;
+  const isU8 = attr.dtype === 'u8';
+  const stride = attr.stride && attr.stride !== 0 ? attr.stride : comp;
+  const offset = attr.offsetInBytes ?? 0;
+
+  if (isU8 && comp === 4 && offset === 0 && stride === 4 && attr.data.byteLength >= n4) {
+    return attr.data.slice(0, n4);
+  }
+  const out = new Uint8Array(n4);
+  if (isU8) {
+    const bytes = attr.data;
+    const len = bytes.length;
+    const hasAlpha = comp >= 4;
+    for (let i = 0, s = offset, d = 0; i < vertexCount; i++, s += stride, d += 4) {
+      out[d] = s < len ? bytes[s]! : 255;
+      out[d + 1] = s + 1 < len ? bytes[s + 1]! : 255;
+      out[d + 2] = s + 2 < len ? bytes[s + 2]! : 255;
+      out[d + 3] = hasAlpha && s + 3 < len ? bytes[s + 3]! : 255;
+    }
+    return out;
+  }
+  const src = deinterleave(attr).array;
+  const hasAlpha = comp >= 4;
+  for (let i = 0; i < vertexCount; i++) {
+    const o = i * comp;
+    const d = i * 4;
+    const r = src[o] ?? 1;
+    const g = src[o + 1] ?? 1;
+    const b = src[o + 2] ?? 1;
+    const a = hasAlpha ? (src[o + 3] ?? 1) : 1;
+    out[d] = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0;
+    out[d + 1] = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0;
+    out[d + 2] = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0;
+    out[d + 3] = a <= 0 ? 0 : a >= 1 ? 255 : (a * 255 + 0.5) | 0;
+  }
+  return out;
+}
+
+/** 压缩 batchId：全部为 Int16 范围内整数（含 -1 哨兵）时用 Int16Array（省 50%），否则保留原数组 */
+function compressBatchIdAttr(src: PlainAttribute | null, vertexCount: number): PlainAttribute {
+  if (!src) {
+    return { array: new Int16Array(vertexCount).fill(-1), components: 1, normalized: false };
+  }
+  const arr = src.array;
+  const n = Math.min(arr.length, vertexCount);
+  for (let i = 0; i < n; i++) {
+    const v = arr[i]!;
+    if (v < -32768 || v > 32767 || (v | 0) !== v) return src;
+  }
+  const out = new Int16Array(vertexCount);
+  for (let i = 0; i < n; i++) out[i] = arr[i]! | 0;
+  for (let i = n; i < vertexCount; i++) out[i] = -1;
+  return { array: out, components: 1, normalized: false };
 }
 
 /** 解出索引（原 toIndex 的数据部分），返回 null = 无索引走 drawRange */
@@ -156,6 +364,55 @@ function indexData(pack: IndexPackage): Uint16Array | Uint32Array | null {
  * 顶点法线计算（等价 BufferGeometry.computeVertexNormals：索引几何按面累积、
  * 非索引逐面复制，最后归一化）。仅三角面在数据没带 normal 时调用。
  */
+function accumulateFaceNormals(
+  position: ArrayLike<number>,
+  index: Uint16Array | Uint32Array | null,
+  vertexCount: number,
+  stride: number,
+  normals: Float32Array
+): void {
+  const n3 = vertexCount * 3;
+  normals.fill(0, 0, n3);
+  if (index) {
+    const idxLen = index.length;
+    for (let i = 0; i + 2 < idxLen; i += 3) {
+      const a = index[i]!;
+      const b = index[i + 1]!;
+      const c = index[i + 2]!;
+      // 越界索引必须跳过：读出来是 undefined，随后 `undefined - x` 是 NaN，
+      // 而 NaN 会被写进**有效顶点**的法线（累加到 a/b/c 三个下标里），
+      // 于是一片原本正常的网格突然整块变黑（法线归一化时 len = NaN，跳过归一化）。
+      if (a >= vertexCount || b >= vertexCount || c >= vertexCount) continue;
+      if (a < 0 || b < 0 || c < 0) continue;
+      const ao = a * stride, bo = b * stride, co = c * stride;
+      const ax = position[ao]!, ay = position[ao + 1]!, az = position[ao + 2]!;
+      const e1x = position[bo]! - ax, e1y = position[bo + 1]! - ay, e1z = position[bo + 2]! - az;
+      const e2x = position[co]! - ax, e2y = position[co + 1]! - ay, e2z = position[co + 2]! - az;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const an = a * 3, bn = b * 3, cn = c * 3;
+      normals[an] += nx; normals[an + 1] += ny; normals[an + 2] += nz;
+      normals[bn] += nx; normals[bn + 1] += ny; normals[bn + 2] += nz;
+      normals[cn] += nx; normals[cn + 1] += ny; normals[cn + 2] += nz;
+    }
+  } else {
+    for (let i = 0; i + 2 < vertexCount; i += 3) {
+      const ao = i * stride, bo = (i + 1) * stride, co = (i + 2) * stride;
+      const ax = position[ao]!, ay = position[ao + 1]!, az = position[ao + 2]!;
+      const e1x = position[bo]! - ax, e1y = position[bo + 1]! - ay, e1z = position[bo + 2]! - az;
+      const e2x = position[co]! - ax, e2y = position[co + 1]! - ay, e2z = position[co + 2]! - az;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const an = i * 3;
+      normals[an] += nx; normals[an + 1] += ny; normals[an + 2] += nz;
+      normals[an + 3] += nx; normals[an + 4] += ny; normals[an + 5] += nz;
+      normals[an + 6] += nx; normals[an + 7] += ny; normals[an + 8] += nz;
+    }
+  }
+}
+
 function computeVertexNormals(
   position: ArrayLike<number>,
   index: Uint16Array | Uint32Array | null,
@@ -163,49 +420,46 @@ function computeVertexNormals(
   stride = 3
 ): Float32Array {
   const normals = new Float32Array(vertexCount * 3);
-  const addFace = (a: number, b: number, c: number): void => {
-    // 越界索引必须跳过：读出来是 undefined，随后 `undefined - x` 是 NaN，
-    // 而 NaN 会被写进**有效顶点**的法线（累加到 a/b/c 三个下标里），
-    // 于是一片原本正常的网格突然整块变黑（法线归一化时 len = NaN，跳过归一化）。
-    if (a >= vertexCount || b >= vertexCount || c >= vertexCount) return;
-    if (a < 0 || b < 0 || c < 0) return;
-    const ax = position[a * stride], ay = position[a * stride + 1], az = position[a * stride + 2];
-    const bx = position[b * stride], by = position[b * stride + 1], bz = position[b * stride + 2];
-    const cx = position[c * stride], cy = position[c * stride + 1], cz = position[c * stride + 2];
-    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-    normals[a * 3] += nx;
-    normals[a * 3 + 1] += ny;
-    normals[a * 3 + 2] += nz;
-    normals[b * 3] += nx;
-    normals[b * 3 + 1] += ny;
-    normals[b * 3 + 2] += nz;
-    normals[c * 3] += nx;
-    normals[c * 3 + 1] += ny;
-    normals[c * 3 + 2] += nz;
-  };
-  if (index) {
-    for (let i = 0; i + 2 < index.length; i += 3) {
-      addFace(index[i], index[i + 1], index[i + 2]);
-    }
-  } else {
-    for (let i = 0; i + 2 < vertexCount; i += 3) {
-      addFace(i, i + 1, i + 2);
-    }
-  }
-  for (let i = 0; i < vertexCount; i++) {
-    const o = i * 3;
-    const len = Math.hypot(normals[o], normals[o + 1], normals[o + 2]);
-    if (len > 0) {
-      normals[o] /= len;
-      normals[o + 1] /= len;
-      normals[o + 2] /= len;
+  accumulateFaceNormals(position, index, vertexCount, stride, normals);
+  for (let o = 0, n3 = vertexCount * 3; o < n3; o += 3) {
+    const nx = normals[o]!, ny = normals[o + 1]!, nz = normals[o + 2]!;
+    const lenSq = nx * nx + ny * ny + nz * nz;
+    if (lenSq > 0) {
+      const inv = 1 / Math.sqrt(lenSq);
+      normals[o] = nx * inv;
+      normals[o + 1] = ny * inv;
+      normals[o + 2] = nz * inv;
     }
   }
   return normals;
+}
+
+/** 硬件归一化 Int16 法线：复用累加 scratch 并在归一化阶段直接量化写入 Int16Array（6 B/顶点，省 50% 显存） */
+function computeVertexNormalsI16(
+  position: ArrayLike<number>,
+  index: Uint16Array | Uint32Array | null,
+  vertexCount: number,
+  stride = 3
+): Int16Array {
+  const n3 = vertexCount * 3;
+  if (_normAccumScratch.length < n3) _normAccumScratch = new Float32Array(n3);
+  const acc = _normAccumScratch;
+  accumulateFaceNormals(position, index, vertexCount, stride, acc);
+  const out = new Int16Array(n3);
+  for (let o = 0; o < n3; o += 3) {
+    const nx = acc[o]!, ny = acc[o + 1]!, nz = acc[o + 2]!;
+    const lenSq = nx * nx + ny * ny + nz * nz;
+    if (lenSq > 0) {
+      const scale = 32767 / Math.sqrt(lenSq);
+      const sx = nx * scale;
+      const sy = ny * scale;
+      const sz = nz * scale;
+      out[o] = sx >= 0 ? (sx + 0.5) | 0 : (sx - 0.5) | 0;
+      out[o + 1] = sy >= 0 ? (sy + 0.5) | 0 : (sy - 0.5) | 0;
+      out[o + 2] = sz >= 0 ? (sz + 0.5) | 0 : (sz - 0.5) | 0;
+    }
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ 包围盒 / 包围球 */
@@ -333,6 +587,14 @@ export interface AssembleOptions {
   tileAnchor?: TileAnchorLike;
   tileCenter?: TileCenterLike;
   vertexAttributeDescript?: unknown;
+  /**
+   * 是否启用硬件归一化顶点属性压缩（默认 false = 保持 Float32，严守不变式①）：
+   *   - `aColor`：`Uint8Array × 4` normalized（16 B → 4 B/顶点，省 75%）
+   *   - `normal`：`Int16Array × 3` normalized（12 B → 6 B/顶点，省 50%，精度 ~0.002°）
+   *   - `aBatchId`：全部在 Int16 范围时用 `Int16Array`（4 B → 2 B/顶点，省 50%，超限自动回退 Float32）
+   * WebGL2 顶点输入阶段由硬件免费解包，不增加着色器指令，可显著压低倾斜摄影/BIM 的显存与 Worker 传输体积。
+   */
+  compressAttributes?: boolean;
 }
 
 /* ------------------------------------------------------------------ 合批合并 */
@@ -401,7 +663,7 @@ function copyAttrBlock(
 ): void {
   if (!dstAttr) return;
   const comps = dstAttr.components;
-  const dst = dstAttr.array as Float32Array;
+  const dst = dstAttr.array;
   const base = vOff * comps;
   const count = vCount * comps;
   const src = srcAttr?.array;
@@ -421,10 +683,11 @@ function copyAttrBlock(
  * 合并同材质候选（等价 GeometryBuilder.mergeBatchGeometries 的数据部分）。
  * 矩阵变换烘进顶点；合出的 primitive 自身 matrix 为 null。
  */
-function mergeCandidates(candidates: Candidate[]): PrimitiveData {
+function mergeCandidates(candidates: Candidate[], compressAttributes = false): PrimitiveData {
   let totalVertices = 0;
   let totalIndices = 0;
   let hasNormal = false, hasUv = false, hasUv1 = false, hasAtlas = false, hasAtlasSec = false, hasTexZ = false;
+  let allBatchInt16 = compressAttributes;
 
   for (const c of candidates) {
     totalVertices += c.vertexCount;
@@ -435,6 +698,7 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
     if (c.attrs.aAtlasRect) hasAtlas = true;
     if (c.attrs.aAtlasRect1) hasAtlasSec = true;
     if (c.attrs.aTexCoordZ) hasTexZ = true;
+    if (allBatchInt16 && !(c.attrs.aBatchId.array instanceof Int16Array)) allBatchInt16 = false;
   }
 
   // 位置的分量数不一定 3：S3MB 的 `dim` 允许 4（x,y,z,w）。旧实现硬编码 3，
@@ -443,18 +707,25 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
   const firstComps = candidates[0].attrs.position.components ?? 3;
   const posComps = candidates.every((c) => (c.attrs.position.components ?? 3) === firstComps) ? firstComps : 3;
   const mergedPos = plainF32(totalVertices * posComps, posComps);
-  const mergedNorm = hasNormal ? plainF32(totalVertices * 3, 3) : null;
+  const mergedNorm: PlainAttribute | null = hasNormal
+    ? compressAttributes
+      ? { array: new Int16Array(totalVertices * 3), components: 3, normalized: true }
+      : plainF32(totalVertices * 3, 3)
+    : null;
   const mergedUv = hasUv ? plainF32(totalVertices * 2, 2) : null;
   const mergedUv1 = hasUv1 ? plainF32(totalVertices * 2, 2) : null;
-  const mergedColor = plainF32(totalVertices * 4, 4);
-  const mergedBatchId = plainF32(totalVertices, 1);
+  const mergedColor: PlainAttribute = compressAttributes
+    ? { array: new Uint8Array(totalVertices * 4), components: 4, normalized: true }
+    : plainF32(totalVertices * 4, 4);
+  const mergedBatchId: PlainAttribute = allBatchInt16
+    ? { array: new Int16Array(totalVertices), components: 1, normalized: false }
+    : plainF32(totalVertices, 1);
   const mergedRect0 = hasAtlas ? plainF32(totalVertices * 4, 4) : null;
   const mergedRect1 = hasAtlasSec ? plainF32(totalVertices * 4, 4) : null;
   const mergedSecUv = hasAtlasSec ? plainF32(totalVertices * 2, 2) : null;
   const mergedTexZ = hasTexZ ? plainF32(totalVertices, 1) : null;
   const mergedIndices = (totalVertices > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices)) as Uint16Array | Uint32Array;
 
-  const tmp = [0, 0, 0];
   let vertexOffset = 0;
   let indexOffset = 0;
 
@@ -467,12 +738,28 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
       const posArr = attrs.position.array;
       const srcComps = attrs.position.components ?? 3;
       const posOut = mergedPos.array as Float32Array;
-      for (let i = 0; i < vCount; i++) {
-        xformPoint(m, posArr[i * srcComps], posArr[i * srcComps + 1], posArr[i * srcComps + 2], tmp);
-        const o = (vertexOffset + i) * posComps;
-        posOut[o] = tmp[0]; posOut[o + 1] = tmp[1]; posOut[o + 2] = tmp[2];
-        // 第 4 分量（w）不是空间轴，原样带过去
-        for (let k = 3; k < posComps; k++) posOut[o + k] = posArr[i * srcComps + k] ?? 0;
+      const m0 = m[0]!, m1 = m[1]!, m2 = m[2]!;
+      const m4 = m[4]!, m5 = m[5]!, m6 = m[6]!;
+      const m8 = m[8]!, m9 = m[9]!, m10 = m[10]!;
+      const m12 = m[12]!, m13 = m[13]!, m14 = m[14]!;
+      if (srcComps === 3 && posComps === 3) {
+        for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
+          const x = posArr[s]!, y = posArr[s + 1]!, z = posArr[s + 2]!;
+          posOut[o] = m0 * x + m4 * y + m8 * z + m12;
+          posOut[o + 1] = m1 * x + m5 * y + m9 * z + m13;
+          posOut[o + 2] = m2 * x + m6 * y + m10 * z + m14;
+        }
+      } else {
+        for (let i = 0; i < vCount; i++) {
+          const s = i * srcComps;
+          const x = posArr[s]!, y = posArr[s + 1]!, z = posArr[s + 2]!;
+          const o = (vertexOffset + i) * posComps;
+          posOut[o] = m0 * x + m4 * y + m8 * z + m12;
+          posOut[o + 1] = m1 * x + m5 * y + m9 * z + m13;
+          posOut[o + 2] = m2 * x + m6 * y + m10 * z + m14;
+          // 第 4 分量（w）不是空间轴，原样带过去
+          for (let k = 3; k < posComps; k++) posOut[o + k] = posArr[s + k] ?? 0;
+        }
       }
     } else if ((attrs.position.components ?? 3) !== posComps) {
       // 混合 3/4 分量且单位矩阵时按 srcComps 步长拷贝前 posComps 分量，避免把 w0 拷进 x1
@@ -488,43 +775,121 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
       copyAttrBlock(mergedPos, attrs.position, vertexOffset, vCount);
     }
 
-    if (nrm && attrs.normal && mergedNorm) {
-      const normArr = attrs.normal.array;
-      const normOut = mergedNorm.array as Float32Array;
-      for (let i = 0; i < vCount; i++) {
-        xformNormal(nrm, normArr[i * 3], normArr[i * 3 + 1], normArr[i * 3 + 2], tmp);
-        const o = (vertexOffset + i) * 3;
-        normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
-      }
-    } else if (mergedNorm && !attrs.normal) {
-      // 这块没带法线：单候选路径会 `computeVertexNormals()` 补，合批路径以前直接
-      // 留 0 —— 一块网格缺法线，合批后整批的漫反射都是 `dot(N, L) = 0`，全黑。
-      // 这里按**这块自己的**位置与索引补算，再跟着同一套 normalMatrix 变换。
-      const local = computeVertexNormals(
-        attrs.position.array,
-        c.index ? (c.index as Uint16Array | Uint32Array) : null,
-        vCount,
-        attrs.position.components ?? 3
-      );
-      const normOut = mergedNorm.array as Float32Array;
-      for (let i = 0; i < vCount; i++) {
-        if (nrm) xformNormal(nrm, local[i * 3], local[i * 3 + 1], local[i * 3 + 2], tmp);
-        else {
-          tmp[0] = local[i * 3];
-          tmp[1] = local[i * 3 + 1];
-          tmp[2] = local[i * 3 + 2];
+    if (mergedNorm) {
+      if (mergedNorm.array instanceof Int16Array) {
+        const normOut = mergedNorm.array;
+        if (nrm && attrs.normal) {
+          const normArr = attrs.normal.array as Float32Array;
+          const n0 = nrm[0]!, n1 = nrm[1]!, n2 = nrm[2]!;
+          const n3 = nrm[3]!, n4 = nrm[4]!, n5 = nrm[5]!;
+          const n6 = nrm[6]!, n7 = nrm[7]!, n8 = nrm[8]!;
+          for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
+            const sx = normArr[s]!, sy = normArr[s + 1]!, sz = normArr[s + 2]!;
+            const tx = n0 * sx + n3 * sy + n6 * sz;
+            const ty = n1 * sx + n4 * sy + n7 * sz;
+            const tz = n2 * sx + n5 * sy + n8 * sz;
+            const lenSq = tx * tx + ty * ty + tz * tz;
+            const scale = lenSq > 0 ? 32767 / Math.sqrt(lenSq) : 32767;
+            const ux = tx * scale, uy = ty * scale, uz = tz * scale;
+            normOut[o] = ux >= 0 ? (ux + 0.5) | 0 : (ux - 0.5) | 0;
+            normOut[o + 1] = uy >= 0 ? (uy + 0.5) | 0 : (uy - 0.5) | 0;
+            normOut[o + 2] = uz >= 0 ? (uz + 0.5) | 0 : (uz - 0.5) | 0;
+          }
+        } else if (!attrs.normal) {
+          const local = computeVertexNormals(
+            attrs.position.array,
+            c.index ? (c.index as Uint16Array | Uint32Array) : null,
+            vCount,
+            attrs.position.components ?? 3
+          );
+          if (nrm) {
+            const n0 = nrm[0]!, n1 = nrm[1]!, n2 = nrm[2]!;
+            const n3 = nrm[3]!, n4 = nrm[4]!, n5 = nrm[5]!;
+            const n6 = nrm[6]!, n7 = nrm[7]!, n8 = nrm[8]!;
+            for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
+              const sx = local[s]!, sy = local[s + 1]!, sz = local[s + 2]!;
+              const tx = n0 * sx + n3 * sy + n6 * sz;
+              const ty = n1 * sx + n4 * sy + n7 * sz;
+              const tz = n2 * sx + n5 * sy + n8 * sz;
+              const lenSq = tx * tx + ty * ty + tz * tz;
+              const scale = lenSq > 0 ? 32767 / Math.sqrt(lenSq) : 32767;
+              const ux = tx * scale, uy = ty * scale, uz = tz * scale;
+              normOut[o] = ux >= 0 ? (ux + 0.5) | 0 : (ux - 0.5) | 0;
+              normOut[o + 1] = uy >= 0 ? (uy + 0.5) | 0 : (uy - 0.5) | 0;
+              normOut[o + 2] = uz >= 0 ? (uz + 0.5) | 0 : (uz - 0.5) | 0;
+            }
+          } else {
+            for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
+              normOut[o] = quantizeNormalI16(local[s]!);
+              normOut[o + 1] = quantizeNormalI16(local[s + 1]!);
+              normOut[o + 2] = quantizeNormalI16(local[s + 2]!);
+            }
+          }
+        } else if (attrs.normal.array instanceof Int16Array) {
+          copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
+        } else {
+          const src = attrs.normal.array as Float32Array;
+          const base = vertexOffset * 3;
+          for (let i = 0, n = Math.min(src.length, vCount * 3); i < n; i++) {
+            const v = src[i]!;
+            const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
+            const scaled = clamped * 32767;
+            normOut[base + i] = scaled >= 0 ? (scaled + 0.5) | 0 : (scaled - 0.5) | 0;
+          }
         }
-        const o = (vertexOffset + i) * 3;
-        normOut[o] = tmp[0]; normOut[o + 1] = tmp[1]; normOut[o + 2] = tmp[2];
+      } else {
+        const normOut = mergedNorm.array as Float32Array;
+        if (nrm && attrs.normal) {
+          const normArr = attrs.normal.array as Float32Array;
+          const n0 = nrm[0]!, n1 = nrm[1]!, n2 = nrm[2]!;
+          const n3 = nrm[3]!, n4 = nrm[4]!, n5 = nrm[5]!;
+          const n6 = nrm[6]!, n7 = nrm[7]!, n8 = nrm[8]!;
+          for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
+            const sx = normArr[s]!, sy = normArr[s + 1]!, sz = normArr[s + 2]!;
+            const tx = n0 * sx + n3 * sy + n6 * sz;
+            const ty = n1 * sx + n4 * sy + n7 * sz;
+            const tz = n2 * sx + n5 * sy + n8 * sz;
+            const lenSq = tx * tx + ty * ty + tz * tz;
+            const inv = lenSq > 0 ? 1 / Math.sqrt(lenSq) : 1;
+            normOut[o] = tx * inv;
+            normOut[o + 1] = ty * inv;
+            normOut[o + 2] = tz * inv;
+          }
+        } else if (!attrs.normal) {
+          const local = computeVertexNormals(
+            attrs.position.array,
+            c.index ? (c.index as Uint16Array | Uint32Array) : null,
+            vCount,
+            attrs.position.components ?? 3
+          );
+          if (nrm) {
+            const n0 = nrm[0]!, n1 = nrm[1]!, n2 = nrm[2]!;
+            const n3 = nrm[3]!, n4 = nrm[4]!, n5 = nrm[5]!;
+            const n6 = nrm[6]!, n7 = nrm[7]!, n8 = nrm[8]!;
+            for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
+              const sx = local[s]!, sy = local[s + 1]!, sz = local[s + 2]!;
+              const tx = n0 * sx + n3 * sy + n6 * sz;
+              const ty = n1 * sx + n4 * sy + n7 * sz;
+              const tz = n2 * sx + n5 * sy + n8 * sz;
+              const lenSq = tx * tx + ty * ty + tz * tz;
+              const inv = lenSq > 0 ? 1 / Math.sqrt(lenSq) : 1;
+              normOut[o] = tx * inv;
+              normOut[o + 1] = ty * inv;
+              normOut[o + 2] = tz * inv;
+            }
+          } else {
+            normOut.set(local, vertexOffset * 3);
+          }
+        } else {
+          copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
+        }
       }
-    } else {
-      copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
     }
 
     copyAttrBlock(mergedUv, attrs.uv, vertexOffset, vCount);
     copyAttrBlock(mergedUv1, attrs.uv1, vertexOffset, vCount);
     copyAttrBlock(mergedTexZ, attrs.aTexCoordZ, vertexOffset, vCount);
-    copyAttrBlock(mergedColor, attrs.aColor, vertexOffset, vCount, 1);
+    copyAttrBlock(mergedColor, attrs.aColor, vertexOffset, vCount, compressAttributes ? 255 : 1);
     copyAttrBlock(mergedBatchId, attrs.aBatchId, vertexOffset, vCount, -1);
     copyAttrBlock(mergedRect0, attrs.aAtlasRect, vertexOffset, vCount);
     copyAttrBlock(mergedRect1, attrs.aAtlasRect1, vertexOffset, vCount);
@@ -532,8 +897,11 @@ function mergeCandidates(candidates: Candidate[]): PrimitiveData {
 
     // index（偏移累加；无索引按序号）
     const idxLen = c.index ? c.indexCount : vCount;
-    for (let k = 0; k < idxLen; k++) {
-      mergedIndices[indexOffset + k] = (c.index ? c.index[k] : k) + vertexOffset;
+    if (c.index) {
+      const ci = c.index;
+      for (let k = 0; k < idxLen; k++) mergedIndices[indexOffset + k] = ci[k]! + vertexOffset;
+    } else {
+      for (let k = 0; k < idxLen; k++) mergedIndices[indexOffset + k] = k + vertexOffset;
     }
     indexOffset += idxLen;
     vertexOffset += vCount;
@@ -623,10 +991,20 @@ function assembleSkeleton(
     }
   }
 
-  attrs.aColor = plainF32(colorData(colorAttr, vertexCount), 4);
-  attrs.aBatchId = batchAttr
-    ? { array: deinterleave(batchAttr).array, components: 1, normalized: false }
-    : plainF32(new Float32Array(vertexCount).fill(-1), 1);
+  const compress = options?.compressAttributes === true;
+  attrs.aColor = compress
+    ? { array: colorDataU8(colorAttr, vertexCount), components: 4, normalized: true }
+    : plainF32(colorData(colorAttr, vertexCount), 4);
+  if (compress) {
+    const rawBatch = batchAttr ? { array: deinterleave(batchAttr).array, components: 1, normalized: false } : null;
+    attrs.aBatchId = compressBatchIdAttr(rawBatch, vertexCount);
+  } else {
+    attrs.aBatchId = batchAttr
+      ? { array: deinterleave(batchAttr).array, components: 1, normalized: false }
+      : plainF32(new Float32Array(vertexCount).fill(-1), 1);
+  }
+  // 法线在骨架阶段保留 Float32，推迟到最终输出（primitiveOf / mergeCandidates 变换后）才一次量化为 Int16，
+  // 避免合批场景先量化再反量化变换再二次量化的双倍 CPU 开销与精度损失。
   if (normalData) attrs.normal = normalData;
   if (uvData) attrs.uv = uvData;
   if (uv1Data) attrs.uv1 = uv1Data;
@@ -672,15 +1050,22 @@ function primitiveOf(
   asm: SkeletonAsm,
   pack: IndexPackage,
   matrix: number[] | null,
-  preIndex?: Uint16Array | Uint32Array | null
+  preIndex?: Uint16Array | Uint32Array | null,
+  compressAttributes = false
 ): PrimitiveData {
   const vertexCount = geo.vertexPackage.verticesCount || 0;
   const index = preIndex !== undefined ? preIndex : indexData(pack);
   const attrs: PrimitiveAttributes = { ...asm.attrs };
   const posStride = attrs.position.components ?? 3;
   // 数据没带法线的三角网格：必须按索引后的连续顶点算，否则法线朝向错乱甚至 NaN 死黑面
-  if (!isLinePrimitive(pack.primitiveType) && pack.primitiveType !== POINT_PRIMITIVE_TYPE && !attrs.normal) {
-    attrs.normal = plainF32(computeVertexNormals(attrs.position.array, index, vertexCount, posStride), 3);
+  if (!isLinePrimitive(pack.primitiveType) && pack.primitiveType !== POINT_PRIMITIVE_TYPE) {
+    if (!attrs.normal) {
+      attrs.normal = compressAttributes
+        ? { array: computeVertexNormalsI16(attrs.position.array, index, vertexCount, posStride), components: 3, normalized: true }
+        : plainF32(computeVertexNormals(attrs.position.array, index, vertexCount, posStride), 3);
+    } else if (compressAttributes && attrs.normal.array instanceof Float32Array && attrs.normal.components === 3) {
+      attrs.normal = { array: encodeNormalsToI16(attrs.normal.array, vertexCount), components: 3, normalized: true };
+    }
   }
   return {
     skeletonName,
@@ -927,6 +1312,7 @@ export function dropCoincidentTriangles(
  */
 export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions = {}): TileGeometryData {
   const batching = options.batching !== false;
+  const compressAttributes = options.compressAttributes === true;
   const skipped: string[] = [];
   const stats: TileGeometryStats = { vertices: 0, instanced: 0, edgeLines: 0, skipped };
 
@@ -968,7 +1354,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
     const isInstanced = asm.instanced && !!geo.vertexPackage.instanceBuffer && (geo.vertexPackage.instanceCount ?? 0) > 0;
     if (isLinePrimitive(pack.primitiveType) || isInstanced) {
       if (isInstanced) stats.instanced++;
-      emit(primitiveOf(name, name, geo, asm, pack, matrix));
+      emit(primitiveOf(name, name, geo, asm, pack, matrix, undefined, compressAttributes));
       placed++;
       return;
     }
@@ -988,7 +1374,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
       placed++;
       return;
     }
-    emit(primitiveOf(name, name, geo, asm, pack, matrix));
+    emit(primitiveOf(name, name, geo, asm, pack, matrix, undefined, compressAttributes));
     placed++;
   };
 
@@ -1025,9 +1411,9 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
       stats.originalMeshes = (stats.originalMeshes ?? 0) + list.length;
       if (list.length === 1) {
         const c = list[0];
-        emit(primitiveOf(c.name, c.name, c.geo, { attrs: c.attrs, packs: [], instanced: false }, c.pack, c.matrix, c.index));
+        emit(primitiveOf(c.name, c.name, c.geo, { attrs: c.attrs, packs: [], instanced: false }, c.pack, c.matrix, c.index, compressAttributes));
       } else {
-        emit(mergeCandidates(list));
+        emit(mergeCandidates(list, compressAttributes));
       }
     }
   }

@@ -110,6 +110,8 @@ export interface S3MDatasetOptions {
    */
   materialQuality?: 'pbr' | 'lambert';
   bakeMercator?: boolean;
+  /** 本数据集是否启用硬件归一化顶点属性压缩（不填则继承图层级 `compressAttributes`，默认 false） */
+  compressAttributes?: boolean;
   /**
    * 是否对该数据集生成几何棱线（CPU 端 EdgesGeometry）。
    * - 不填：跟随全局 `style.edges`
@@ -216,6 +218,8 @@ export class DatasetManager {
     }
   }
   defaultBakeMercator: boolean | undefined = undefined;
+  /** 图层级默认的硬件归一化顶点属性压缩开关（数据集显式指定时优先生效） */
+  defaultCompressAttributes: boolean | undefined = undefined;
 
   /**
    * 图层档位变更：同步给已存在的数据集（它们之后加载的瓦片才用新档位；
@@ -396,6 +400,7 @@ export class DatasetManager {
       waterEffect: ds.waterEffect,
       nonBlockingInit: ds.nonBlockingInit,
       bakeMercator: ds.bakeMercator ?? this.defaultBakeMercator,
+      compressAttributes: ds.compressAttributes ?? this.defaultCompressAttributes,
       authenticate: ds.authenticate ?? authenticate,
       unsupported: ds.unsupported,
       uniforms: uniforms,

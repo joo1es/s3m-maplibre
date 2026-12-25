@@ -283,6 +283,8 @@ export interface BuildTileOptions {
    * 不传 = 用内置常量色（旧行为）。有贴图的水面不受影响（贴图本身已经是「真实参数」）。
    */
   water?: WaterEffect | null;
+  /** 是否启用硬件归一化顶点属性压缩（默认 false，透传给 assembleTileGeometry） */
+  compressAttributes?: boolean;
   /** 内部钩子：异步切片构建期间预占共享纹理引用，防 `breathe()` 间隙被预算淘汰误 dispose */
   pinTexture?: (tex: THREE.Texture) => void;
   /** 内部钩子：释放预占纹理引用（异常取消或登记完成后调用） */
@@ -617,6 +619,7 @@ export async function buildTileObjects(
       bakeMercator: options.bakeMercator,
       tileAnchor: options.tileAnchor,
       tileCenter: options.tileCenter,
+      compressAttributes: options.compressAttributes,
     });
   stats.vertices = assembled.stats.vertices;
   stats.edgeLines = assembled.stats.edgeLines;

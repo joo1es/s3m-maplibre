@@ -179,6 +179,8 @@ new S3MViewer(options?: S3MViewerOptions)
 | `light` | `LightOptions` | — | 场景光照配置，可配环境光与主平行光的颜色、强度、模式与方位角/高度角 |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
 | `useWorker` | `boolean` | `true` | 用 Web Worker 解析经典 `.s3mb` 瓦片（inflate / Draco / MeshOpt 全在 Worker 跑，主线程只做 fetch 与几何组装）；Worker 不可用或崩溃时自动永久降级主线程。S3MBLOCK 路径仍主线程解析 |
+| `compressAttributes` | `boolean` | `false` | 硬件归一化顶点属性压缩（默认关闭，不变式 ①）：`aColor` 用 `Uint8Array×4` normalized（省 75%）、`normal` 用 `Int16Array×3` normalized（省 50%，精度 ~0.002°）、`aBatchId` 在 Int16 范围内用 `Int16Array`（省 50%，超界自动回退 Float32）；典型瓦片总顶点属性显存与 Worker 传输体积省 ~38%，可在数据集级覆盖 |
+| `pickCacheSize` | `number` | `0` | GPU 拾取局部区域缓存边长（像素，默认 `0` 关闭，不变式 ①）。传 `>= 2`（推荐 `32` 或 `64`）时，首次拾取渲染并回读 `P×P` 局部 ID 补丁；相机/画布/场景未变时补丁内连续 Hover 拾取 O(1) 命中，零重绘、零同步 `readPixels` GPU 停顿；瓦片、样式、选区、裁剪与动画变更自动失效缓存 |
 | （随 `useWorker`）纹理解码 | `boolean` | `true` | DXT / CRN / WEBP 纹理解码与 `.s3mb` 解析共用同一个 Worker（`core/TextureDecode.ts` 三方共用同一份实现，WEBP 走可 transfer 的 ImageBitmap）；失败自动回主线程，产物逐字节一致 |
 | （随 `useWorker`）几何组装 | `boolean` | `true` | 顶点解交错 / 法线计算 / 同材质合批合并（`core/TileGeometry.ts`）随解析在 Worker 完成，主线程只做 three 对象包装；Worker 不可用时主线程跑同一份实现，产物一致 |
 | （随 `useWorker`）DXT 压缩直传 | 自动 | 自动 | 宿主 GL 同时支持 `WEBGL_compressed_texture_s3tc`(+srgb) 时，dxt1/dxt5（含 CRN 转码产物）不解码直接 `CompressedTexture` 上传，显存与上传带宽降为 1/4~1/8；块长与 4×4 对齐公式不符、flipY 图集、移动端无扩展时自动回退 RGBA 解码 |

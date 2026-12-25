@@ -149,10 +149,11 @@ export class S3MWorkerClient {
     assemble = false,
     batching = true,
     vertexAttributeDescript?: unknown,
-    transfer = false
+    transfer = false,
+    compressAttributes = false
   ): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
     return this._call(
-      { type: 'parse', buffer, assemble, batching, vertexAttributeDescript },
+      { type: 'parse', buffer, assemble, batching, vertexAttributeDescript, compressAttributes },
       transfer ? [buffer] : undefined
     );
   }
@@ -372,10 +373,11 @@ export class S3MWorkerPool {
     assemble = false,
     batching = true,
     vertexAttributeDescript?: unknown,
-    transfer = false
+    transfer = false,
+    compressAttributes = false
   ): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
     return this._dispatch((w) =>
-      w.parseTile(buffer, assemble, batching, vertexAttributeDescript, transfer && w.verified)
+      w.parseTile(buffer, assemble, batching, vertexAttributeDescript, transfer && w.verified, compressAttributes)
     );
   }
 

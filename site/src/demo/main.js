@@ -603,6 +603,9 @@ const waterEffectOn = new URLSearchParams(window.location.search).get('water') !
 // 注意这里只能在**构造时**生效 —— 图层没有 setMaxTiles / maxTiles 访问器，
 // 运行时 `layer.maxTiles = ...` 只会挂一个内核不读的野字段。
 const maxTilesParam = new URLSearchParams(window.location.search).get('maxTiles');
+const compressAttrsOn = new URLSearchParams(window.location.search).get('compressAttrs') === '1';
+const pickCacheParam = Number(new URLSearchParams(window.location.search).get('pickCache') ?? 0);
+const pickCacheSize = Number.isFinite(pickCacheParam) && pickCacheParam >= 2 ? Math.floor(pickCacheParam) : 0;
 const layerMaxTiles = (() => {
   if (maxTilesParam === null || maxTilesParam === '') return 4096;
   if (/^infinity$/i.test(maxTilesParam.trim())) return Infinity;
@@ -613,6 +616,8 @@ const layerMaxTiles = (() => {
 const layer = new S3MLayer({
   id: 's3m',
   polygonOffset: layerPolygonOffset,
+  compressAttributes: compressAttrsOn,
+  pickCacheSize,
   // 预算要能装下「近处所有可见瓦片」。这个数据集光是根瓦片就有 79 块，
   // 预算给 64 时每帧都在淘汰-重下-再淘汰，子瓦片永远挤不进显示，纹理就永远停在
   // 最粗一级的雪碧图（一栋楼只剩十几像素、再被 uv 平铺几十遍）。

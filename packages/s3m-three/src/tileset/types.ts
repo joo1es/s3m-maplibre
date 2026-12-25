@@ -60,6 +60,8 @@ export type BuildTileFn = (
     tileCenter?: { x: number; y: number; z?: number };
     /** 数据集级水面特效参数（见 S3MTilesetOptions.waterEffect）；null/undefined = 用内置水面材质 */
     water?: WaterEffect | null;
+    /** 硬件归一化顶点属性压缩（默认 false，透传给 buildTileObjects） */
+    compressAttributes?: boolean;
   }
 ) => Promise<{ group: Group; stats: Partial<Stats> }>;
 
@@ -229,7 +231,14 @@ export interface S3MTilesetOptions {
    * Worker 创建失败或崩溃时自动**永久**降级回主线程解析，行为与关闭时完全一致。
    * S3MBLOCK 路径（图集补齐与主线程缓存强耦合）暂不进 Worker，仍主线程解析。
    */
+  /** 是否用 Web Worker 解析经典 `.s3mb` 瓦片（默认开）。 */
   useWorker?: boolean;
+  /**
+   * 是否启用硬件归一化顶点属性压缩（默认 `false`，严守不变式①）：
+   * `aColor` 用 `Uint8Array×4` normalized（省 75%）、`normal` 用 `Int16Array×3` normalized（省 50%）、
+   * `aBatchId` 在 Int16 范围内用 `Int16Array`（省 50%），总体可减少 ~35%~38% 几何显存与 Worker 传输体积。
+   */
+  compressAttributes?: boolean;
   uniforms?: StyleUniforms | null;
   onTile?: (node: TileNode) => void;
   /** 超过 maxTiles 被淘汰时回调，调用方要自己把场景里的对象和拾取表清掉 */

@@ -75,7 +75,7 @@ iServer / 本地目录  →  .scp 配置 + .s3mb 瓦片
 | 正交投影 | ✅ | 可选开关（`projection: 'orthographic'`），默认透视；兼容 MapLibre v5/v6 与 Mapbox 3.x，正交时底图 / 地形 / marker 需 App 退出，见[正交投影](#正交投影) |
 | 可调光照 | ✅ | `setLight()` / `getLight()` 支持动态调整环境光与主平行光的颜色、强度、方位角与高度角，支持 `headlamp`（跟随视角）与 `fixed`（太阳固定世界方位）模式 |
 | 服务鉴权 | ✅ | `authenticate` 钩子：内核发出的全部请求（配置 / 瓦片 / 子图集 / 棱线缓存 / 属性查询）统一改写 URL（加 `?token=`）或附加请求头，支持异步换 token 与 401/403 续期上下文 `{ attempt, lastStatus }`，见[服务鉴权](#服务鉴权authenticate) |
-| 显存与多图层优化 | ✅ | 全局瓦片预算 `totalMaxTiles` 动态分配、纹理引用计数淘汰自动释放 GPU 显存、递归深度释放几何/材质/点云/线框，支持 `evictHidden()` / `trimMemory()` 主动回收隐藏数据集与缓存显存，防止长时间漫游或多图层堆叠爆显存 |
+| 显存与多图层优化 | ✅ | 全局瓦片预算 `totalMaxTiles` 动态分配、纹理引用计数淘汰自动释放 GPU 显存、递归深度释放几何/材质/点云/线框，支持 `evictHidden()` / `trimMemory()` 主动回收隐藏数据集与缓存显存；可选 `compressAttributes: true` 硬件归一化顶点压缩（`aColor` Uint8×4 / `normal` Int16×3 / `aBatchId` Int16，几何显存再省 ~38%）与 `pickCacheSize` Hover 拾取局部区域缓存（消除高频 `readPixels` GPU 停顿） |
 | 生产级调度与排障诊断 | ✅ | `maxGlobalConcurrent` 与可外部注入的共享 `concurrencyPool`（跨 `S3MLayer` / 数据集共用并发池）、`tileTimeoutMs`（可配单瓦片防半开超时，默认 15s）、`tileCache`（可选双表 IndexedDB + Worker 异步落盘缓存，touch 零写放大、裁剪零反序列化、低配额 `QuotaExceededError` 紧急裁剪、Root 最高权重保护）、`getDiagnostics()` 与 `clearTileCache()` |
 | 瓦片同材质合批 | ✅ | 倾斜摄影大瓦片自动合批，大幅降低 DrawCall |
 | 瓦片级放置（切平面尺度校正） | ✅ | `perTilePlacement`（默认开启）：逐瓦片按自身中心纬度计算墨卡托尺度并自动反解拾取坐标，消除大跨度（跨数十至数百公里）下单一切平面带来的米级至公里级尺度累积误差；支持传 `false` 回退旧版行为 |

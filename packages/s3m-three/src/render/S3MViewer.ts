@@ -523,6 +523,7 @@ export class S3MViewer {
     this._datasetManager.defaultLodTransition = this._lodTransition;
     this._datasetManager.defaultFallbackOffset = this._fallbackOffset;
     this._datasetManager.defaultBakeMercator = options.bakeMercator;
+    this._datasetManager.defaultCompressAttributes = options.compressAttributes;
     if (options.totalMaxTiles) this._datasetManager.totalMaxTiles = options.totalMaxTiles;
     this._onRequestRepaint = options.onRequestRepaint ?? (() => {});
     this._getBearing = options.getBearing;
@@ -540,7 +541,10 @@ export class S3MViewer {
     }
     this._featureStyleManager = new FeatureStyleManager(
       () => this.style.floorHeight,
-      () => this._requestRepaint(),
+      () => {
+        this.picker?.invalidateCache();
+        this._requestRepaint();
+      },
       () => {
         if (this._sel.selection) this._sel.syncStyle();
       },
@@ -815,7 +819,7 @@ export class S3MViewer {
     this.camera = new THREE.Camera();
     this.camera.matrixAutoUpdate = false;
 
-    this.picker = new Picker(this.renderer);
+    this.picker = new Picker(this.renderer, { cachePatchSize: this.options.pickCacheSize });
 
     this._styles.applyStyleUniforms();
     for (const ds of this._datasetQueue) void this.addDataset(ds).catch((e) => this.onError(e));
@@ -853,7 +857,7 @@ export class S3MViewer {
     // 新 renderer 的 clippingPlanes 是空的，裁剪状态要重新挂上去
     this._analysis.applyClipping();
     this.picker?.dispose();
-    this.picker = new Picker(this.renderer);
+    this.picker = new Picker(this.renderer, { cachePatchSize: this.options.pickCacheSize });
     // GPU 描边 / 运动模糊 / presenter 的 RT 绑定在旧上下文上，整体丢弃，下一帧按需重建
     this._edges.disposeGpuEdge();
     this._motionBlur?.dispose();
@@ -1052,6 +1056,7 @@ export class S3MViewer {
 
   /** 当地图 CRS 投影切换或宿主 map 挂载后，重新计算场景锚点与各数据集 offset */
   recomputeAnchors(): void {
+    this.picker?.invalidateCache();
     this._datasetManager.recomputeAnchors(this.geo);
     // 锚点变了 → 每块瓦片的 k 与 position 都要重算（关这项功能时是空转，一次遍历都不做）
     this._placement.reapply();
@@ -1074,6 +1079,7 @@ export class S3MViewer {
    * 不会破坏 align='top' 等对齐语义。
    */
   setDatasetHeight(idOrHeight: string | number, heightOffset?: number): void {
+    this.picker?.invalidateCache();
     let id: string;
     let h: number;
     if (typeof idOrHeight === 'number') {
@@ -1110,6 +1116,7 @@ export class S3MViewer {
    * 动态设置指定数据集的垂直对齐基准（'origin' | 'bottom' | 'top' | 'center'）。
    */
   setDatasetAlign(idOrAlign: string | DatasetAlignment, align?: DatasetAlignment): void {
+    this.picker?.invalidateCache();
     let id: string;
     let a: DatasetAlignment;
     if (align === undefined && (idOrAlign === 'origin' || idOrAlign === 'bottom' || idOrAlign === 'top' || idOrAlign === 'center')) {
@@ -1330,21 +1337,25 @@ export class S3MViewer {
     path: number | Path | ArrayLike<number> | Array<[number, number, number]>,
     options: Omit<GPUPathOptions, 'pathId'> = {}
   ): number {
+    this.picker?.invalidateCache();
     return this._paths.bindGPUPath(smid, path, options);
   }
 
   /** 解绑单体的 GPU 路径动画 */
   unbindGPUPath(smid: number): void {
+    this.picker?.invalidateCache();
     this._paths.unbindGPUPath(smid);
   }
 
   /** 手动设置单体在 GPU 路径上的归一化进度（0.0 ~ 1.0） */
   setGPUPathProgress(smid: number, progress: number): void {
+    this.picker?.invalidateCache();
     this._paths.setGPUPathProgress(smid, progress);
   }
 
   /** 设置全局 GPU 路径时间（秒） */
   setGPUPathTime(time: number, autoAdvance = false): void {
+    this.picker?.invalidateCache();
     this._paths.setGPUPathTime(time, autoAdvance);
   }
 
@@ -1750,6 +1761,7 @@ export class S3MViewer {
       this._placement.reapply();
       this._heights.refreshAll();
     }
+    this.picker?.invalidateCache();
     this.onStats(this.stats);
     this._requestRepaint();
   }
@@ -1760,6 +1772,7 @@ export class S3MViewer {
   }
 
   setDatasetVisible(id: string, visible: boolean): void {
+    this.picker?.invalidateCache();
     this._datasetManager.setDatasetVisible(id, visible);
     if (!visible && this._sel.selection?.datasetId === id) this.select(null);
     this._requestRepaint();
@@ -1783,6 +1796,7 @@ export class S3MViewer {
 
   /** @internal 一块瓦片落地：写 userData / 拾取表 / SMID 索引 / 高度 / 棱线 / 样式继承 */
   private _registerTile(node: TileNode, entry: S3MDatasetEntry): void {
+    this.picker?.invalidateCache();
     this._tiles.registerTile(node, entry);
     // 材质一落地就发起预热，而不是等这一帧画完（见 `_prewarmShadingSoon`）。
     this._prewarmShadingSoon();
@@ -1791,6 +1805,7 @@ export class S3MViewer {
 
   /** @internal 瓦片被淘汰：从拾取表与场景里摘掉，并释放几何与材质显存 */
   private _unregisterTile(node: TileNode, entry?: S3MDatasetEntry): void {
+    this.picker?.invalidateCache();
     this._tiles.unregisterTile(node, entry);
   }
 
@@ -2237,6 +2252,7 @@ export class S3MViewer {
 
   /** 裁剪 / 剖切（平面、Box、十字）。传 `null` 取消裁剪 */
   setClipping(opt: ClipOptions | null): void {
+    this.picker?.invalidateCache();
     this._analysis.setClipping(opt);
   }
 
@@ -2294,6 +2310,7 @@ export class S3MViewer {
    * 传 `null` 清空选中；`silent` 为真时不触发 `onPick`。
    */
   select(result: PickResult | null, opts: { silent?: boolean } = {}): void {
+    this.picker?.invalidateCache();
     this._sel.select(result, opts);
   }
 
@@ -2931,6 +2948,9 @@ export class S3MViewer {
     const gpuPathActive = (this.uniforms.uPathTexActive?.value ?? 0) > 0;
     if (gpuPathActive && !this._customPathTime && this.uniforms.uPathTime) {
       this.uniforms.uPathTime.value += 0.016;
+    }
+    if (tilesetChanged || animating || gpuPathActive) {
+      this.picker?.invalidateCache();
     }
 
     this._updateLights();

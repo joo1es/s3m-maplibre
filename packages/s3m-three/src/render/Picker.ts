@@ -189,12 +189,47 @@ const DISCARD_MATERIAL = new THREE.ShaderMaterial({
   toneMapped: false,
 });
 
+export interface PickerOptions {
+  /** 拾取用的渲染目标边长（像素），默认 1 —— 只要点击点那一格 */
+  size?: number;
+  /**
+   * Hover 局部区域缓存边长（像素，默认 0 = 关闭，严守不变式①）。
+   *
+   * 设为 >= 2（推荐 32 或 64）时，首次拾取渲染并回读一块 `P×P` 的局部 ID 补丁并缓存；
+   * 只要相机矩阵、画布尺寸与场景未变，鼠标在补丁范围内连续移动（mousemove / hover）
+   * 直接 O(1) 查表，零场景遍历、零绘制、零同步 `readPixels` GPU 停顿。
+   */
+  cachePatchSize?: number;
+}
+
 export class Picker {
   readonly renderer: THREE.WebGLRenderer;
   /** 拾取用的渲染目标边长（像素），默认 1 —— 只要点击点那一格 */
   readonly size: number;
+  /** Hover 局部区域缓存边长（像素，0 = 未开启缓存） */
+  readonly cachePatchSize: number;
   private target: THREE.WebGLRenderTarget | null = null;
   private readonly buf = new Uint8Array(4);
+  /** 复用 scratch，避免每次 pick() 在热路径分配临时向量/矩阵/数组/Set */
+  private readonly _prevViewport = new THREE.Vector4();
+  private readonly _prevClearColor = new THREE.Color();
+  private readonly _cullCenter = new THREE.Vector3();
+  private readonly _worldToClipScratch = new THREE.Matrix4();
+  private readonly _swapped: Array<[THREE.Object3D, THREE.Material | THREE.Material[]]> = [];
+  private readonly _hidden: THREE.Object3D[] = [];
+  private readonly _instancedPickIds = new Set<number>();
+
+  /** 区域缓存状态（仅 cachePatchSize >= 2 时启用） */
+  private _cacheBuf: Uint8Array | null = null;
+  private readonly _cacheInstancedIds = new Set<number>();
+  private _cacheValid = false;
+  private _cacheScene: THREE.Scene | null = null;
+  private _cacheW = 0;
+  private _cacheH = 0;
+  private _cacheOriginX = 0;
+  private _cacheOriginYgl = 0;
+  private readonly _cacheMvp = new Float64Array(16);
+
   /**
    * 本实例创建过的拾取材质 → 它挂在哪个 mesh 的 userData 上。
    *
@@ -205,9 +240,43 @@ export class Picker {
    */
   private readonly _owned = new Map<THREE.Material, PickUserData>();
 
-  constructor(renderer: THREE.WebGLRenderer, options: { size?: number } = {}) {
+  constructor(renderer: THREE.WebGLRenderer, options: PickerOptions = {}) {
     this.renderer = renderer;
     this.size = Math.max(1, Math.floor(options.size ?? 1));
+    const rawPatch = options.cachePatchSize ?? 0;
+    this.cachePatchSize =
+      Number.isFinite(rawPatch) && rawPatch >= 2 ? Math.min(256, Math.floor(rawPatch)) : 0;
+  }
+
+  /** 主动令局部区域缓存失效（瓦片增删、样式隐藏、剖切或动画变更后调用） */
+  invalidateCache(): void {
+    this._cacheValid = false;
+    this._cacheScene = null;
+  }
+
+  private _decodePixel(
+    buf: Uint8Array,
+    offset: number,
+    instancedIds: Set<number>
+  ): PickHit | null {
+    const r = buf[offset]!;
+    const g = buf[offset + 1]!;
+    const b = buf[offset + 2]!;
+    const a = buf[offset + 3]!;
+    const objectId = r + g * 256 - 1;
+    if (objectId < 0) return null;
+    const rawId = b + a * 256 - 1;
+    return instancedIds.has(objectId)
+      ? { objectId, batchId: -1, instanceIndex: Math.max(0, rawId) }
+      : { objectId, batchId: rawId };
+  }
+
+  private _matchesCachedMatrix(els: ArrayLike<number>): boolean {
+    const cached = this._cacheMvp;
+    for (let i = 0; i < 16; i++) {
+      if (cached[i] !== els[i]) return false;
+    }
+    return true;
   }
 
   private _ensureTarget(size: number): THREE.WebGLRenderTarget {
@@ -249,28 +318,9 @@ export class Picker {
     if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
     if (px < 0 || py < 0 || px >= w || py >= h) return null;
 
-    const target = this._ensureTarget(this.size);
-
     // 点击点落在整块画布的第几行（WebGL 的 y 轴朝上）
     const ygl = h - 1 - py;
-    // 目标里我们读的那一格（size 为偶数时取偏左上那格）
-    const cx = Math.floor(this.size / 2);
-    const cy = Math.floor(this.size / 2);
-    // viewport 尺寸仍是整块画布、原点平移，把 (px, ygl) 挪到目标的 (cx, cy)
-    target.viewport.set(cx - px, cy - ygl, w, h);
 
-    // ---- 拾取粗筛（#29）
-    // 只把「包围球投影可能盖住这个像素」的网格送进 ID pass，其余的这一趟不画。
-    // 1×1 目标已经把片元压到最小，剩下能省的就是整场景的 draw call 与顶点处理
-    // （瓦片的 three 剔除已统一关掉，它自己一个都不会剔）。
-    //
-    // 矩阵口径：直接用宿主喂进来的 world→clip，不能走 three 的 project/unproject ——
-    // 这个相机的 projectionMatrix 已经是完整 MVP，再乘 matrixWorldInverse 会重复一次视图变换。
-    // matrixWorld 沿用上一帧 renderer.render 更新过的值（PickService 也是这个约定），
-    // 这里不再额外遍历整棵树。
-    const ndcX = ((px + 0.5) / w) * 2 - 1;
-    const ndcY = ((ygl + 0.5) / h) * 2 - 1;
-    const cullMargin = 2 / Math.min(w, h); // 1 像素的 NDC 余量，只放大保留范围
     // 本项目自己的相机是**裸 `THREE.Camera`**，`projectionMatrix` 已经是完整 MVP，
     // 再乘 matrixWorldInverse 会重复一次视图变换（#36 实测）。
     // 但 Picker 是公开的：独立 three 场景会传 PerspectiveCamera / OrthographicCamera，
@@ -281,58 +331,90 @@ export class Picker {
       (camera as THREE.OrthographicCamera).isOrthographicCamera !== true;
     const worldToClip = isHostCamera
       ? camera.projectionMatrix
-      : camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse);
-    const cullCenter = new THREE.Vector3();
+      : this._worldToClipScratch.copy(camera.projectionMatrix).multiply(camera.matrixWorldInverse);
+
+    // ---- 区域缓存快路径（O(1) 查表，零场景遍历、零绘制、零 readPixels 停顿）
+    const patchSize = this.cachePatchSize;
+    if (
+      patchSize > 0 &&
+      this._cacheValid &&
+      this._cacheBuf !== null &&
+      this._cacheScene === scene &&
+      this._cacheW === w &&
+      this._cacheH === h
+    ) {
+      const lx = px - this._cacheOriginX;
+      const ly = ygl - this._cacheOriginYgl;
+      if (lx >= 0 && lx < patchSize && ly >= 0 && ly < patchSize && this._matchesCachedMatrix(worldToClip.elements)) {
+        return this._decodePixel(this._cacheBuf, (ly * patchSize + lx) * 4, this._cacheInstancedIds);
+      }
+    }
+
+    const useCache = patchSize > 0;
+    const targetSize = useCache ? patchSize : this.size;
+    const target = this._ensureTarget(targetSize);
+
+    // 目标里我们读的那一格（偶数时取偏左上那格）
+    const cx = targetSize >> 1;
+    const cy = targetSize >> 1;
+    const originX = px - cx;
+    const originYgl = ygl - cy;
+    // viewport 尺寸仍是整块画布、原点平移，把 (px, ygl) 挪到目标的 (cx, cy)
+    target.viewport.set(-originX, -originYgl, w, h);
+
+    // ---- 拾取粗筛（#29）
+    // 只把「包围球投影可能盖住这个像素/补丁」的网格送进 ID pass，其余的这一趟不画。
+    // 缓存补丁模式需把粗筛余量扩大到半个补丁半径，保证补丁边缘的网格不被误剔。
+    const ndcX = ((px + 0.5) / w) * 2 - 1;
+    const ndcY = ((ygl + 0.5) / h) * 2 - 1;
+    const pixelMargin = useCache ? cx + 2 : 1;
+    const cullMargin = (pixelMargin * 2) / Math.min(w, h);
+    const cullCenter = this._cullCenter;
 
     /** true = 确定画不到点击像素，这一趟可以跳过（连材质都不用换） */
     const canSkip = (mesh: THREE.Mesh, prev: THREE.Material | THREE.Material[]): boolean => {
-      // 「包围球可信」由 GeometryBuilder 打标（`sphereTrusted`）。不能再读 frustumCulled：
-      // #36 之后所有瓦片都关掉了 three 的剔除，那个字段恒为 false，读了等于永不粗筛。
-      // 单体平移 / 旋转会让几何跑出原始包围球，那两处会把标记清掉。
       if ((mesh.userData as PickUserData & { sphereTrusted?: boolean }).sphereTrusted !== true) return false;
       if ((mesh as THREE.InstancedMesh).isInstancedMesh) return false;
       if ((mesh.userData as PickUserData).isGaussianSplat === true) return false;
-      // 状态纹理 / GPU 路径 / 交叉淡化 / 选中拔高会在 vertex shader 里搬动顶点
       if (hasPickDisplacement(prev)) return false;
       const geo = mesh.geometry;
       const sphere = geo.boundingSphere;
       if (!sphere || !Number.isFinite(sphere.radius) || sphere.radius < 0) return false;
-      // S3M_BAKED_MERCATOR：顶点由 aMercatorOffset 在 shader 里重算，position 不可信
       if (geo.getAttribute('aMercatorOffset')) return false;
       cullCenter.copy(sphere.center).applyMatrix4(mesh.matrixWorld);
       const radius = sphere.radius * mesh.matrixWorld.getMaxScaleOnAxis();
       return !sphereMayCoverNdcPoint(cullCenter, radius, worldToClip, ndcX, ndcY, cullMargin);
     };
 
-    // ---- 保存渲染器状态
+    // ---- 保存渲染器状态（复用 scratch 对象）
     const prevTarget = renderer.getRenderTarget();
-    const prevViewport = renderer.getViewport(new THREE.Vector4());
+    const prevViewport = renderer.getViewport(this._prevViewport);
     const prevTone = renderer.toneMapping;
     const prevColorSpace = renderer.outputColorSpace;
     const prevAutoClear = renderer.autoClear;
-    const prevClearColor = renderer.getClearColor(new THREE.Color());
+    const prevClearColor = renderer.getClearColor(this._prevClearColor);
     const prevClearAlpha = renderer.getClearAlpha();
 
     // ---- 换材质 & 收集本趟不画的对象（描边/棱线/粗筛剔除）
-    const swapped: Array<[THREE.Object3D, THREE.Material | THREE.Material[]]> = [];
-    const hidden: THREE.Object3D[] = [];
+    const swapped = this._swapped;
+    const hidden = this._hidden;
+    const instancedPickIds = this._instancedPickIds;
+    swapped.length = 0;
+    hidden.length = 0;
+    instancedPickIds.clear();
 
     /** 这棵子树里有没有带 pickId 的可拾取对象 */
     const hasPickableDescendant = (o: THREE.Object3D): boolean => {
-      for (const c of o.children) {
+      const children = o.children;
+      for (let i = 0; i < children.length; i++) {
+        const c = children[i]!;
         if ((c.userData as PickUserData)?.pickId !== undefined) return true;
-        if (hasPickableDescendant(c)) return true;
+        if (c.children.length > 0 && hasPickableDescendant(c)) return true;
       }
       return false;
     };
-    /**
-     * 「这一趟不画」的两种做法：
-     *   - 子树里没有可拾取对象 → 直接 `visible = false`（最省）；
-     *   - 有 → 不能隐藏（three 的可见性是层级的，隐藏父节点会连带把可拾取的子 Mesh
-     *     一起藏掉，拾取直接漏检），改挂一个把顶点推出裁剪空间的丢弃材质。
-     */
     const skipDrawing = (mesh: THREE.Mesh, prev: THREE.Material | THREE.Material[]): void => {
-      if (!hasPickableDescendant(mesh)) {
+      if (mesh.children.length === 0 || !hasPickableDescendant(mesh)) {
         hidden.push(mesh);
         return;
       }
@@ -340,8 +422,6 @@ export class Picker {
       mesh.material = DISCARD_MATERIAL;
     };
 
-    /** 这次拾取里哪些网格是实例化的（它们的 vBatch 编码的是实例序号） */
-    const instancedPickIds = new Set<number>();
     scene.traverseVisible((o) => {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh && !isPointsObject(mesh)) return;
@@ -400,14 +480,10 @@ export class Picker {
       swapped.push([mesh, prev]);
       mesh.material = pm;
     });
-    for (const o of hidden) o.visible = false;
+    for (let i = 0; i < hidden.length; i++) hidden[i]!.visible = false;
 
     let hit: PickHit | null = null;
     try {
-      // 关键：拾取是在「正常渲染帧」之外另开的一趟渲染，
-      // MapLibre / Mapbox 在上一次 draw 之后可能已经改过 GL 状态（深度测试、scissor 等），
-      // 而 three 的状态缓存还停留在自己的上一次 render。
-      // 不重置就会出现深度测试失效 → 命中的是「最后画的」而不是「最前面的」。
       renderer.resetState();
 
       renderer.setRenderTarget(target);
@@ -418,22 +494,35 @@ export class Picker {
       renderer.clear();
       renderer.render(scene, camera);
 
-      renderer.readRenderTargetPixels(target, cx, cy, 1, 1, this.buf);
-
-      const r = this.buf[0];
-      const g = this.buf[1];
-      const b = this.buf[2];
-      const a = this.buf[3];
-      const objectId = r + g * 256 - 1;
-      const rawId = b + a * 256 - 1;
-      if (objectId >= 0) {
-        hit = instancedPickIds.has(objectId)
-          ? { objectId, batchId: -1, instanceIndex: Math.max(0, rawId) }
-          : { objectId, batchId: rawId };
+      if (useCache) {
+        const needed = targetSize * targetSize * 4;
+        if (!this._cacheBuf || this._cacheBuf.length !== needed) {
+          this._cacheBuf = new Uint8Array(needed);
+        }
+        renderer.readRenderTargetPixels(target, 0, 0, targetSize, targetSize, this._cacheBuf);
+        const els = worldToClip.elements;
+        for (let i = 0; i < 16; i++) this._cacheMvp[i] = els[i]!;
+        this._cacheScene = scene;
+        this._cacheW = w;
+        this._cacheH = h;
+        this._cacheOriginX = originX;
+        this._cacheOriginYgl = originYgl;
+        this._cacheInstancedIds.clear();
+        for (const id of instancedPickIds) this._cacheInstancedIds.add(id);
+        this._cacheValid = true;
+        hit = this._decodePixel(this._cacheBuf, (cy * targetSize + cx) * 4, this._cacheInstancedIds);
+      } else {
+        renderer.readRenderTargetPixels(target, cx, cy, 1, 1, this.buf);
+        hit = this._decodePixel(this.buf, 0, instancedPickIds);
       }
     } finally {
-      for (const [obj, mat] of swapped) (obj as THREE.Mesh).material = mat;
-      for (const o of hidden) o.visible = true;
+      for (let i = 0; i < swapped.length; i++) {
+        const pair = swapped[i]!;
+        (pair[0] as THREE.Mesh).material = pair[1];
+      }
+      for (let i = 0; i < hidden.length; i++) hidden[i]!.visible = true;
+      swapped.length = 0;
+      hidden.length = 0;
       renderer.setRenderTarget(prevTarget);
       renderer.setViewport(prevViewport);
       renderer.toneMapping = prevTone;
@@ -447,6 +536,8 @@ export class Picker {
   }
 
   dispose(): void {
+    this.invalidateCache();
+    this._cacheBuf = null;
     this.target?.dispose();
     this.target = null;
     for (const [mat, ud] of this._owned) {
@@ -464,6 +555,7 @@ export class Picker {
    * 运行中反复进出的，堆到卸载才统一释放等于一直涨。
    */
   releasePickMaterial(mesh: THREE.Object3D): void {
+    this.invalidateCache();
     const ud = mesh.userData as PickUserData;
     const mat = ud.pickMaterial;
     if (!mat) return;

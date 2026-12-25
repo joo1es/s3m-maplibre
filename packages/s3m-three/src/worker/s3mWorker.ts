@@ -36,6 +36,7 @@ type ParseRequest = {
   assemble?: boolean;
   batching?: boolean;
   vertexAttributeDescript?: unknown;
+  compressAttributes?: boolean;
 };
 type BlockRequest = { type: 'block'; id: number; buffer: ArrayBuffer };
 type TexblockRequest = { type: 'texblock'; id: number; buffer: ArrayBuffer };
@@ -169,7 +170,11 @@ ctx.onmessage = async (e: MessageEvent<Request>) => {
     if (msg.type === 'parse') {
       const tile = await parseS3MB(msg.buffer, { vertexAttributeDescript: msg.vertexAttributeDescript });
       const geometry = msg.assemble
-        ? assembleTileGeometry(tile, { batching: msg.batching, vertexAttributeDescript: msg.vertexAttributeDescript })
+        ? assembleTileGeometry(tile, {
+            batching: msg.batching,
+            vertexAttributeDescript: msg.vertexAttributeDescript,
+            compressAttributes: msg.compressAttributes,
+          })
         : undefined;
       const transfer = mergeTransfer(
         collectTransferables(tile),

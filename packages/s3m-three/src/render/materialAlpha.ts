@@ -61,13 +61,16 @@ export function isTransparentMaterial(input: MaterialAlphaInput): boolean {
  * 顶点数在几千到几万量级，一次线性扫描即可；只在建材质时算一次（每个 primitive 一次）。
  * 没有 alpha 分量（老数据的 RGB）按 1 处理 —— 不能因为读不到就当成 0，那会整片全透明。
  */
-export function minVertexAlpha(color: { array: ArrayLike<number>; components?: number } | undefined): number {
+export function minVertexAlpha(
+  color: { array: ArrayLike<number>; components?: number; normalized?: boolean } | undefined
+): number {
   if (!color || !color.array || color.array.length === 0) return 1;
   const comp = color.components ?? 4;
   if (comp < 4) return 1;
+  const scale = color.normalized && color.array instanceof Uint8Array ? 1 / 255 : 1;
   let min = 1;
   for (let i = 3; i < color.array.length; i += comp) {
-    const a = color.array[i]!;
+    const a = color.array[i]! * scale;
     if (a < min) min = a;
     if (min <= 0.999) return min; // 已经确定要透明，提前退出
   }

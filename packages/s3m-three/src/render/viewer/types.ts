@@ -235,6 +235,18 @@ export interface S3MViewerOptions {
   unsupported?: UnsupportedPolicy;
   /** 是否用 Web Worker 解析经典 .s3mb 瓦片（默认开，崩溃自动降级主线程），见 S3MTilesetOptions.useWorker */
   useWorker?: boolean;
+  /**
+   * 是否启用硬件归一化顶点属性压缩（默认 `false`，严守不变式①）：
+   * `aColor` 用 `Uint8Array×4` normalized（-75%）、`normal` 用 `Int16Array×3` normalized（-50%）、
+   * `aBatchId` 在 Int16 范围内用 `Int16Array`（-50%），总体可减少约 35%~38% 几何显存与 Worker 传输体积。
+   */
+  compressAttributes?: boolean;
+  /**
+   * GPU 拾取局部区域缓存边长（像素，默认 `0` = 关闭，严守不变式①）。
+   * 设为 >= 2（推荐 32 或 64）时，首次拾取渲染并回读 `P×P` 局部补丁并缓存；
+   * 相机、画布与场景未变时区域内连续 hover 拾取 O(1) 命中，消除每帧 `readPixels` GPU 停顿。
+   */
+  pickCacheSize?: number;
   /** LOD 切换范围缩放系数（默认 1.0），> 1 更倾向保留粗模，< 1 提前换细模 */
   lodRangeScale?: number;
   /**

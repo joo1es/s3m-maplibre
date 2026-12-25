@@ -105,8 +105,9 @@ export function buildSplatMesh(
   } else if (prim.attributes.aColor) {
     const src = prim.attributes.aColor;
     const comp = src.components ?? 4;
+    const scale = src.normalized && src.array instanceof Uint8Array ? 1 / 255 : 1;
     for (let i = 0; i < count; i++) {
-      for (let k = 0; k < Math.min(comp, 4); k++) rgba[i * 4 + k] = src.array[i * comp + k]!;
+      for (let k = 0; k < Math.min(comp, 4); k++) rgba[i * 4 + k] = src.array[i * comp + k]! * scale;
     }
   }
   geo.setAttribute('iColor', new THREE.InstancedBufferAttribute(rgba, 4));

@@ -162,6 +162,8 @@ new S3MLayer(options?: S3MLayerOptions)
 | `totalMaxTiles` | `number` | — | 多数据集全局瓦片总预算，在可见数据集间动态均衡分配配额，防止多图层叠合爆显存 |
 | `light` | `LightOptions` | — | 场景光照配置（环境光、主光、方位角、高度角及 headlamp/fixed 模式） |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
+| `compressAttributes` | `boolean` | `false` | 硬件归一化顶点属性压缩（默认关闭，不变式 ①）：`aColor` 用 `Uint8Array×4` normalized（省 75%）、`normal` 用 `Int16Array×3` normalized（省 50%）、`aBatchId` 自动用 `Int16Array`（超界回退 Float32），典型瓦片顶点属性显存与 Worker 传输体积省 ~38%，数据集级可覆盖 |
+| `pickCacheSize` | `number` | `0` | GPU 拾取局部区域缓存边长（像素，默认 `0` 关闭，不变式 ①）。推荐 `32` / `64`，用于高频 `mousemove` 悬停拾取：区域内 O(1) 查表，消除同步 `readPixels` GPU 停顿；相机、瓦片、样式、选区、裁剪与动画变化时自动失效 |
 | `perTilePlacement` | `boolean` | `true` | 瓦片级切平面放置与拾取反解（**默认开启**）。每块瓦片用自身中心纬度计算墨卡托比例并反解拾取，消除大跨度（距场景锚点 20 km 处约 26 m）下的累积尺度误差。可传 `false` 回退旧版行为 |
 | `bakeMercator` | `boolean` | `undefined`（自动） | 全球大尺度下逐顶点烘焙精确 Web 墨卡托偏移（Issue #15）。消除大范围单瓦片内因墨卡托纬度非线性缩放导致的视差游动与呼吸效应。默认 `undefined`：根半径 > 25 km 时自动启用，<= 25 km 保持关闭（顶点缓冲逐字节与旧版相同）。传 `true` / `false` 强制开关 |
 | `lodRangeScale` | `number` | `1.0` | LOD 切换距离缩放系数，> 1 更倾向保留粗模，< 1 提前细化 |

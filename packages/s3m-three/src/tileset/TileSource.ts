@@ -71,6 +71,8 @@ export interface TileSourceHost {
   groupCacheLimit?(): number;
   /** 是否允许走 Worker 解析（`useWorker` 选项） */
   useWorker(): boolean;
+  /** 是否启用硬件归一化顶点属性压缩（默认 false） */
+  compressAttributes?(): boolean;
   /** config 里声明的顶点属性语义，透传给解析器 */
   vertexAttributeDescript(): ParsedTile['vertexAttributeDescript'];
   /** 可选本地持久化瓦片缓存（默认 null = 不启用） */
@@ -260,8 +262,17 @@ export class TileSource {
   async parseClassicTile(buffer: ArrayBuffer): Promise<{ tile: ParsedTile; geometry?: TileGeometryData }> {
     const desc = this.host.vertexAttributeDescript();
     const canTransfer = this._freshBuffers.has(buffer);
+    const compress = this.host.compressAttributes?.() === true;
     return this._withWorker(
-      (c) => c.parseTile(buffer, true, true, desc, canTransfer && Boolean((c as { verified?: boolean }).verified)),
+      (c) =>
+        c.parseTile(
+          buffer,
+          true,
+          true,
+          desc,
+          canTransfer && Boolean((c as { verified?: boolean }).verified),
+          compress
+        ),
       async () => {
         if (buffer.byteLength === 0 && canTransfer) throw new DetachedTransferFallbackError();
         return { tile: await parseS3MB(buffer, { vertexAttributeDescript: desc }) };

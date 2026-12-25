@@ -666,6 +666,8 @@ export class S3MTileset {
   private readonly _groupCache = new Map<string, S3MBlockGroupSet>();
   /** 是否允许走 Worker 解析经典 .s3mb（`useWorker` 选项，默认开） */
   private readonly _useWorker: boolean;
+  /** 是否启用硬件归一化顶点属性压缩（`compressAttributes` 选项，默认关） */
+  private readonly _compressAttributes: boolean;
   /** 显式锚点覆盖（opt-in），见 S3MTilesetOptions.anchorOverride */
   private readonly _anchorOverride: AnchorOverride | null;
   /** 原始 .scp 的空间参考；下划线开头，不进公共字段快照 */
@@ -700,6 +702,7 @@ export class S3MTileset {
 
     // Worker 解析开关：构造期快照，运行中不变
     this._useWorker = options.useWorker !== false;
+    this._compressAttributes = options.compressAttributes === true;
     // 渲染层可注入：Node 环境下不需要 three，也能跑 URL / 解析链路
     this._bakeMercator = options.bakeMercator;
     this._polygonOffset = options.polygonOffset;
@@ -810,6 +813,7 @@ export class S3MTileset {
         groupCache: this._groupCache,
         groupCacheLimit: () => self._maxGroupCache,
         useWorker: () => self._useWorker,
+        compressAttributes: () => self._compressAttributes,
         vertexAttributeDescript: () => self.config?.vertexAttributeDescript,
         tileCache: () => self._tileCache,
         classicParser: (buffer) => self._parseClassicTile(buffer),
@@ -1514,6 +1518,7 @@ export class S3MTileset {
           bakeMercator: shouldBake,
           tileAnchor: this.anchor,
           tileCenter: lod?.boundingSphere?.center,
+          compressAttributes: this._compressAttributes,
         });
         if (this._disposed || tileCtrl.signal.aborted) return;
       }
@@ -1534,6 +1539,7 @@ export class S3MTileset {
         tileAnchor: this.anchor,
         tileCenter: lod?.boundingSphere?.center,
         water: this._waterEffect,
+        compressAttributes: this._compressAttributes,
         pinTexture: (tex: Texture) => this._budget.pinTexture(tex),
         unpinTexture: (tex: Texture) => this._budget.unpinTexture(tex),
         onTextureReplaced: (k: string, prev: Texture) => this._budget.onTextureReplaced(k, prev),
