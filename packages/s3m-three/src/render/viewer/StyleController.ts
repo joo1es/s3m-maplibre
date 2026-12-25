@@ -89,6 +89,8 @@ export interface StyleHost {
   /** 切棱线画法（`setStyle` 里 edges 变化时同步） */
   setEdges(edges: EdgesOption, transition?: TransitionOptions): void;
   select(result: import('./types.js').PickResult | null, opts?: { silent?: boolean }): void;
+  /** 拾取几何发生变化（如 selectElevation）时失效 GPU 拾取区域缓存 */
+  invalidatePickCache?(): void;
   /** 重绘信号：走宿主的公共 triggerRepaint */
   requestRepaint(): void;
 }
@@ -313,6 +315,7 @@ export class StyleController {
     }
     if (key === 'selectElevation' || key === 'selectColor' || key === 'selectOpacity') {
       this.host.sel.syncStyle();
+      if (key === 'selectElevation') this.host.invalidatePickCache?.();
     }
     if (
       key === 'edgeColor' ||
@@ -368,6 +371,7 @@ export class StyleController {
       // 颜色 / 粗细 / 外推距离 / 外扩厚度都只是 uniform，拖着滑块逐帧改也不重建几何
       this.host.edges.refreshLines();
     }
+    if ('selectElevation' in patch) this.host.invalidatePickCache?.();
     if (this.host.sel.selection) {
       // 换描边画法要重建几何；颜色 / 粗细 / 拔高只是 uniform，拖着滑块也不卡
       if ('outline' in patch || 'outlineStyle' in patch) this.host.select(this.host.sel.selection, { silent: true });

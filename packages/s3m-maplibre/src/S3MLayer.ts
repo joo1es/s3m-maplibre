@@ -100,6 +100,7 @@ const VIEWER_METHODS = [
   'getAllMeshes', 'flushOverrides', '_applyOverridesToMesh',
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
   'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setMaxGlobalConcurrent', 'setTileTimeoutMs', 'setAnisotropyCap', 'setMaxTextureSize',
+  'setPickCacheSize', 'invalidatePickCache',
   'setCalmWhileInteracting',
   'getBounds', 'getDiagnostics', 'clearTileCache', 'evictHidden', 'trimMemory',
 ] as const;
@@ -108,7 +109,7 @@ const VIEWER_READONLY_PROPS = [
   'lodTransition', 'materialQuality', 'colorPipeline', 'depthMode', 'motionBlur', 'presenter',
   'overlay', 'clipping', 'groundManager',
   'lodRangeScale', 'lodPixelRatioCap', 'maxImageCache', 'maxTriangles', 'maxMemory', 'maxGlobalConcurrent', 'tileTimeoutMs',
-  'anisotropyCap', 'maxTextureSize',
+  'anisotropyCap', 'maxTextureSize', 'pickCacheSize',
   'renderer', 'scene', 'camera', 'picker', 'uniforms', 'style',
   'outlineMaterial', 'lineShared', 'edgeMaterial', 'selectionEdgeMaterial',
   'datasets', 'attributeQuery', 'fps', 'stats',

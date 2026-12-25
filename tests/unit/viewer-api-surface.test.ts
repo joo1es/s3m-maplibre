@@ -48,6 +48,8 @@ const PUBLIC_METHODS = [
   'clearTileCache', 'getDiagnostics', 'maxGlobalConcurrent', 'setMaxGlobalConcurrent',
   // tileTimeoutMs / setTileTimeoutMs / evictHidden / trimMemory：单瓦片超时配置与隐藏态显存回收（新增能力）
   'evictHidden', 'setTileTimeoutMs', 'tileTimeoutMs', 'trimMemory',
+  // pickCacheSize / setPickCacheSize / invalidatePickCache：GPU 拾取局部区域缓存运行时控制（新增能力）
+  'invalidatePickCache', 'pickCacheSize', 'setPickCacheSize',
   'registerGPUPath', 'removeDataset', 'removeFeatureStyle', 'renderFrame', 'resolveDepthMode', 'restoreContext',
   'rotateFeature', 'rotateFeatureBy', 'sceneAnchor', 'select',   'setAnisotropyCap', 'setAttributeSource', 'setColorPipeline', 'setCullRefine', 'setDatasetAlign', 'setDatasetHeight', 'setDatasetVisible', 'setDatasetRenderOrder', 'setDepthMode', 'setEdges',
   'setClipping', 'setEnvironment', 'setExcavationBounds', 'setFeatureStyle', 'setFeaturesStyle', 'setFilter',

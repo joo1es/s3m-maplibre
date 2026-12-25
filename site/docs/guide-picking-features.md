@@ -8,22 +8,25 @@ BIM 与城市三维模型的核心价值在于「**单体化交互**」：点击
 
 传统的射线求交（Raycaster）在百万级三角面场景里很容易卡顿。本库内置了**离屏 GPU PickID 通道**：渲染时把每个单体的 `pickId` 编码进小尺寸离屏缓冲，点选时只需 `readPixels` 读取鼠标下 1 个像素即可 O(1) 反查出：
 
-- `id`：单体 `SMID`
+- `smid`：单体 `SMID`（无单体化数据时为 `null`）
 - `datasetId`：所属数据集 ID
-- `worldPosition` / `lngLat`：命中点的三维坐标与经纬度
+- `point` / `lngLat` / `altitude`：命中点的三维坐标、经纬度与高程
 
 ```ts [picking.ts]
 // 方式一：构造图层时直接绑定 onPick 回调
 const layer = new S3MLayer({
   id: 'cbd',
   pickable: true,
+  // 高频 hover 场景推荐开启局部区域缓存（如 32 或 64 像素）：
+  // 区域内连续 mousemove O(1) 查表，消除每帧同步 readPixels GPU 停顿
+  pickCacheSize: 32,
   onPick: (hit) => {
     if (!hit) {
-      layer.clearSelection();
+      layer.select(null);
       return;
     }
-    console.log('点击命中:', hit.datasetId, 'SMID =', hit.id, hit.lngLat);
-    layer.select(hit.id, hit.datasetId);
+    console.log('点击命中:', hit.datasetId, 'SMID =', hit.smid, hit.lngLat);
+    layer.select(hit);
   },
 });
 
@@ -32,10 +35,14 @@ map.on('mousemove', (e) => {
   const hit = layer.pickFromEvent(e);
   map.getCanvas().style.cursor = hit ? 'pointer' : '';
 });
+
+// 运行时按需开关区域缓存，或外部修改场景后主动失效
+layer.setPickCacheSize(64);
+layer.invalidatePickCache();
 ```
 
 > [!TIP]
-> **跨瓦片选中重放**：同一栋建筑可能跨越多个 LOD 瓦片。当你调用 `layer.select(smid)` 后，即使镜头拉近加载了更精细的子瓦片，内核也会在新瓦片落地时自动重放选中高亮与轮廓描边，不会因为切换 LOD 而丢失选中态。
+> **跨瓦片选中重放与缓存失效**：同一栋建筑可能跨越多个 LOD 瓦片。当你调用 `layer.select(hit)` 后，即使镜头拉近加载了更精细的子瓦片，内核也会在新瓦片落地时自动重放选中高亮与轮廓描边；开启 `pickCacheSize` 后，相机移动、瓦片更新、单体样式、选中拔高（`selectElevation`）、裁剪与动画变更均会自动失效缓存。
 
 ---
 
@@ -62,12 +69,12 @@ layer.flyToFeature(1042, { zoom: 17, pitch: 60 });
 
 ```ts [feature-style.ts]
 // 批量给指定单体上色、透明度、或垂直抬高（例如爆炸图 / 楼层抽出）
-layer.setFeatureStyle(1042, { color: '#ef4444', opacity: 1.0, heightOffset: 12 });
-layer.setFeatureStyle(1043, { visible: false }); // 隐藏单个构件
+layer.setFeatureStyle(1042, { color: '#ef4444', opacity: 1.0, elevation: 12 });
+layer.setFeatureStyle(1043, { hidden: true }); // 隐藏单个构件
 
 // 批量重置
-layer.clearFeatureStyle(1042);
-layer.clearAllFeatureStyles();
+layer.removeFeatureStyle(1042);
+layer.clearFeatureStyles();
 ```
 
 > [!IMPORTANT]
@@ -80,30 +87,24 @@ layer.clearAllFeatureStyles();
 本库在架构上坚持「**几何锚点在库内，业务字段映射在外部**」——这样你既可以对接 SuperMap iServer 的数据服务，也可以直接对接自己的 PostgreSQL / REST API / 实时物联网告警流：
 
 ```ts [field-driven.ts]
-// 假设从业务接口拿到了「SMID → 能耗等级」映射
+// 假设从业务接口拿到了「SMID → 能耗等级」映射，可直接通过 setFeaturesStyle 批量下发
 const energyBySmid = new Map<number, number>([
   [1001, 25],
   [1002, 78],
   [1003, 95],
 ]);
 
-// 按数值区间动态着色（绿色低能耗 → 红色高能耗）
-layer.setFieldColor(energyBySmid, {
-  stops: [
-    [0, '#22c55e'],
-    [60, '#f59e0b'],
-    [90, '#ef4444'],
-  ],
-});
-
-// 过滤：只显示能耗 >= 60 的高耗能建筑
-layer.setFieldFilter(energyBySmid, (val) => val >= 60);
-
-// 抬高：把重点告警建筑向上弹出 15 米
-layer.setFieldLift(energyBySmid, (val) => (val >= 90 ? 15 : 0));
+layer.setFeaturesStyle(
+  [...energyBySmid.entries()].map(([smid, val]) => ({
+    smid,
+    color: val >= 90 ? '#ef4444' : val >= 60 ? '#f59e0b' : '#22c55e',
+    hidden: val < 60,
+    elevation: val >= 90 ? 15 : 0,
+  }))
+);
 ```
 
-如果你的属性直接托管在 SuperMap iServer 数据服务上，也可以直接使用 `s3m-three` 内置的 `queryIServerAttributes` 便利工具按 `SMID` 拉取属性表，详见 **[s3m-three API · 业务字段](./three.md#业务字段锚点在库内对应关系在外部)**。
+如果你的属性直接托管在 SuperMap iServer 数据服务上，也可以配置 `attributes` 后直接使用内置的 `colorByField()`、`filterByField()`、`elevateByField()` 或 `AttributeQuery` 工具按 `SMID` 拉取属性表，详见 **[s3m-three API · 业务字段](./three.md#业务字段锚点在库内对应关系在外部)**。
 
 ---
 

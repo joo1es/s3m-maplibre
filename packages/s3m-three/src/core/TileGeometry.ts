@@ -62,7 +62,24 @@ const U8_TO_F32 = new Float32Array(256);
 for (let i = 0; i < 256; i++) U8_TO_F32[i] = i / 255;
 
 /** 复用累加缓冲：compressAttributes 计算 Int16 归一化法线时避免分配长命 Float32Array */
+const NORM_SCRATCH_MAX_KEEP = 65536 * 3;
 let _normAccumScratch = new Float32Array(0);
+
+/** @internal 单测探针：观测模块级法线累加 scratch 当前驻留长度 */
+export function _getNormAccumScratchLength(): number {
+  return _normAccumScratch.length;
+}
+
+/** 根据源属性数据类型返回归一化缩放系数，确保非 Float32 归一化法线（如 u8/i8/i16）在合批/量化前不失真 */
+function normalScaleOf(attr: PlainAttribute): number {
+  const arr = attr.array;
+  if (arr instanceof Float32Array) return 1;
+  if (arr instanceof Int16Array) return 1 / 32767;
+  if (arr instanceof Int8Array) return 1 / 127;
+  if (arr instanceof Uint8Array) return attr.normalized ? 1 / 255 : 1;
+  if (arr instanceof Uint16Array) return attr.normalized ? 1 / 65535 : 1;
+  return 1;
+}
 
 function quantizeNormalI16(v: number): number {
   const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
@@ -70,11 +87,13 @@ function quantizeNormalI16(v: number): number {
   return scaled >= 0 ? (scaled + 0.5) | 0 : (scaled - 0.5) | 0;
 }
 
-function encodeNormalsToI16(src: Float32Array, vertexCount: number): Int16Array {
-  const len = vertexCount * 3;
-  const out = new Int16Array(len);
+function encodeNormalsToI16(src: PlainAttribute, vertexCount: number): Int16Array {
+  const arr = src.array;
+  const scale = normalScaleOf(src);
+  const len = Math.min(arr.length, vertexCount * 3);
+  const out = new Int16Array(vertexCount * 3);
   for (let i = 0; i < len; i++) {
-    const v = src[i]!;
+    const v = arr[i]! * scale;
     const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
     const scaled = clamped * 32767;
     out[i] = scaled >= 0 ? (scaled + 0.5) | 0 : (scaled - 0.5) | 0;
@@ -459,6 +478,10 @@ function computeVertexNormalsI16(
       out[o + 2] = sz >= 0 ? (sz + 0.5) | 0 : (sz - 0.5) | 0;
     }
   }
+  // 超过高水位（> 65536 顶点）用完即释放，防止单块超重瓦片在主线程与各 Worker 中永久驻留数 MB
+  if (_normAccumScratch.length > NORM_SCRATCH_MAX_KEEP) {
+    _normAccumScratch = new Float32Array(0);
+  }
   return out;
 }
 
@@ -779,12 +802,13 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
       if (mergedNorm.array instanceof Int16Array) {
         const normOut = mergedNorm.array;
         if (nrm && attrs.normal) {
-          const normArr = attrs.normal.array as Float32Array;
+          const normArr = attrs.normal.array;
+          const srcScale = normalScaleOf(attrs.normal);
           const n0 = nrm[0]!, n1 = nrm[1]!, n2 = nrm[2]!;
           const n3 = nrm[3]!, n4 = nrm[4]!, n5 = nrm[5]!;
           const n6 = nrm[6]!, n7 = nrm[7]!, n8 = nrm[8]!;
           for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
-            const sx = normArr[s]!, sy = normArr[s + 1]!, sz = normArr[s + 2]!;
+            const sx = normArr[s]! * srcScale, sy = normArr[s + 1]! * srcScale, sz = normArr[s + 2]! * srcScale;
             const tx = n0 * sx + n3 * sy + n6 * sz;
             const ty = n1 * sx + n4 * sy + n7 * sz;
             const tz = n2 * sx + n5 * sy + n8 * sz;
@@ -828,10 +852,11 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
         } else if (attrs.normal.array instanceof Int16Array) {
           copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
         } else {
-          const src = attrs.normal.array as Float32Array;
+          const src = attrs.normal.array;
+          const srcScale = normalScaleOf(attrs.normal);
           const base = vertexOffset * 3;
           for (let i = 0, n = Math.min(src.length, vCount * 3); i < n; i++) {
-            const v = src[i]!;
+            const v = src[i]! * srcScale;
             const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
             const scaled = clamped * 32767;
             normOut[base + i] = scaled >= 0 ? (scaled + 0.5) | 0 : (scaled - 0.5) | 0;
@@ -840,12 +865,13 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
       } else {
         const normOut = mergedNorm.array as Float32Array;
         if (nrm && attrs.normal) {
-          const normArr = attrs.normal.array as Float32Array;
+          const normArr = attrs.normal.array;
+          const srcScale = normalScaleOf(attrs.normal);
           const n0 = nrm[0]!, n1 = nrm[1]!, n2 = nrm[2]!;
           const n3 = nrm[3]!, n4 = nrm[4]!, n5 = nrm[5]!;
           const n6 = nrm[6]!, n7 = nrm[7]!, n8 = nrm[8]!;
           for (let i = 0, s = 0, o = vertexOffset * 3; i < vCount; i++, s += 3, o += 3) {
-            const sx = normArr[s]!, sy = normArr[s + 1]!, sz = normArr[s + 2]!;
+            const sx = normArr[s]! * srcScale, sy = normArr[s + 1]! * srcScale, sz = normArr[s + 2]! * srcScale;
             const tx = n0 * sx + n3 * sy + n6 * sz;
             const ty = n1 * sx + n4 * sy + n7 * sz;
             const tz = n2 * sx + n5 * sy + n8 * sz;
@@ -881,7 +907,16 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
             normOut.set(local, vertexOffset * 3);
           }
         } else {
-          copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
+          const srcScale = normalScaleOf(attrs.normal);
+          if (srcScale === 1) {
+            copyAttrBlock(mergedNorm, attrs.normal, vertexOffset, vCount);
+          } else {
+            const src = attrs.normal.array;
+            const base = vertexOffset * 3;
+            for (let i = 0, n = Math.min(src.length, vCount * 3); i < n; i++) {
+              normOut[base + i] = src[i]! * srcScale;
+            }
+          }
         }
       }
     }
@@ -1063,8 +1098,8 @@ function primitiveOf(
       attrs.normal = compressAttributes
         ? { array: computeVertexNormalsI16(attrs.position.array, index, vertexCount, posStride), components: 3, normalized: true }
         : plainF32(computeVertexNormals(attrs.position.array, index, vertexCount, posStride), 3);
-    } else if (compressAttributes && attrs.normal.array instanceof Float32Array && attrs.normal.components === 3) {
-      attrs.normal = { array: encodeNormalsToI16(attrs.normal.array, vertexCount), components: 3, normalized: true };
+    } else if (compressAttributes && !(attrs.normal.array instanceof Int16Array) && attrs.normal.components === 3) {
+      attrs.normal = { array: encodeNormalsToI16(attrs.normal, vertexCount), components: 3, normalized: true };
     }
   }
   return {

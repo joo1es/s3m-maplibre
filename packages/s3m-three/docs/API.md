@@ -176,11 +176,17 @@ new S3MViewer(options?: S3MViewerOptions)
 | `tileTimeoutMs` | `number` | `15000` | 单块瓦片与 `.texblock` 子图集下载防半开连接超时（毫秒）。内网代理卡尾包时可设 `6000~8000` 快速熔断重试；`<= 0` 或非有限值归一为 `15000` |
 | `tileCache` | `boolean \| IndexedDBTileCacheOptions \| TileCache` | `undefined` | 本地持久化瓦片缓存（默认关闭）。传 `true` 或配置对象开启内置双表 IndexedDB（`tiles` + `meta`，touch 零写放大、裁剪零反序列化、遇 `QuotaExceededError` 紧急裁掉最旧 50% 叶子并重试）+ Worker 异步落盘缓存（自动剥离动态 token，按「叶子 0 → 共享图集 1 → Root 根瓦片 2」分层加权 LRU 淘汰） |
 | `totalMaxTiles` | `number` | — | 多数据集全局驻留瓦片总预算；开启后在可见数据集间动态均衡分配，防止叠加爆显存 |
+| `lightingPreset` | `'default' \| 'supermap'` | `'default'` | 光照预设；`'supermap'` 对齐官方 iClient3D 观感（同时切到 `direct` 颜色管线），显式 `light` 字段仍优先生效 |
 | `light` | `LightOptions` | — | 场景光照配置，可配环境光与主平行光的颜色、强度、模式与方位角/高度角 |
+| `toneMapping` | `THREE.ToneMapping` | `THREE.NoToneMapping` | 色调映射模式（避免 ACESFilmic 压暗暗部及导致建筑与底图色差），可显式指定 `ACESFilmicToneMapping` 等 |
+| `toneMappingExposure` | `number` | `1.0` | 色调映射曝光度 |
+| `polygonOffset` | `{ factor: number; units: number }` | — | 三角面材质深度偏移（共面摩尔纹 / 重合面归属的人工定序），数据集级可覆盖 |
 | `maxConcurrent` | `number` | `4` | 每个数据集并发请求数 |
+| `unsupported` | `'warn' \| 'throw' \| 'silent'` | `'warn'` | 图层级降级处置策略（数据集级可覆盖），见[降级上报](#降级上报degradations) |
+| `authenticate` | `AuthenticateFn` | — | 鉴权适配钩子（全局默认，数据集级可覆盖）：所有主线程请求（`/config`、瓦片、`.texblock`、棱线、属性查询）发出前统一改写 URL 或附加 Header，支持 401 重试上下文 `ctx.lastStatus` 续期 |
 | `useWorker` | `boolean` | `true` | 用 Web Worker 解析经典 `.s3mb` 瓦片（inflate / Draco / MeshOpt 全在 Worker 跑，主线程只做 fetch 与几何组装）；Worker 不可用或崩溃时自动永久降级主线程。S3MBLOCK 路径仍主线程解析 |
 | `compressAttributes` | `boolean` | `false` | 硬件归一化顶点属性压缩（默认关闭，不变式 ①）：`aColor` 用 `Uint8Array×4` normalized（省 75%）、`normal` 用 `Int16Array×3` normalized（省 50%，精度 ~0.002°）、`aBatchId` 在 Int16 范围内用 `Int16Array`（省 50%，超界自动回退 Float32）；典型瓦片总顶点属性显存与 Worker 传输体积省 ~38%，可在数据集级覆盖 |
-| `pickCacheSize` | `number` | `0` | GPU 拾取局部区域缓存边长（像素，默认 `0` 关闭，不变式 ①）。传 `>= 2`（推荐 `32` 或 `64`）时，首次拾取渲染并回读 `P×P` 局部 ID 补丁；相机/画布/场景未变时补丁内连续 Hover 拾取 O(1) 命中，零重绘、零同步 `readPixels` GPU 停顿；瓦片、样式、选区、裁剪与动画变更自动失效缓存 |
+| `pickCacheSize` | `number` | `0` | GPU 拾取局部区域缓存边长（像素，默认 `0` 关闭，不变式 ①）。传 `>= 2`（推荐 `32` 或 `64`）时，首次拾取渲染并回读 `P×P` 局部 ID 补丁；相机/画布/场景未变时补丁内连续 Hover 拾取 O(1) 命中，零重绘、零同步 `readPixels` GPU 停顿；瓦片、样式（含 `selectElevation`）、选区、裁剪与动画变更自动失效缓存；运行时可用 `setPickCacheSize()` 开关与 `invalidatePickCache()` 手动失效 |
 | （随 `useWorker`）纹理解码 | `boolean` | `true` | DXT / CRN / WEBP 纹理解码与 `.s3mb` 解析共用同一个 Worker（`core/TextureDecode.ts` 三方共用同一份实现，WEBP 走可 transfer 的 ImageBitmap）；失败自动回主线程，产物逐字节一致 |
 | （随 `useWorker`）几何组装 | `boolean` | `true` | 顶点解交错 / 法线计算 / 同材质合批合并（`core/TileGeometry.ts`）随解析在 Worker 完成，主线程只做 three 对象包装；Worker 不可用时主线程跑同一份实现，产物一致 |
 | （随 `useWorker`）DXT 压缩直传 | 自动 | 自动 | 宿主 GL 同时支持 `WEBGL_compressed_texture_s3tc`(+srgb) 时，dxt1/dxt5（含 CRN 转码产物）不解码直接 `CompressedTexture` 上传，显存与上传带宽降为 1/4~1/8；块长与 4×4 对齐公式不符、flipY 图集、移动端无扩展时自动回退 RGBA 解码 |
@@ -189,7 +195,7 @@ new S3MViewer(options?: S3MViewerOptions)
 | `lodRangeScale` | `number` | `1.0` | LOD 切换距离缩放系数，> 1 更倾向保留粗模，< 1 提前细化 |
 | `lodTransition` | `'binary' \| 'incremental'` | `'binary'` | LOD 细化过渡策略。`'binary'`（默认）：整节点二值切换，所有子瓦片全部就绪或失败后整块替换；`'incremental'`：增量细化（primary / fallback 双列表 + LEQUAL 深度推移），子瓦片就绪一个显示一个，未就绪区域由最近父瓦片（fallback）垫底填充，消除整块跳变与慢 child 阻塞，极端角度接缝无缝衔接且不出洞 |
 | `fallbackOffset` | `{ factor?: number; units?: number }` | `{ factor: 1, units: 2 }` | 增量细化模式下 fallback 兜底瓦片的材质深度偏移系数，向远处推移深度配合 gl.LEQUAL 消除共面 z-fighting |
-| `cullRefine` | `boolean` | `false` | **细化**视锥剔除（Issue #25）：开启后视野外的瓦片不再请求与细化子瓦片，减少转头与大范围场景下的无效下载、Worker 解码与显存上传。默认 `false`（不变式 ①，保持全向加载）。**它只管请求，不管绘制**——「画不画」由 `S3MViewer` 每帧按宿主 MVP 算正确视锥后剔除（Issue #36，默认生效），两者互相独立 |
+| `cullRefine` / `frustumCullRefine` | `boolean` | `false` | **细化**视锥剔除（Issue #25，`frustumCullRefine` 为等价别名，两者取或）：开启后视野外的瓦片不再请求与细化子瓦片，减少转头与大范围场景下的无效下载、Worker 解码与显存上传。默认 `false`（不变式 ①，保持全向加载）。**它只管请求，不管绘制**——「画不画」由 `S3MViewer` 每帧按宿主 MVP 算正确视锥后剔除（Issue #36，默认生效），两者互相独立 |
 | `calmWhileInteracting` | `boolean` | `true` | **手势期间静默**：宿主拖拽 / 缩放 / 旋转进行中时，暂停新瓦片入队并跳过瓦片淡入，松手后的下一帧自动补齐。解决「边拖边加载」——拖拽时视野每帧都变、触发的请求最多，而解析 / 建几何 / 传纹理都在主线程，正好和拖拽渲染抢同一个线程。代价是松手后晚一个 LOD 周期才补精度。**默认 `true`**（0.4.x 起）——旧默认是「先做功能、没考虑手感」，纠正它是把交互优先摆正；要边拖边细化显式传 `false`。适配层负责判定「用户手势」：MapLibre 的 `easeTo` / `flyTo` 也触发 `movestart`，程序驱动的镜头巡游期间**不应**暂停。运行时用 `setInteracting(true/false)` 通知 |
 | `lodPixelRatioCap` | `number` | `Infinity` | LOD 判定屏幕高度的 **DPR 上限**（不截断）。默认按 `canvasHeight` 物理像素算，与官方 `calcPixFromCam` 同口径；3x DPR 手机上由此会多细化、多拉瓦片，传 `2` 即按「CSS 高度 × 2」截断 |
 | `anisotropyCap` | `number` | `Infinity` | 各向异性过滤上限（不封顶 = 取 GPU 最大值，通常 16）。移动端封到 4 / 8 肉眼通常无差，采样成本明显下降。**图层级**：运行时 `setAnisotropyCap()` 会立刻应用到已上传纹理（改采样参数 + 重传，不重解码、不重载瓦片），图集纹理恒为 1 |
@@ -255,14 +261,25 @@ computeAlignOffset(tileset: S3MTileset | null, align?: DatasetAlignment): number
 
 ```ts
 interface S3MDatasetOptions {
-  id: string;           // 唯一标识
-  name?: string;        // 展示名
-  configUrl: string;    // .scp 地址
-  visible?: boolean;    // 默认 true
-  maxTiles?: number;    // 覆盖 viewer 级配置
-  nonBlockingInit?: boolean;  // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
-  style?: Partial<S3MStyle>;  // 数据集级外观覆盖（patch 合并），默认跟随图层
-  renderOrder?: number;       // 数据集之间的绘制顺序，默认 0
+  id: string;                           // 唯一标识
+  name?: string;                        // 展示名
+  configUrl: string;                    // .scp 地址
+  visible?: boolean;                    // 默认 true
+  maxTiles?: number;                    // 覆盖 viewer 级配置
+  maxGroupCache?: number;               // S3MBLOCK 组缓存 LRU 条数上限（默认 24）
+  heightOffset?: number;                // 初始应用层垂直附加偏移（米，在 align 基准之上）
+  align?: DatasetAlignment;             // 垂直对齐基准（'origin' | 'bottom' | 'top' | 'center'）
+  anchorOverride?: AnchorOverride;      // 局部平面工程数据显式经纬度锚点覆盖
+  nonBlockingInit?: boolean;            // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
+  style?: Partial<S3MStyle>;            // 数据集级外观覆盖（patch 合并），默认跟随图层
+  renderOrder?: number;                 // 数据集之间的绘制顺序，默认 0
+  polygonOffset?: { factor: number; units: number }; // 覆盖图层级材质深度偏移
+  enableEdges?: boolean;                // 是否允许对该数据集自动构建 CPU 棱线（默认 true）
+  waterEffect?: boolean;                // 是否自动解析数据集级 *.water 附件（默认 true）
+  useWorker?: boolean;                  // 覆盖图层级 Worker 开关
+  compressAttributes?: boolean;         // 覆盖图层级硬件归一化顶点属性压缩开关
+  unsupported?: UnsupportedPolicy;      // 覆盖图层级降级处置策略
+  authenticate?: AuthenticateFn;        // 覆盖图层级鉴权钩子
 }
 ```
 
@@ -447,6 +464,9 @@ drillPick(x: number, y: number, limit?: number): PickResult[]
 getRayAt(x: number, y: number): THREE.Ray | null
 select(result: PickResult | null, opts?: { silent?: boolean }): void
 getFeatureBounds(smid: number): [[number, number], [number, number]] | null
+setPickCacheSize(size: number): void                   // 运行时开关/调整 Hover 拾取区域缓存边长（0 = 关闭，2~256 = 启用）
+readonly pickCacheSize: number                         // 当前 Hover 拾取区域缓存边长（0 = 未开启）
+invalidatePickCache(): void                            // 主动令 GPU 拾取区域缓存失效
 ```
 
 坐标是**相对 canvas 左上角的 CSS 像素**（宿主适配层负责把鼠标事件换算过来）。返回值结构见[拾取与属性](#拾取与属性)。
@@ -586,6 +606,9 @@ setAnisotropyCap(cap: number): void           // Infinity = 取 GPU 最大值（
 readonly anisotropyCap: number
 setMaxTextureSize(n: number): void            // Infinity = 不限制（默认）
 readonly maxTextureSize: number
+setPickCacheSize(size: number): void          // Hover 拾取区域缓存边长（像素），0 = 关闭（默认）
+readonly pickCacheSize: number
+invalidatePickCache(): void                   // 主动失效 GPU 拾取区域缓存
 readonly maxImageCache: number
 setDepthMode(mode: DepthMode): void            // 运行时调整深度处理策略（'scene' | 'clear' | 'auto'）
 readonly depthMode: DepthMode                  // 当前深度策略

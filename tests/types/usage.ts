@@ -7,20 +7,32 @@ import {
   S3MLayer,
   STYLE,
   STYLE_LABELS,
+  enableMapLibreOrtho,
+  GlobalConcurrencyPool,
+  IndexedDBTileCache,
   type PickResult,
   type S3MStyle,
   type Stats,
   type S3MDatasetEntry,
   type MapLike,
   type MapMouseEventLike,
+  type ViewerDiagnostics,
+  type WaitForIdleResult,
+  type AuthenticateFn,
 } from '../../packages/s3m-maplibre/src/index.js';
 import {
   S3MTileset,
+  S3MViewer,
+  HostRenderer,
   parseS3MB,
   resolveFeature,
   measureSegments,
   buildAttributes,
+  type HostFrame,
 } from '../../packages/s3m-three/src/index.js';
+import { distance3D, buildClipPlanes } from '../../packages/s3m-three/src/analysis/index.js';
+import { Animator, Path, easing } from '../../packages/s3m-three/src/anim/index.js';
+import { parseS3MB as parseCoreS3MB } from '../../packages/s3m-three/src/core/S3MBParser.js';
 
 /* ---------------- 宿主适配：MapLibre / Mapbox 的结构化断言 ---------------- */
 
@@ -152,5 +164,64 @@ void parseS3MB(buffer).then((tile) => {
   const box = measureSegments(geometry, segments);
   return buildAttributes({ smid, box, triangles: 12, floorHeight: 3.2 }).height;
 });
+
+/* ---------------- 0.4.x 进阶能力与子路径类型契约 ---------------- */
+
+const auth: AuthenticateFn = (url, kind, ctx) => ({
+  url: `${url}?token=demo&kind=${kind}&attempt=${ctx?.attempt ?? 0}`,
+  headers: { Authorization: 'Bearer demo' },
+});
+const sharedPool = new GlobalConcurrencyPool(6);
+const idbCache = new IndexedDBTileCache({ maxBytes: 128 * 1024 * 1024 });
+
+const advLayer = new S3MLayer({
+  id: 's3m-adv',
+  configUrl: 'https://host/city.scp',
+  lightingPreset: 'supermap',
+  compressAttributes: true,
+  pickCacheSize: 32,
+  maxGlobalConcurrent: 6,
+  concurrencyPool: sharedPool,
+  tileTimeoutMs: 8000,
+  tileCache: idbCache,
+  authenticate: auth,
+  lodPixelRatioCap: 2,
+  maxMemory: 512 * 1024 * 1024,
+  maxTriangles: 2_000_000,
+  anisotropyCap: 8,
+  maxTextureSize: 1024,
+  polygonOffset: { factor: -1, units: -2 },
+});
+advLayer.setPickCacheSize(64);
+const _pickCacheSize: number = advLayer.pickCacheSize;
+advLayer.invalidatePickCache();
+advLayer.setTileTimeoutMs(6000);
+advLayer.setMaxGlobalConcurrent(8);
+const _evicted: number = advLayer.evictHidden();
+const _trimmed: number = advLayer.trimMemory({ includeVisible: false, keepRoots: true });
+const _diag: ViewerDiagnostics = advLayer.getDiagnostics();
+const _s3tc: boolean | null = _diag.s3tcSupported;
+const _idle: boolean = advLayer.isIdle();
+const _idleWait: Promise<WaitForIdleResult> = advLayer.waitForIdle({ timeout: 5000, onInteract: 'abort' });
+const _orthoHandle = enableMapLibreOrtho(map as unknown as Parameters<typeof enableMapLibreOrtho>[0]);
+_orthoHandle.setEnabled(false);
+_orthoHandle.dispose();
+
+class CustomHost extends HostRenderer {
+  protected requestRepaint(): void {}
+  step(frame: HostFrame): boolean {
+    return this.driveFrame(frame);
+  }
+}
+const customViewer = new S3MViewer({ compressAttributes: true, pickCacheSize: 32 });
+const customHost = new CustomHost({ viewer: customViewer });
+const _dist = distance3D([0, 0, 0], [10, 20, 30]);
+const _planes = buildClipPlanes({ type: 'plane', point: [0, 0, 0], normal: [0, 0, 1] });
+const _anim = new Animator();
+const _path = new Path([[0, 0, 0], [10, 0, 0]]);
+const _eased: number = easing('easeInOutCubic')(0.5);
+void parseCoreS3MB;
+void customHost;
+void [_pickCacheSize, _evicted, _trimmed, _s3tc, _idle, _idleWait, _dist, _planes, _anim, _path, _eased];
 
 export { label, modeLabel, bounds, fps, stats };

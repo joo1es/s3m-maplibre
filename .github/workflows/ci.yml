@@ -51,6 +51,7 @@ jobs:
         run: |
           bun run bench:render:check
           bun run bench:analysis:check
+          bun run bench:hard-opt:check
 
       - name: Build
         run: bun run build
