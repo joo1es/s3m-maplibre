@@ -71,6 +71,9 @@ export default function SelectSection() {
           <input type="checkbox" id="optDim" checked /> 选中时压暗其他
         </label>
         <label class="chk">
+          <input type="checkbox" id="optSelectTransition" /> 选中平滑过渡（先压暗再高亮）
+        </label>
+        <label class="chk">
           <input type="checkbox" id="optEdges" /> 全局棱线
         </label>
         <div id="wrapEdgeStyle" style="display:none; margin: 2px 0 6px 18px;">
@@ -159,12 +162,20 @@ export default function SelectSection() {
             解绑回路
           </button>
         </div>
-        <div style="display: flex; gap: 5px;">
+        <label class="chk" style="margin-bottom: 6px;">
+          <input type="checkbox" id="optSmoothPath" /> 样条弧线平滑（Catmull-Rom 过弯）
+        </label>
+        <div style="display: flex; gap: 5px; margin-bottom: 6px;">
           <button id="btnRaise" class="btn" style="flex:1;">
             抬高 100m
           </button>
           <button id="btnFadeOut" class="btn" style="flex:1;">
             淡出 / 淡入
+          </button>
+        </div>
+        <div style="display: flex; gap: 5px;">
+          <button id="btnTimelineDemo" class="btn btn-primary" style="flex:1;">
+            时间线连招演示
           </button>
         </div>
         <div id="animStatus" style="font-size: 11px; color: #64748b; margin-top: 3px; min-height: 16px;" />

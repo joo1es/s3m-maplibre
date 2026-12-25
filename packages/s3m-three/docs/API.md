@@ -462,7 +462,7 @@ pick(x: number, y: number): PickResult | null
 pickPosition(x: number, y: number): { lngLat: [number, number]; altitude: number; point: [number, number, number] } | null
 drillPick(x: number, y: number, limit?: number): PickResult[]
 getRayAt(x: number, y: number): THREE.Ray | null
-select(result: PickResult | null, opts?: { silent?: boolean }): void
+select(result: PickResult | null, opts?: { silent?: boolean; transition?: number | TransitionOptions }): void
 getFeatureBounds(smid: number): [[number, number], [number, number]] | null
 setPickCacheSize(size: number): void                   // 运行时开关/调整 Hover 拾取区域缓存边长（0 = 关闭，2~256 = 启用）
 readonly pickCacheSize: number                         // 当前 Hover 拾取区域缓存边长（0 = 未开启）
@@ -1174,6 +1174,13 @@ MOTION_PRESETS.feature;         // GIS 节奏预设：micro / feature / scene / 
 ```
 
 内置 31 条：`linear`，以及 `{In, Out, InOut} × {Quad, Cubic, Quart, Quint, Sine, Expo, Circ, Back, Elastic, Bounce}`。名字拼错会直接抛错，不会静默退化成「没动画」。自定义曲线约定 `0 → 0`、`1 → 1`；库不做钳制。
+
+另提供面向三维 GIS 体量分级的冻结预设 `MOTION_PRESETS`：
+- `micro`：`{ duration: 160, easing: 'easeOutCubic' }`（点选、悬停等瞬时反馈）
+- `feature`：`{ spring: { stiffness: 220, damping: 24 } }`（单体抬升、拆解，打断不断层）
+- `scene`：`{ duration: 550, easing: 'easeInOutCubic' }`（图层透明度、棱线、配色、正交）
+- `dramatic`：`{ duration: 750, easing: 'easeInOutQuart' }`（专题图交叉淡化、昼夜切换）
+- `pop`：`{ duration: 360, easing: 'easeOutBack' }`（数据可视化柱体生长、告警强调）
 
 打断时缓动会从 `t=0` 重新起算。`easeOutCubic` 恰恰是起点速度最大，方向突变会有点「顿」；连续拖拽 / 跟随类交互优先用 `spring`，或者把 `retarget` 保速交给默认策略。
 

@@ -445,6 +445,7 @@ layer.animation.timeline([a, b, c]);       // 顺序 / 并行编排
 | 6 | 路径运动（CPU 弧长 → GPU 纹理）→ 双纹理交叉淡化 | ✅ 已完成 |
 | 7 | 移动后的「JS 侧位置」：拾取着色器采样路径纹理、`getFeatureBounds` CPU 复算 | ✅ 已完成 |
 | 8 | 全局 `opacity` 允许到 0（到 0 时跳过绘制，不写深度） | ✅ 已完成 |
+| 9 | 动画十二法则扩展：`Path` 向心 Catmull-Rom 平滑与切线、`Animator.timeline()` 编排、`MOTION_PRESETS` 预设、`selectTransition` 分阶段选中过渡 | ✅ 已完成 |
 
 > 状态纹理当前是 **6 行**：`0` 配色/抬高/隐藏、`1` 平移（z 含抬高）、`2~4` 姿态矩阵 + 轴心、`5` GPU 路径参数。
 > 采样常量 `0.0833 / 0.25 / 0.4167 / 0.5833 / 0.75 / 0.9167` 散落在 `StyleMaterial`（主 + 描边）、
@@ -504,6 +505,7 @@ layer.animation.budgetMs = 3;             // 单帧写入预算
 | `style.texMix`、`floorHeight`、`selectOpacity`、`selectEmissive`、`selectElevation`、`dimFactor`、`roofThreshold`、`edgeWidth`、`edgeOpacity`、`outlineWidth` | 1 | 直接写 uniform |
 | `style.edgeFade` | 1 | 棱线淡入乘子，非 `S3MStyle` 字段 |
 | `style.fade` | 1 | 整体压暗乘子，`setMode` 的 fade-through 用它 |
+| `style.selectMix` / `style.dim` | 1 | 选中高亮与背景压暗乘子，`selectTransition` 分阶段重叠过渡使用 |
 | `feature.<smid>.translation` | 3 | 位移 |
 | `feature.<smid>.elevation` / `.opacity` | 1 | 抬高 / 透明度 |
 | `feature.<smid>.color` | 3 | 单体配色（线性空间） |

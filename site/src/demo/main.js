@@ -1,6 +1,6 @@
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { S3MLayer, STYLE, AttributeQuery, worldFromLngLat, enableMapLibreOrtho, parseConfigText, classifyDatasetKind } from 's3m-maplibre';
+import { S3MLayer, STYLE, Path, MOTION_PRESETS, AttributeQuery, worldFromLngLat, enableMapLibreOrtho, parseConfigText, classifyDatasetKind } from 's3m-maplibre';
 import pkg from 's3m-maplibre/package.json';
 import { addModelCover, datasetBaseHeight } from '../examples/model-cover';
 import { createPostPresenter } from '../examples/post-presenter';
@@ -1876,6 +1876,9 @@ $('optOutlineWidth').addEventListener('input', (e) => {
   layer.setStyle({ outlineWidth: v });
 });
 $('optDim').addEventListener('change', (e) => layer.setStyle({ dimOthers: e.target.checked }));
+$('optSelectTransition')?.addEventListener('change', (e) => {
+  layer.setStyle({ selectTransition: e.target.checked ? 260 : 0 });
+});
 
 /** 下拉里的「折边线 + 外扩」要变成数组，其余单值直接透传 */
 function currentEdgeOption() {
@@ -2242,8 +2245,9 @@ $('btnOrbit').addEventListener('click', () => {
     const a = (i / N) * Math.PI * 2;
     points.push([Math.cos(a) * R, Math.sin(a) * R, 0]);
   }
-  layer.followPath(smid, points, { duration: 8000, loop: true, closed: true });
-  animStatus(`SMID ${smid} 绕圈中（弧长参数化，恒速）`);
+  const smooth = !!$('optSmoothPath')?.checked;
+  layer.followPath(smid, points, { duration: 8000, loop: true, closed: true, smooth });
+  animStatus(`SMID ${smid} 绕圈中（${smooth ? '向心样条弧线' : '折线'} · 恒速）`);
 });
 
 $('btnOrbitStop').addEventListener('click', () => {
@@ -2344,15 +2348,19 @@ $('btnTurn').addEventListener('click', () => {
     ...(layer.getFeatureStyle(feat.smid) ?? {}),
     pivot: [base[0], base[1], 0],
   });
+  const smooth = !!$('optSmoothPath')?.checked;
+  const pathId = layer.registerGPUPath(route, { closed: true, smooth });
   turnSmid = feat.smid;
   turnBase = base;
-  turnPathId = layer.bindGPUPath(feat.smid, route, {
+  turnPathId = layer.bindGPUPath(feat.smid, pathId, {
     speed: 0.06,
     phase: 0,
     loop: 'loop',
     autoHeading: true,
   });
-  animStatus(`SMID ${feat.smid} 走方形回路（4 个直角弯 · 自动朝向）`);
+  animStatus(
+    `SMID ${feat.smid} 走方形回路（${smooth ? 'Catmull-Rom 平滑过弯' : '4 个直角弯'} · 自动朝向）`,
+  );
 });
 
 $('btnTurnStop').addEventListener('click', () => {
@@ -2387,6 +2395,22 @@ $('btnFadeOut').addEventListener('click', () => {
   const next = cur < 0.9 ? 1 : 0.15;
   layer.animateFeature(smid, { opacity: next }, { duration: 600 });
   animStatus(`透明度 → ${next}`);
+});
+
+let activeTimeline = null;
+$('btnTimelineDemo')?.addEventListener('click', async () => {
+  activeTimeline?.cancel();
+  const baseOpacity = layer.getStyle().opacity ?? 1;
+  animStatus('时间线运行中：压暗预备 → 透明度重叠过渡 → 亮回…');
+  activeTimeline = layer.animation.timeline([
+    { key: 'style.fade', to: 0.45, transition: { duration: 220, easing: 'easeInOutQuad' } },
+    { key: 'style.opacity', to: 0.55, at: '<', offset: 60, transition: MOTION_PRESETS.micro },
+    { call: () => animStatus('时间线运行中：中段回弹恢复…') },
+    { key: 'style.opacity', to: baseOpacity, transition: MOTION_PRESETS.scene },
+    { key: 'style.fade', to: 1, at: '<', offset: 80, transition: { duration: 260, easing: 'easeOutCubic' } },
+  ]);
+  await activeTimeline.finished;
+  animStatus('时间线演示完成（已回落静止态）');
 });
 
 $('optFilterMaxH').addEventListener('input', (e) => {
@@ -3156,7 +3180,7 @@ const statsTimer = setInterval(() => {
   if (currentDatasets.length > 0) updateLegend();
 }, 600);
 
-window.__s3m = { map, layer, renderFeature, loadSource, captureScreenshot };
+window.__s3m = { map, layer, Path, MOTION_PRESETS, renderFeature, loadSource, captureScreenshot };
 if (embedMode) postEmbed({ type: 's3m:ready' });
 
 return () => {

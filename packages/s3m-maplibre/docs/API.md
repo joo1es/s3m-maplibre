@@ -296,7 +296,7 @@ pick(x: number, y: number): PickResult | null
 pickFromEvent(e): PickResult | null
 pickPosition(x: number, y: number): { lngLat: [number, number]; altitude: number; point: [number, number, number] } | null
 drillPick(x: number, y: number, limit?: number): PickResult[]
-select(result: PickResult | null, opts?: { silent?: boolean }): void
+select(result: PickResult | null, opts?: { silent?: boolean; transition?: number | TransitionOptions }): void
 getFeatureBounds(smid: number): [[number, number], [number, number]] | null
 flyToFeature(smid: number, options?: Record<string, unknown>): boolean
 setPickCacheSize(size: number): void                   // 运行时开关/调整 Hover 拾取区域缓存边长（0 = 关闭，2~256 = 启用）
@@ -486,7 +486,7 @@ interface TransitionOptions {
 }
 ```
 
-语义见 [s3m-three 过渡参数](../s3m-three/docs/API.md#过渡参数transitionoptions)。两个最容易踩的点：**默认曲线是 `linear`**（不是 CSS `ease`）；**一次调用的参数对所有通道生效**，要不同时长请分开调用。
+语义见 [s3m-three 过渡参数](../s3m-three/docs/API.md#过渡参数transitionoptions)。可直接复用内置冻结预设 `MOTION_PRESETS`（`micro` / `feature` / `scene` / `dramatic` / `pop`）。两个最容易踩的点：**默认曲线是 `linear`**（不是 CSS `ease`）；**一次调用的参数对所有通道生效**，要不同时长请分开调用。
 
 第三条，业务 UI 里最容易加错的：**滑块拖动不要挂 `transition`**。面板上的 `input` 事件一帧能来好几次，每次都带上 `{ duration: 200 }`，就是每来一次都重新起一条曲线，手指停下了画面还在追，手感发黏。连续输入直接写值，补间留给「点一下」这类离散指令 —— 预设切换、按钮、模式切换。
 
