@@ -2,6 +2,7 @@
  * S3M 着色系统类型、样式默认值与模块级渲染档位
  */
 import * as THREE from 'three';
+import type { TransitionOptions } from '../../anim/Animator.js';
 import type { StyleUniforms } from '../../core/types.js';
 import { DEFAULT_FLOOR_HEIGHT } from '../../core/FeatureInfo.js';
 
@@ -144,6 +145,12 @@ export interface S3MStyle {
   selectEmissive?: number;
   /** 选中单体垂直拔高高度（米，默认 0） */
   selectElevation?: number;
+  /**
+   * 选中与取消选中时的过渡配置（毫秒或 `TransitionOptions`，默认关闭 = 即时生效）。
+   * 开启后采用「先压暗背景、略滞后高亮主体」的分阶段重叠节奏（Staging + Overlapping）：
+   * 切换选中建筑时保持背景压暗不闪烁，取消选中时先平滑淡出再释放高亮槽位。
+   */
+  selectTransition?: number | TransitionOptions;
   /** 楼层估算层高（米） */
   floorHeight: number;
   /** 动态扫描速度倍率 */

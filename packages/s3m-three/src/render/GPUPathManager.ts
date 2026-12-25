@@ -16,7 +16,7 @@
  *    GPU 在顶点着色器中按归一化进度 t (0~1) 采样，硬件自动插值获得平滑轨迹与朝向
  */
 import * as THREE from 'three';
-import { Path } from '../anim/Path.js';
+import { Path, type PathSmoothOptions } from '../anim/Path.js';
 
 export const SAMPLES_PER_PATH = 256;
 
@@ -97,12 +97,12 @@ export class GPUPathManager {
    */
   registerPath(
     pointsOrPath: Path | ArrayLike<number> | Array<[number, number, number]>,
-    opts: { id?: number; name?: string; closed?: boolean } = {}
+    opts: { id?: number; name?: string; closed?: boolean; smooth?: boolean | PathSmoothOptions } = {}
   ): number {
     const path =
       pointsOrPath instanceof Path
         ? pointsOrPath
-        : new Path(pointsOrPath, { closed: opts.closed });
+        : new Path(pointsOrPath, { closed: opts.closed, smooth: opts.smooth });
 
     let id = opts.id;
     if (id == null) {

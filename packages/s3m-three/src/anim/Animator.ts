@@ -59,6 +59,61 @@ export interface TransitionOptions {
   onComplete?: () => void;
 }
 
+/** 时间线步骤公共定位参数（支持串联、并行与重叠节奏） */
+export interface TimelineStepBase {
+  /**
+   * 相对前一步的启动时机：
+   * - 省略（默认）：紧接前一步结束后启动（纯串联）
+   * - `'<'`：与前一步同时启动（并行，可配合 `offset` 错峰）
+   * - `number`：相对前一步结束的偏移毫秒数（负数 = 提前重叠介入，正数 = 额外停顿）
+   */
+  at?: number | '<';
+  /** 与 `at: '<'` 联用时的正延迟毫秒数（例：`at: '<', offset: 40` 表示比前一步晚 40ms 启动） */
+  offset?: number;
+}
+
+/** 时间线补间步骤：驱动一条已注册通道 */
+export interface TimelineTweenStep extends TimelineStepBase {
+  key: string;
+  to: number | ArrayLike<number>;
+  transition?: TransitionOptions;
+}
+
+/** 时间线回调步骤：在到达该时间点时同步执行（同帧生效，零空白帧） */
+export interface TimelineCallStep extends TimelineStepBase {
+  call: () => void;
+}
+
+export type TimelineStep = TimelineTweenStep | TimelineCallStep;
+
+/** 时间线句柄：可等待完成、取消或直跳终态 */
+export interface TimelineHandle {
+  /** 整条时间线完成、cancel 或 finish 时均会 resolve（绝不永久挂起） */
+  readonly finished: Promise<void>;
+  /** 当前是否仍在运行 */
+  readonly active: boolean;
+  /** 取消时间线：停止尚未启动的步骤，并仅取消仍由本时间线持有的轨道（停在当前值） */
+  cancel(): void;
+  /** 立即完成时间线：按顺序执行剩余回调并将所有通道直达终值 */
+  finish(): void;
+}
+
+interface TimelineEntry {
+  step: TimelineStep;
+  status: 'pending' | 'running' | 'done';
+  startedAt: number;
+  nominalEnd: number;
+  finishedAt: number;
+  scheduledAt: number;
+  track: Track | null;
+}
+
+interface TimelineRunner {
+  entries: TimelineEntry[];
+  active: boolean;
+  resolve: () => void;
+}
+
 const EPS = 1e-4;
 const MIN_DURATION_RATIO = 0.15;
 /**
@@ -295,6 +350,7 @@ function springAt(x0: number, v0: number, k: number, c: number, t: number): { x:
 export class Animator {
   private readonly _channels = new Map<string, Channel>();
   private readonly _tracks = new Map<string, Track>();
+  private readonly _timelines = new Set<TimelineRunner>();
   private readonly _buf = new Float32Array(3);
   private readonly _finished: Track[] = [];
   private _now: () => number;
@@ -345,7 +401,7 @@ export class Animator {
   }
 
   get active(): boolean {
-    return this._tracks.size > 0;
+    return this._tracks.size > 0 || this._timelines.size > 0;
   }
 
   register(key: string, channel: Channel): void {
@@ -391,6 +447,16 @@ export class Animator {
    * @param target 标量（dim=1）或三元数组（dim=3）
    */
   to(key: string, target: number | ArrayLike<number>, opts: TransitionOptions = {}): void {
+    this._toAt(key, target, opts, this._resolveNow());
+  }
+
+  /** 带显式起点时间戳的内部入队：供 `timeline` 精确对齐计划启动时刻，消除帧间隔漂移 */
+  private _toAt(
+    key: string,
+    target: number | ArrayLike<number>,
+    opts: TransitionOptions,
+    startNow: number
+  ): Track | null {
     const channel = this._channels.get(key);
     if (!channel) throw new Error(`[s3m] 未注册的动画通道: ${key}`);
 
@@ -416,10 +482,9 @@ export class Animator {
       // 值变了就得重画，否则按需驱动的宿主看不到
       this.onActive?.();
       opts.onComplete?.();
-      return;
+      return null;
     }
 
-    const now = this._resolveNow();
     let track = this._tracks.get(key);
     if (track && (track instanceof SpringTrack) !== isSpring) {
       this._tracks.delete(key);
@@ -432,18 +497,263 @@ export class Animator {
       const created = isSpring ? new SpringTrack(key, channel) : new TweenTrack(key, channel);
       created.to.set(to.subarray(0, channel.dim));
       created.onComplete = opts.onComplete;
-      created.start(now, opts);
+      created.start(startNow, opts);
       this._tracks.set(key, created);
       this._orderDirty = true;
       // 新建 track = 动画真正启动，必须把空闲的帧循环踢起来，否则第一帧等不来
       this.onActive?.();
-      return;
+      return created;
     }
 
     // ⚠️ 不要在这里提前写 `track.to`：retarget 要拿**旧目标**算继承速度 / 剩余距离，
     // 提前覆写会让弹簧重定向瞬间跳变（审计 #7）。两种 track 都在 retarget 内部自己写 `to`。
     track.onComplete = opts.onComplete;
-    track.retarget(to, now, opts);
+    track.retarget(to, startNow, opts);
+    return track;
+  }
+
+  /**
+   * 编排多阶段时间线（串联 / 并行 / 错峰重叠 / 同步回调）。
+   *
+   * 完全由 `Animator.tick()` 单时钟驱动，不依赖 `setTimeout`：标签页切后台自动暂停，
+   * 单元测试可确定性推进，`animator.clear()` 时自动作废并结清 `finished` Promise。
+   */
+  timeline(steps: readonly TimelineStep[]): TimelineHandle {
+    if (!steps.length) {
+      return {
+        finished: Promise.resolve(),
+        active: false,
+        cancel() {},
+        finish() {},
+      };
+    }
+
+    let resolveFn!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      resolveFn = resolve;
+    });
+
+    const startNow = this._resolveNow();
+    const runner: TimelineRunner = {
+      entries: steps.map((step) => ({
+        step,
+        status: 'pending',
+        startedAt: NaN,
+        nominalEnd: NaN,
+        finishedAt: NaN,
+        scheduledAt: NaN,
+        track: null,
+      })),
+      active: true,
+      resolve: resolveFn,
+    };
+
+    this._timelines.add(runner);
+    this._pumpTimeline(runner, startNow);
+    // 若第一步带有延迟（尚无轨道但时间线活跃），仍需踢起按需渲染循环
+    if (runner.active && this._tracks.size === 0) {
+      this.onActive?.();
+    }
+
+    return {
+      finished,
+      get active(): boolean {
+        return runner.active;
+      },
+      cancel: () => {
+        this._cancelTimeline(runner);
+      },
+      finish: () => {
+        this._finishTimeline(runner);
+      },
+    };
+  }
+
+  private _pumpTimeline(runner: TimelineRunner, now: number): void {
+    if (!runner.active) return;
+
+    // 多轮循环：同一帧内立即完成的回调或 0 时长步骤可无缝触发下一步（零空帧）
+    let progressed = true;
+    while (progressed && runner.active) {
+      progressed = false;
+      let allDone = true;
+
+      for (let i = 0; i < runner.entries.length; i++) {
+        const entry = runner.entries[i]!;
+
+        // 运行中的轨道若被外部 cancel / 覆写 / 注销，则视为该步结束，防止整条时间线死锁
+        if (entry.status === 'running') {
+          const step = entry.step as TimelineTweenStep;
+          if (!entry.track || this._tracks.get(step.key) !== entry.track) {
+            entry.status = 'done';
+            entry.finishedAt = now;
+            entry.track = null;
+            progressed = true;
+          }
+        }
+
+        if (entry.status === 'done') continue;
+        allDone = false;
+        if (entry.status === 'running') continue;
+
+        // 计算 pending 步骤的计划启动时刻
+        if (!Number.isFinite(entry.scheduledAt)) {
+          const { at, offset } = entry.step;
+          if (i === 0) {
+            const delayAt = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : 0;
+            const delayOff = Number.isFinite(offset) && offset! > 0 ? offset! : 0;
+            entry.scheduledAt = now + delayAt + delayOff;
+          } else {
+            const prev = runner.entries[i - 1]!;
+            if (at === '<') {
+              if (prev.status === 'pending') continue;
+              const delayOff = Number.isFinite(offset) && offset! > 0 ? offset! : 0;
+              entry.scheduledAt = prev.startedAt + delayOff;
+            } else if (typeof at === 'number' && Number.isFinite(at) && at < 0) {
+              if (prev.status === 'pending') continue;
+              if (Number.isFinite(prev.nominalEnd)) {
+                entry.scheduledAt = Math.max(prev.startedAt, prev.nominalEnd + at);
+              } else if (prev.status === 'done') {
+                // 上一步是弹簧（无固定时长）：收敛后立即衔接
+                entry.scheduledAt = prev.finishedAt;
+              } else {
+                continue;
+              }
+            } else {
+              if (prev.status !== 'done') continue;
+              const pause = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : 0;
+              entry.scheduledAt = prev.finishedAt + pause;
+            }
+          }
+        }
+
+        if (now < entry.scheduledAt) continue;
+
+        // 启动该步（使用 scheduledAt 对齐时钟，避免帧率抖动累积时间偏差）
+        const launchAt = entry.scheduledAt;
+        entry.startedAt = launchAt;
+        progressed = true;
+
+        if ('call' in entry.step) {
+          entry.status = 'done';
+          entry.nominalEnd = launchAt;
+          entry.finishedAt = launchAt;
+          entry.step.call();
+          if (!runner.active) return;
+          continue;
+        }
+
+        const step = entry.step;
+        if (!this._channels.has(step.key)) {
+          // 通道已被注销（如瓦片淘汰）：静默跳过，不抛错也不卡死时间线
+          entry.status = 'done';
+          entry.nominalEnd = launchAt;
+          entry.finishedAt = launchAt;
+          continue;
+        }
+
+        const opts = step.transition ?? {};
+        const userOnComplete = opts.onComplete;
+        const isSpring = !!opts.spring;
+        const dur = finiteNonNeg(opts.duration);
+        const del = finiteNonNeg(opts.delay);
+        entry.nominalEnd = isSpring ? NaN : launchAt + del + dur;
+        entry.status = 'running';
+
+        const track = this._toAt(
+          step.key,
+          step.to,
+          {
+            ...opts,
+            onComplete: () => {
+              if (entry.status === 'running') {
+                entry.status = 'done';
+                entry.finishedAt = Number.isFinite(entry.nominalEnd)
+                  ? Math.min(this._lastTick > -Infinity ? this._lastTick : launchAt, entry.nominalEnd)
+                  : (this._lastTick > -Infinity ? this._lastTick : launchAt);
+                entry.track = null;
+              }
+              userOnComplete?.();
+            },
+          },
+          launchAt
+        );
+
+        if (!track) {
+          // 立即写值已同步完成
+          entry.status = 'done';
+          entry.finishedAt = launchAt;
+          entry.track = null;
+        } else {
+          entry.track = track;
+        }
+
+        if (!runner.active) return;
+      }
+
+      if (allDone && runner.active) {
+        runner.active = false;
+        this._timelines.delete(runner);
+        runner.resolve();
+        return;
+      }
+    }
+  }
+
+  private _cancelTimeline(runner: TimelineRunner): void {
+    if (!runner.active) return;
+    runner.active = false;
+    this._timelines.delete(runner);
+    for (const entry of runner.entries) {
+      if (entry.status === 'running' && entry.track && !('call' in entry.step)) {
+        if (this._tracks.get(entry.step.key) === entry.track) {
+          this.cancel(entry.step.key);
+        }
+        entry.track = null;
+      }
+    }
+    runner.resolve();
+  }
+
+  private _finishTimeline(runner: TimelineRunner): void {
+    if (!runner.active) return;
+    runner.active = false;
+    this._timelines.delete(runner);
+    let wrote = false;
+    for (const entry of runner.entries) {
+      if (entry.status === 'done') continue;
+      if ('call' in entry.step) {
+        entry.status = 'done';
+        entry.step.call();
+        continue;
+      }
+      const step = entry.step;
+      if (entry.status === 'running' && entry.track && this._tracks.get(step.key) === entry.track) {
+        const track = entry.track;
+        this._tracks.delete(step.key);
+        this._orderDirty = true;
+        entry.status = 'done';
+        entry.track = null;
+        track.channel.write(track.to);
+        wrote = true;
+        step.transition?.onComplete?.();
+      } else if (this._channels.has(step.key)) {
+        entry.status = 'done';
+        entry.track = null;
+        this._toAt(
+          step.key,
+          step.to,
+          { duration: 0, onComplete: step.transition?.onComplete },
+          this._resolveNow()
+        );
+        wrote = true;
+      } else {
+        entry.status = 'done';
+        entry.track = null;
+      }
+    }
+    if (wrote) this.onActive?.();
+    runner.resolve();
   }
 
   /** 停下当前值：不写终值、不回弹 */
@@ -462,11 +772,20 @@ export class Animator {
     track.onComplete?.();
   }
 
-  /** 取消全部通道（切换数据集 / 卸载时用） */
+  /** 取消全部通道与活跃时间线（切换数据集 / 卸载时用） */
   clear(): void {
     this._tracks.clear();
     this._orderDirty = true;
     this._cursor = 0;
+    if (this._timelines.size > 0) {
+      const list = [...this._timelines];
+      this._timelines.clear();
+      for (const runner of list) {
+        if (!runner.active) continue;
+        runner.active = false;
+        runner.resolve();
+      }
+    }
   }
 
   /**
@@ -495,12 +814,20 @@ export class Animator {
       now = fallback;
     }
 
-    if (this._tracks.size === 0) {
+    if (this._tracks.size === 0 && this._timelines.size === 0) {
       this._lastTick = Math.max(this._lastTick, now);
       return false;
     }
 
     this._lastTick = Math.max(this._lastTick, now);
+
+    // 先推进到点的时间线步骤（让本帧刚启动的轨道在下方立刻拿到本帧插值）
+    if (this._timelines.size > 0) {
+      for (const runner of [...this._timelines]) {
+        this._pumpTimeline(runner, now);
+      }
+    }
+
     const startedAt = performance.now();
     let advanced = 0;
 
@@ -541,7 +868,14 @@ export class Animator {
       for (const track of list) track.onComplete?.();
     }
 
+    // 本帧若有轨道刚完成，立刻推进后续串联步骤与回调（同帧衔接，零空白帧）
+    if (this._timelines.size > 0) {
+      for (const runner of [...this._timelines]) {
+        this._pumpTimeline(runner, now);
+      }
+    }
+
     this._skipped = Math.max(0, this._tracks.size - advanced);
-    return this._tracks.size > 0;
+    return this._tracks.size > 0 || this._timelines.size > 0;
   }
 }

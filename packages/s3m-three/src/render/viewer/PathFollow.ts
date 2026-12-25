@@ -14,7 +14,7 @@
  * `unmount` 和 `removeFeatureStyle` 都要清它，属于跨模块的生命周期。
  */
 import type * as THREE from 'three';
-import { Path } from '../../anim/Path.js';
+import { Path, type PathSmoothOptions } from '../../anim/Path.js';
 import type { Animator } from '../../anim/Animator.js';
 import type { StyleUniforms } from '../../core/types.js';
 import type { GPUPathManager } from '../GPUPathManager.js';
@@ -68,7 +68,8 @@ export class PathFollow {
     points: Path | ArrayLike<number> | Array<[number, number, number]>,
     opts: PathFollowOptions = {}
   ): void {
-    const path = points instanceof Path ? points : new Path(points, { closed: opts.closed });
+    const path =
+      points instanceof Path ? points : new Path(points, { closed: opts.closed, smooth: opts.smooth });
     if (path.length <= 0) return;
 
     const offset = opts.offset ?? [0, 0, 0];
@@ -194,7 +195,7 @@ export class PathFollow {
    */
   registerGPUPath(
     points: Path | ArrayLike<number> | Array<[number, number, number]>,
-    opts: { id?: number; name?: string; closed?: boolean } = {}
+    opts: { id?: number; name?: string; closed?: boolean; smooth?: boolean | PathSmoothOptions } = {}
   ): number {
     const id = this.host.gpuPathManager.registerPath(points, opts);
     this.host.gpuPathManager.updateUniforms(this.host.uniforms);

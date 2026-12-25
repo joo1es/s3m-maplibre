@@ -1163,13 +1163,14 @@ interface TransitionOptions {
 #### 曲线库
 
 ```ts
-import { easing, cubicBezier, steps, EASING_NAMES } from 's3m-three';
+import { easing, cubicBezier, steps, EASING_NAMES, MOTION_PRESETS } from 's3m-three';
 
 easing('easeOutCubic');
 cubicBezier(0.4, 0, 0.2, 1);   // 与 CSS cubic-bezier() 数值对齐
 steps(6, 'end');                // 6 档离散跳变
 easing((t) => t * t);           // 自定义曲线：(t: number) => number
 EASING_NAMES;                   // 全部内置名，适合生成下拉框
+MOTION_PRESETS.feature;         // GIS 节奏预设：micro / feature / scene / dramatic / pop
 ```
 
 内置 31 条：`linear`，以及 `{In, Out, InOut} × {Quad, Cubic, Quart, Quint, Sine, Expo, Circ, Back, Elastic, Bounce}`。名字拼错会直接抛错，不会静默退化成「没动画」。自定义曲线约定 `0 → 0`、`1 → 1`；库不做钳制。
@@ -1194,6 +1195,7 @@ setMode(mode: StyleMode, opts?: { duration?: number; dim?: number }): Promise<vo
 | `style.texMix` / `floorHeight` / `selectOpacity` / `selectEmissive` / `selectElevation` / `dimFactor` / `roofThreshold` / `ambientGain` / `metalness` / `roughness` / `edgeWidth` / `edgeOpacity` / `edgeOffset` / `edgeHullWidth` / `outlineWidth` | 1 | 直接写 uniform / 字段 |
 | `style.edgeFade` | 1 | 棱线淡入乘子，`setEdges` 内部使用 |
 | `style.fade` | 1 | 整体压暗乘子，`setMode` 内部使用 |
+| `style.selectMix` / `style.dim` | 1 | 选中高亮与背景压暗乘子，`selectTransition` 分阶段过渡使用 |
 
 **不能插值的字段**：`mode`（用 `setMode`）、`shading`（编译期变体，切换会取预热好的 program）、`edges`（用 `setEdges`，走 `uEdgeFade` 淡入淡出）、`edgeThreshold`（要重建棱线几何）、`selectMode` / `outline` / `outlineStyle` / `outlineColor` / `outlineWidthPx`、`speed` / `depthWrite` / `fadeIn`。它们会即时生效，过渡参数对它们无效。
 
@@ -1206,6 +1208,7 @@ setMode(mode: StyleMode, opts?: { duration?: number; dim?: number }): Promise<vo
 - **`setEdges(true, { duration })` 只对屏幕空间等宽棱线做 `uEdgeFade` 淡入**：几何仍旧 8ms 一片地建，建好一块亮一块。数据自带的线段包是直接切 `visible`，不会淡入。关闭时淡完才 `dispose`，避免「啪」一下消失。
 - **`setMode` 是压暗 → 换 → 亮回来**：`duration` 默认 300ms，`dim` 默认 0.35（夹在 0.05~1），Promise 在亮回来后 resolve。重复调用靠代次号作废旧编排；切到当前模式是空操作。`uFade` 与 `dimFactor` 是两条独立通道，不会打架。
 - **`fadeIn` 只作用于之后新加载的瓦片**（首次加载 / LOD 换瓦），不是「当前瓦片淡入」。默认 0；开启后淡入期间瓦片进透明队列，几百块同时淡入有一小段额外开销。
+- **选中态过渡（`selectTransition`）默认关闭**：传毫秒数或 `TransitionOptions`（如 `setStyle({ selectTransition: 220 })` 或单次 `select(hit, { transition: MOTION_PRESETS.micro })`）开启「先压暗周围建筑、略滞后高亮主体」的分阶段重叠节奏；建筑间切换保持背景压暗不闪烁，取消选中先平滑淡出再释放高亮槽位。
 
 ### 单体动画
 
@@ -1250,10 +1253,15 @@ rotateFeatureBy(smid: number, deltaRotation: number | [number, number, number], 
 
 ```ts
 class Path {
-  constructor(points: ArrayLike<number> | Array<[number, number, number]>, opts?: { closed?: boolean });
-  readonly length: number;                       // 总弧长（米）
-  sample(s: number, out: Float32Array | number[]): void;   // 按已走距离取点
-  sampleAt(t: number, out: Float32Array | number[]): void; // 按归一化进度取点
+  constructor(
+    points: ArrayLike<number> | Array<[number, number, number]>,
+    opts?: { closed?: boolean; smooth?: boolean | { segments?: number; alpha?: number } }
+  );
+  readonly length: number;                                   // 总弧长（米）
+  sample(s: number, out: Float32Array | number[]): void;     // 按已走距离取点
+  sampleAt(t: number, out: Float32Array | number[]): void;   // 按归一化进度取点
+  sampleTangent(s: number, out: Float32Array | number[]): void;  // 按已走距离取单位切线
+  tangentAt(t: number, out: Float32Array | number[]): void;      // 按归一化进度取单位切线
 }
 
 followPath(smid, points: Path | ArrayLike<number> | Array<[number, number, number]>, opts?: PathFollowOptions): void
@@ -1266,6 +1274,7 @@ interface PathFollowOptions {
   speed?: number;             // 线速度（米/秒）；给了 duration 就以 duration 为准
   loop?: boolean;             // 循环
   closed?: boolean;           // 折线首尾相连（传 Path 实例时无效，构造时决定）
+  smooth?: boolean | { segments?: number; alpha?: number }; // 可选向心 Catmull-Rom 弧线平滑（默认 false）
   easing?: EasingName | EasingFn;  // 作用在**已走距离**上，默认 linear（恒速）
   offset?: [number, number, number]; // 路径整体偏移（米）
   onComplete?: () => void;    // 非循环走完时回调
@@ -1284,7 +1293,7 @@ interface PathFollowOptions {
 ### GPU 路径动画（万级）
 
 ```ts
-registerGPUPath(points, opts?: { id?: number; name?: string; closed?: boolean }): number
+registerGPUPath(points, opts?: { id?: number; name?: string; closed?: boolean; smooth?: boolean | PathSmoothOptions }): number
 unregisterGPUPath(id: number): boolean
 getGPUPathManager(): GPUPathManager
 
@@ -1368,9 +1377,10 @@ function loop(now: number) {
 | `register(key, channel)` / `unregister(key)` / `unregisterPrefix(prefix)` | 通道注册与回收；注册同名会覆盖 |
 | `has(key)` / `isActive(key)` | 通道是否存在 / 是否有活跃 track |
 | `to(key, target, opts?)` | 推向目标；未注册的 key 抛错；`dim=3` 必须传三元数组 |
+| `timeline(steps)` | 编排串联、并行（`at: '<'`）、错峰重叠（`offset` / 负 `at`）与同帧回调（`{ call }`）；返回 `{ finished, active, cancel(), finish() }`，由 `tick()` 单时钟驱动 |
 | `cancel(key)` | 停在当前值，不写终值、不回调 |
 | `finish(key)` | 直接写终值并结束，回调 `onComplete` |
-| `clear()` | 丢弃全部 track（不回调） |
+| `clear()` | 丢弃全部 track 与活跃时间线（并结清其 `finished` Promise） |
 | `tick(now?)` | 推进一帧，返回是否还有活跃动画；无 track 时零成本早退 |
 | `onActive` | 新建 track / 立即写值 / `finish` 时触发，宿主用它踢一帧重绘；retarget 不触发 |
 | `budgetMs` | 单帧写入预算，默认 2.5ms；超了把剩余通道推到下一帧 |
@@ -1381,7 +1391,7 @@ function loop(now: number) {
 
 | 前缀 | 用途 |
 |---|---|
-| `style.*` | 样式字段（见上表）、`style.edgeFade`、`style.fade` |
+| `style.*` | 样式字段（见上表）、`style.edgeFade`、`style.fade`、`style.selectMix`、`style.dim` |
 | `feature.<smid>.translation` / `.elevation` / `.opacity` / `.color` / `.rotation` | 单体属性，按需惰性注册 |
 | `feature.<smid>.path` | 路径进度 0→1 |
 | `tile.<seq>.fade` | 新瓦片淡入，用完即回收 |

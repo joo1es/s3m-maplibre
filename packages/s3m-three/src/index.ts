@@ -217,13 +217,21 @@ export type { DepthCaptureContext, SkylineCapture } from './render/analysis/Dept
 export type { GpuEdgeParams } from './render/GpuEdgePass.js';
 export type { PickHit } from './render/Picker.js';
 
-export { Animator, Path, easing, cubicBezier, steps, EASING_NAMES } from './anim/index.js';
+export { Animator, Path, easing, cubicBezier, steps, EASING_NAMES, MOTION_PRESETS } from './anim/index.js';
 export type {
   Channel,
   SpringSpec,
   TransitionOptions,
+  TimelineStepBase,
+  TimelineTweenStep,
+  TimelineCallStep,
+  TimelineStep,
+  TimelineHandle,
+  PathOptions,
+  PathSmoothOptions,
   EasingFn,
   EasingName,
+  MotionPresetName,
 } from './anim/index.js';
 
 export {

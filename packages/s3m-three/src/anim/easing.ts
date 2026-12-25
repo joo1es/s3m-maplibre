@@ -183,3 +183,26 @@ export function steps(count: number, position: 'start' | 'end' = 'end'): EasingF
     return Math.min(1, (Math.floor(clamped * n) + bump) / n);
   };
 }
+
+/* ------------------------------------------------------------------ GIS 节奏预设 */
+
+/**
+ * 面向三维 GIS 场景的节奏预设（对应动画十二法则「Timing / 重量感分级」）。
+ *
+ * 按对象体量与视觉重要性区分节奏，可直接作为 `setStyle` / `animateFeature` / `select` 的
+ * `TransitionOptions` 传入；所有条目均为只读冻结对象，避免调用方误改共享状态：
+ * - `micro`    微交互反馈（悬停、点选、提示线）：利落不拖沓
+ * - `feature`  单体空间动作（建筑抬升、楼层拆解）：解析解弹簧，连续打断不断层
+ * - `scene`    全局场景转场（透明度、棱线、配色、正交切换）：沉稳均衡
+ * - `dramatic` 大尺度叙事转场（专题图大切换、昼夜光照）：大质量慢起慢落
+ * - `pop`      数据可视化轻量强调入场（柱体生长、重点告警）：轻微过冲而不失工程感
+ */
+export const MOTION_PRESETS = Object.freeze({
+  micro: Object.freeze({ duration: 160, easing: 'easeOutCubic' as EasingName }),
+  feature: Object.freeze({ spring: Object.freeze({ stiffness: 220, damping: 24 }) }),
+  scene: Object.freeze({ duration: 550, easing: 'easeInOutCubic' as EasingName }),
+  dramatic: Object.freeze({ duration: 750, easing: 'easeInOutQuart' as EasingName }),
+  pop: Object.freeze({ duration: 360, easing: 'easeOutBack' as EasingName }),
+});
+
+export type MotionPresetName = keyof typeof MOTION_PRESETS;

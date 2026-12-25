@@ -16,6 +16,7 @@
  * 这时改置 `uSelWhole = 1` 整块高亮，至少让用户看见自己点到了什么。
  */
 import * as THREE from 'three';
+import type { Animator, TransitionOptions } from '../../anim/Animator.js';
 import type { OutlineMaterial, S3MStyle } from '../StyleMaterial.js';
 import type { ThickLineMaterial } from '../EdgeLines.js';
 import type { FeatureStyleManager } from '../FeatureStyleManager.js';
@@ -28,6 +29,8 @@ import { clampOpacity, isPointCloudObject as isPointCloud, styledMaterialOf } fr
 export interface SelectionHost {
   readonly uniforms: StyleUniforms;
   readonly style: S3MStyle;
+  /** 可选动画调度器：用于 `selectTransition` 分阶段过渡；未注入时自动退回即时切换 */
+  readonly animator?: Animator;
   readonly outlineMaterial: OutlineMaterial;
   /** 选中棱线的全局材质（外观 uniform 的持有者） */
   readonly selectionEdgeMaterial: ThickLineMaterial;
@@ -43,6 +46,21 @@ export interface SelectionHost {
   createSelectionEdgeMaterial(mesh: THREE.Mesh): ThickLineMaterial;
 }
 
+/** 归一化选中过渡参数：0 / 负数 / NaN / Infinity 一律按即时切换处理 */
+function normalizeSelectTransition(
+  spec: number | TransitionOptions | undefined
+): TransitionOptions | null {
+  if (spec == null) return null;
+  if (typeof spec === 'number') {
+    return Number.isFinite(spec) && spec > 0 ? { duration: spec, easing: 'easeOutCubic' } : null;
+  }
+  if (spec.spring) return { ...spec };
+  if (typeof spec.duration === 'number' && Number.isFinite(spec.duration) && spec.duration > 0) {
+    return { easing: 'easeOutCubic', ...spec };
+  }
+  return null;
+}
+
 export class SelectionDecorator {
   /** 当前选中（null = 没选中） */
   selection: PickResult | null = null;
@@ -51,6 +69,10 @@ export class SelectionDecorator {
 
   private _outlineMeshes: THREE.Mesh[] = [];
   private _selectionEdgeMeshes: THREE.Mesh[] = [];
+  /** 选中过渡代次号：用于作废被新选中/重置顶掉的旧淡出回调 */
+  private _selectGen = 0;
+  /** 是否正处于取消选中的平滑淡出期（逻辑上 selection 已为 null，但高亮槽位延后到淡完释放） */
+  private _fadingOut = false;
 
   constructor(private readonly host: SelectionHost) {}
 
@@ -59,44 +81,101 @@ export class SelectionDecorator {
     return this._selectionEdgeMeshes;
   }
 
+  /** 取消正在进行的选中过渡轨道 */
+  private _cancelSelectAnim(): void {
+    const anim = this.host.animator;
+    if (!anim) return;
+    if (anim.has('style.selectMix')) anim.cancel('style.selectMix');
+    if (anim.has('style.dim')) anim.cancel('style.dim');
+  }
+
+  /** 释放已挂到网格上的高亮槽位、点云样式与轮廓装饰 */
+  private _clearVisualMeshes(): void {
+    for (const obj of this.selectedMeshes) {
+      if (isPointCloud(obj)) {
+        this.host.applyPointCloudStyle(obj as unknown as THREE.Points, false);
+        continue;
+      }
+      const mat = styledMaterialOf(obj as THREE.Mesh);
+      if (mat) {
+        mat.userData.uSelBatch.value = -1;
+        mat.userData.uSelWhole.value = 0;
+      }
+    }
+    this.selectedMeshes = [];
+    this.clearDecoration();
+    this.host.outlineMaterial.uniforms.uSelBatch.value = -1;
+    this.host.outlineMaterial.uniforms.uSelWhole.value = 0;
+    this.host.outlineMaterial.uniforms.uElevation.value = 0;
+    this._fadingOut = false;
+  }
+
   /** 场景清空 / 卸载时调用：丢掉所有装饰引用，不做逐对象清理 */
   reset(): void {
+    this._selectGen++;
+    this._fadingOut = false;
+    this._cancelSelectAnim();
     this.selection = null;
     this.selectedMeshes = [];
     this._outlineMeshes = [];
     this._selectionEdgeMeshes = [];
   }
 
-  select(result: PickResult | null, { silent = false }: { silent?: boolean } = {}): void {
-    // 清掉上一次
-    if (this.selection) {
-      for (const obj of this.selectedMeshes) {
-        // 点云：恢复成当前着色模式（去掉选中混色）
-        if (isPointCloud(obj)) {
-          this.host.applyPointCloudStyle(obj as unknown as THREE.Points, false);
-          continue;
-        }
-        const mat = styledMaterialOf(obj as THREE.Mesh);
-        if (mat) {
-          mat.userData.uSelBatch.value = -1;
-          mat.userData.uSelWhole.value = 0;
-        }
-      }
-      this.selectedMeshes = [];
-      this.clearDecoration();
-      this.selection = null;
-    }
+  select(
+    result: PickResult | null,
+    { silent = false, transition }: { silent?: boolean; transition?: number | TransitionOptions } = {}
+  ): void {
+    const tr = normalizeSelectTransition(transition ?? this.host.style.selectTransition);
+    const anim =
+      tr && this.host.animator?.has('style.selectMix') && this.host.animator?.has('style.dim')
+        ? this.host.animator
+        : null;
+    const hadVisualSelection = this.selection !== null || this._fadingOut;
+    const gen = ++this._selectGen;
 
     if (!result) {
-      this.host.uniforms.uSelMix.value = 0;
-      this.host.uniforms.uDim.value = 0;
-      this.host.outlineMaterial.uniforms.uSelBatch.value = -1;
-      this.host.outlineMaterial.uniforms.uSelWhole.value = 0;
-      this.host.outlineMaterial.uniforms.uElevation.value = 0;
+      if (!anim || !tr || !hadVisualSelection) {
+        this._cancelSelectAnim();
+        if (hadVisualSelection) this._clearVisualMeshes();
+        this.selection = null;
+        this.host.uniforms.uSelMix.value = 0;
+        this.host.uniforms.uDim.value = 0;
+        this.host.outlineMaterial.uniforms.uSelBatch.value = -1;
+        this.host.outlineMaterial.uniforms.uSelWhole.value = 0;
+        this.host.outlineMaterial.uniforms.uElevation.value = 0;
+        this.host.requestRepaint();
+        if (!silent) this.host.onPick(null);
+        return;
+      }
+
+      // 带过渡取消选中：目标态立即清空为 null，视觉槽位延后到淡出完成再释放（由 _selectGen 防竞态）
+      this.selection = null;
+      this._fadingOut = true;
+      this._cancelSelectAnim();
+
+      const needDimFade = (this.host.uniforms.uDim?.value ?? 0) > 1e-4;
+      let remaining = needDimFade ? 2 : 1;
+      const doneOne = (): void => {
+        if (gen !== this._selectGen) return;
+        if (--remaining > 0) return;
+        this._clearVisualMeshes();
+        this.host.requestRepaint();
+      };
+      anim.to('style.selectMix', 0, { ...tr, onComplete: doneOne });
+      if (needDimFade) {
+        anim.to('style.dim', 0, { ...tr, onComplete: doneOne });
+      }
       this.host.requestRepaint();
       if (!silent) this.host.onPick(null);
       return;
     }
+
+    const wasDimmed = (this.host.uniforms.uDim?.value ?? 0) > 0.5;
+    this._cancelSelectAnim();
+    if (hadVisualSelection) {
+      this._clearVisualMeshes();
+    }
+    this.selection = null;
 
     this.selection = result;
     const targetMeshes = new Set<THREE.Mesh>();
@@ -131,8 +210,43 @@ export class SelectionDecorator {
     for (const mesh of this.selectedMeshes) {
       if (isPointCloud(mesh)) this.host.applyPointCloudStyle(mesh as unknown as THREE.Points, true);
     }
-    this.host.uniforms.uSelMix.value = 1;
-    this.host.uniforms.uDim.value = this.host.style.dimOthers ? 1 : 0;
+
+    if (!anim || !tr) {
+      this.host.uniforms.uSelMix.value = 1;
+      this.host.uniforms.uDim.value = this.host.style.dimOthers ? 1 : 0;
+    } else {
+      const wantDim = this.host.style.dimOthers ? 1 : 0;
+      this.host.uniforms.uSelMix.value = 0;
+
+      if (wantDim === 1) {
+        if (wasDimmed) {
+          // 从建筑 A 直接切到建筑 B：保持背景压暗不闪烁，仅平滑亮起新目标
+          if ((this.host.uniforms.uDim?.value ?? 0) < 0.999) {
+            anim.to('style.dim', 1, tr);
+          } else {
+            this.host.uniforms.uDim.value = 1;
+          }
+          anim.to('style.selectMix', 1, tr);
+        } else {
+          // 舞台呈现 + 重叠节奏：先压暗周围建筑，略滞后（最多 50ms）亮起主体
+          const dimOpts = tr.spring
+            ? tr
+            : { ...tr, duration: Math.max(1, Math.round((tr.duration ?? 200) * 0.8)) };
+          const overlapDelay = tr.spring
+            ? 35
+            : Math.min(50, Math.round((tr.duration ?? 200) * 0.2));
+          anim.to('style.dim', 1, dimOpts);
+          anim.to('style.selectMix', 1, { ...tr, delay: (tr.delay ?? 0) + overlapDelay });
+        }
+      } else {
+        if ((this.host.uniforms.uDim?.value ?? 0) > 1e-4) {
+          anim.to('style.dim', 0, tr);
+        } else {
+          this.host.uniforms.uDim.value = 0;
+        }
+        anim.to('style.selectMix', 1, tr);
+      }
+    }
 
     if (this.host.style.outline) {
       // 棱线 / 外扩轮廓都是按「面」设计的，点云画不出来也不该画
@@ -264,7 +378,11 @@ export class SelectionDecorator {
     const u = this.host.selectionEdgeMaterial.uniforms;
     u.uColor.value.set(s.outlineColor ?? s.selectColor);
     u.uWidth.value = Math.max(0.1, s.outlineWidthPx ?? 3);
-    u.uOpacity.value = clampOpacity(s.opacity);
+    if (u.uOpacity) {
+      const selFactor =
+        this.selection || this._fadingOut ? clampOpacity(this.host.uniforms.uSelMix?.value ?? 1) : 1;
+      u.uOpacity.value = clampOpacity(s.opacity) * selFactor;
+    }
     // 只加全局 selectElevation：单体自己的拔高已经写在状态纹理第 2 行 z 里，
     // 顶点着色器采样时带出来了，这里再加一次就会双重拔高
     if (u.uElevation) u.uElevation.value = s.selectElevation ?? 0;
@@ -398,7 +516,11 @@ export class SelectionDecorator {
         this._decorateMeshes({ ...sel, batchId, mesh }, [mesh]);
       }
     }
-    this.host.uniforms.uSelMix.value = 1;
-    this.host.uniforms.uDim.value = this.host.style.dimOthers ? 1 : 0;
+    if (!this.host.animator?.isActive('style.selectMix')) {
+      this.host.uniforms.uSelMix.value = 1;
+    }
+    if (!this.host.animator?.isActive('style.dim')) {
+      this.host.uniforms.uDim.value = this.host.style.dimOthers ? 1 : 0;
+    }
   }
 }

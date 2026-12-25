@@ -453,11 +453,19 @@ interface Stats {
 动画能力全部来自内部 `viewer.animator`。**不需要自己开 `requestAnimationFrame`**：`layer.render()` 每帧调用 `viewer.renderFrame()` → `animator.tick()`，返回 `true` 时自动 `map.triggerRepaint()`；启动动画时 `animator.onActive` 也会主动踢一帧。
 
 ```ts
-// 调度器直连
+// 调度器直连与时间线编排
 layer.animation.cancel('style.opacity');   // 停在当前值，不回弹
 layer.animation.finish('style.opacity');   // 直接跳到终值
 layer.animation.budgetMs = 3;              // 单帧写入预算（默认 2.5ms）
 layer.animation.activeCount;               // 当前活跃 track 数
+
+const tl = layer.animation.timeline([
+  { key: 'style.fade', to: 0.35, transition: { duration: 240, easing: 'easeInOutQuad' } },
+  { call: () => layer.setStyle({ mode: STYLE.HEIGHT }) },
+  { key: 'style.fade', to: 1, transition: { duration: 240, easing: 'easeOutCubic' } },
+  { key: 'style.edgeFade', to: 1, at: '<', offset: 60, transition: { duration: 300 } },
+]);
+await tl.finished;
 ```
 
 `layer.animation` 是只读 getter，返回 `viewer.animator`，不能整体赋值。也不要手动调 `tick()`，否则会双倍推进。
@@ -510,6 +518,7 @@ await layer.setMode(STYLE.HEIGHT, { duration: 300, dim: 0.35 });
 - `getStyle()` 立即返回目标值，动画进行中也一样；当前显示值在 `viewer.style`。
 - 全局 `opacity` 允许到 0：到 0 时本层跳过绘制（不写颜色也不写深度），底图不会被挖洞。`getStyle().opacity` 与屏幕一致。
 - `setStyle({ fadeIn: 500 })` 让**之后新加载的瓦片**（含 LOD 换瓦）淡入，默认 0；淡入期间这些瓦片会进透明队列。
+- `setStyle({ selectTransition: 220 })`（或单次 `layer.select(hit, { transition: MOTION_PRESETS.micro })`）开启选中态分阶段过渡：先压暗背景再高亮主体，建筑间切换不闪烁；默认关闭。
 - `shading` 首次切换不再现场编译：首帧后会自动预热另一种变体（构造选项 `prewarmShading`，默认开）。要自己挑时机就关掉它再调 `layer.prewarmShading()`。
 
 ### 单体动画
@@ -565,7 +574,7 @@ layer.stopPath(smid);   // 停在当前位置
 ```
 
 - 路径点是**数据集局部 ENU 米坐标**（相对该单体所属数据集的锚点；单数据集时就是场景 ENU），不是经纬度；需要经纬度路线时先换算成 ENU 再加 `offset`。
-- 缓动作用在**弧长**上，不是顶点索引，顶点疏密不均也不会忽快忽慢。
+- 缓动作用在**弧长**上，不是顶点索引，顶点疏密不均也不会忽快忽慢；传入 `smooth: true`（或 `{ segments, alpha }`）可启用向心 Catmull-Rom 样条弧线平滑，消除拐角折线感（默认关闭）。
 - `duration` 与 `speed`（米/秒）二选一，都不给默认 2000ms；`loop` 每次从起点重来，`closed` + `loop` 才是无缝循环。
 - 对同一 smid 再次 `followPath` 会从新路径的**起点**重新开始，不是从当前位置接续；要接续就先 `stopPath`，自行裁掉已走路段并换算 `offset`。
 - 不要和 `moveFeature` 同时驱动同一个单体，两者都写 `translation`。
@@ -574,7 +583,7 @@ layer.stopPath(smid);   // 停在当前位置
 ### GPU 路径动画（万级）
 
 ```ts
-registerGPUPath(points, opts?: { id?: number; name?: string; closed?: boolean }): number
+registerGPUPath(points, opts?: { id?: number; name?: string; closed?: boolean; smooth?: boolean | PathSmoothOptions }): number
 unregisterGPUPath(id: number): boolean
 getGPUPathManager(): GPUPathManager
 bindGPUPath(smid, path: number | Path | ArrayLike<number> | Array<[number, number, number]>, options?: Omit<GPUPathOptions, 'pathId'>): number

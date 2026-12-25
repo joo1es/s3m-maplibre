@@ -300,6 +300,31 @@ export class StyleController {
         this.host.requestRepaint();
       },
     });
+
+    // 选中高亮混合因子：供 SelectionDecorator 做分阶段选中淡入/淡出
+    this.host.animator.register('style.selectMix', {
+      dim: 1,
+      read: (out) => {
+        out[0] = this.host.uniforms.uSelMix?.value ?? 0;
+      },
+      write: (v) => {
+        if (this.host.uniforms.uSelMix) this.host.uniforms.uSelMix.value = clampOpacity(v[0]);
+        this.host.sel.syncStyle();
+        this.host.requestRepaint();
+      },
+    });
+
+    // 选中背景压暗因子：供 SelectionDecorator 做「先压暗再高亮」舞台呈现过渡
+    this.host.animator.register('style.dim', {
+      dim: 1,
+      read: (out) => {
+        out[0] = this.host.uniforms.uDim?.value ?? 0;
+      },
+      write: (v) => {
+        if (this.host.uniforms.uDim) this.host.uniforms.uDim.value = clampOpacity(v[0]);
+        this.host.requestRepaint();
+      },
+    });
   }
 
   /** 通道写完一个样式键后的最小副作用（全部 O(1)） */

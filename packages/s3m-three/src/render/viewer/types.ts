@@ -8,7 +8,7 @@
  * 这类既有写法不受影响。
  */
 import * as THREE from 'three';
-import type { Path } from '../../anim/Path.js';
+import type { Path, PathSmoothOptions } from '../../anim/Path.js';
 import type { EasingFn, EasingName } from '../../anim/easing.js';
 import type { FeatureAttributes, GeoPackageEntry, ParsedTile, Stats } from '../../core/types.js';
 import type { UnsupportedPolicy } from '../../core/degradations.js';
@@ -505,6 +505,8 @@ export interface PathFollowOptions {
   loop?: boolean;
   /** 是否把折线首尾相连 */
   closed?: boolean;
+  /** 可选样条弧线平滑（默认 false，不传保持原折线）；传 true 或细分参数启用向心 Catmull-Rom */
+  smooth?: boolean | PathSmoothOptions;
   /** 缓动曲线：作用在**已走距离**上，默认 linear（恒速） */
   easing?: EasingName | EasingFn;
   /** 路径整体偏移（米），相当于路径原点 */

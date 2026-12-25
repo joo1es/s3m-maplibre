@@ -27,7 +27,9 @@ layer.setEdges('line', { duration: 300 });
 layer.setProjection('orthographic', { duration: 600, easing: 'easeOutCubic' });
 ```
 
-内置缓动曲线包括：`linear`、`easeInQuad`、`easeOutQuad`、`easeInOutQuad`、`easeInCubic`、`easeOutCubic`、`easeInOutCubic`、`easeInOutSine`、`easeOutBack` 等，也可传入自定义 `(t: number) => number` 或弹簧参数 `{ stiffness, damping }`。
+内置缓动曲线包括：`linear`、`easeInQuad`、`easeOutQuad`、`easeInOutQuad`、`easeInCubic`、`easeOutCubic`、`easeInOutCubic`、`easeInOutSine`、`easeOutBack` 等，也可传入自定义 `(t: number) => number`、弹簧参数 `{ stiffness, damping }` 或面向三维 GIS 体量分级的冻结预设 `MOTION_PRESETS`（`micro` / `feature` / `scene` / `dramatic` / `pop`）。
+
+可选开启选中态分阶段过渡（默认关闭）：`layer.setStyle({ selectTransition: 220 })` 或单次 `layer.select(hit, { transition: MOTION_PRESETS.micro })`，先压暗周围建筑再略滞后亮起目标，切换建筑时背景不闪烁。
 
 ---
 
@@ -71,6 +73,7 @@ layer.followPath(
   {
     duration: 12000,
     loop: true,
+    smooth: true, // 可选：向心 Catmull-Rom 样条平滑拐角，默认 false
     easing: 'linear',
   },
 );
@@ -108,11 +111,20 @@ layer.crossFadeStyles(
 
 ---
 
-## 6. 调度器直连与生命周期
+## 6. 调度器直连、时间线编排与生命周期
 
-你可以通过 `layer.animation` 直接访问底层 `Animator` 实例，注册自定义数值通道、取消指定通道或一键清空全部在途动画：
+你可以通过 `layer.animation` 直接访问底层 `Animator` 实例，注册自定义数值通道、用 `timeline()` 编排串联 / 并行 / 错峰重叠动效、取消指定通道或一键清空全部在途动画：
 
 ```ts [animator-ctrl.ts]
+import { MOTION_PRESETS } from 's3m-maplibre';
+
+// 编排多阶段时间线（支持串联、并行 at: '<'、错峰 offset / 负 at 与同帧回调）
+const tl = layer.animation.timeline([
+  { key: 'style.opacity', to: 0.5, transition: MOTION_PRESETS.scene },
+  { key: 'style.edgeOpacity', to: 1, at: '<', offset: 60, transition: MOTION_PRESETS.micro },
+]);
+await tl.finished;
+
 // 取消单条通道，或清空全部在途动画（图层销毁时也会自动清理）
 layer.animation.cancel('style.opacity');
 layer.animation.clear();

@@ -625,6 +625,7 @@ export class S3MViewer {
     this._sel = new SelectionDecorator({
       uniforms: this.uniforms,
       style: this.style,
+      animator: this.animator,
       outlineMaterial: this.outlineMaterial,
       selectionEdgeMaterial: this.selectionEdgeMaterial,
       featureStyleManager: this._featureStyleManager,
@@ -1320,7 +1321,7 @@ export class S3MViewer {
   /** 注册 GPU 路径到路径库，返回路径 ID */
   registerGPUPath(
     points: Path | ArrayLike<number> | Array<[number, number, number]>,
-    opts: { id?: number; name?: string; closed?: boolean } = {}
+    opts: { id?: number; name?: string; closed?: boolean; smooth?: boolean | import('../anim/Path.js').PathSmoothOptions } = {}
   ): number {
     return this._paths.registerGPUPath(points, opts);
   }
@@ -2311,9 +2312,12 @@ export class S3MViewer {
 
   /**
    * 选中一个单体（或整块网格），高亮与轮廓装饰见 viewer/SelectionDecorator.ts。
-   * 传 `null` 清空选中；`silent` 为真时不触发 `onPick`。
+   * 传 `null` 清空选中；`silent` 为真时不触发 `onPick`；`transition` 可覆盖本轮选中过渡时长/曲线。
    */
-  select(result: PickResult | null, opts: { silent?: boolean } = {}): void {
+  select(
+    result: PickResult | null,
+    opts: { silent?: boolean; transition?: number | TransitionOptions } = {}
+  ): void {
     this.picker?.invalidateCache();
     this._sel.select(result, opts);
   }
