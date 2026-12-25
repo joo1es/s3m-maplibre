@@ -25,23 +25,7 @@
 | **`s3m-three`** | 宿主无关的 S3M 解析与 Three.js 渲染内核 | 纯 Three.js 展厅、数字孪生大屏、无地图场景、或需要自定义 `GeoAdapter` 接入其他引擎 | `three` (peer) |
 
 > [!TIP]
-> **一句话选型**：只要你的页面有 MapLibre / Mapbox 底图，直接装 **`s3m-maplibre`**；如果只是纯 Three.js 场景、或者只想单独调用 `parseS3MB()` / `S3MTileset`，装 **`s3m-three`**。
-
-```text
-  SuperMap iServer / 静态 .scp + .s3mb / .s3m / .s3mblock
-                          │
-            ┌─────────────▼─────────────┐
-            │        s3m-three          │  ← 宿主无关内核
-            │  Worker 解析 · 瓦片树 LOD │
-            │  着色 · 拾取 · 分析 · 动画 │
-            └─────────────┬─────────────┘
-                          │
-            ┌─────────────▼─────────────┐
-            │       s3m-maplibre        │  ← 地图适配层
-            │  S3MLayer · 墨卡托精放置  │
-            │  全局正交 · 近裁剪面适配  │
-            └───────────────────────────┘
-```
+> **一句话选型**：只要你的页面有 MapLibre / Mapbox 底图，直接装 **`s3m-maplibre`**；如果只是纯 Three.js 场景、或者只想单独调用 `parseS3MB()` / `S3MTileset`，装 **`s3m-three`**。点选上方四层架构图可快速查看各层核心模块与对应 API。
 
 ---
 
@@ -51,12 +35,12 @@
 
 | 数据形态 | 瓦片格式 | 支持情况 |
 |---|---|---|
-| 精细人工建模 / BIM / 城市白模 / 管线 | `.s3mb` (v2 / v2.1 / v3 / v3.01) | ✅ 完整支持（含 MeshOpt / Draco / 实例化 / 多索引包） |
-| 现代图集分包场景（如 CBD / 鸟巢） | `.s3mblock` + `.texblock` | ✅ 完整支持（含 `#N` 组解引用与外部高清图集升级） |
-| 历史倾斜摄影与模型缓存（S3M 1.x） | `.s3m`（`<SuperMapCache>` XML） | ✅ 完整支持（含自动 `data/path/` 子瓦寻址与多索引包线框） |
-| 3D 高斯泼溅（3DGS） | `.s3mb` v3.01 (`3DGaussianSplatting`) | ✅ 完整支持（各向异性协方差投影、视角排序、拾取与透明度） |
-| 点云（LAS / 分类点云） | `.s3mb` (Draco / MeshOpt `0x10000`) | ✅ 完整支持 |
-| 数据集级水面特效 | `*.water` (Ogre XML 附件) | ✅ 支持解析并暴露 `waterEffect` 参数 |
+| 精细人工建模 / BIM / 城市白模 / 管线 | `.s3mb` (v2 / v2.1 / v3 / v3.01) | 完整支持（含 MeshOpt / Draco / 实例化 / 多索引包） |
+| 现代图集分包场景（如 CBD / 鸟巢） | `.s3mblock` + `.texblock` | 完整支持（含 `#N` 组解引用与外部高清图集升级） |
+| 历史倾斜摄影与模型缓存（S3M 1.x） | `.s3m`（`<SuperMapCache>` XML） | 完整支持（含自动 `data/path/` 子瓦寻址与多索引包线框） |
+| 3D 高斯泼溅（3DGS） | `.s3mb` v3.01 (`3DGaussianSplatting`) | 完整支持（各向异性协方差投影、视角排序、拾取与透明度） |
+| 点云（LAS / 分类点云） | `.s3mb` (Draco / MeshOpt `0x10000`) | 完整支持 |
+| 数据集级水面特效 | `*.water` (Ogre XML 附件) | 支持解析并暴露 `waterEffect` 参数 |
 | 地形 / 影像栅格缓存 | `Terrainz` / `DEM` / `Image` | 自动识别为非模型并给出明确语义提示，不误报缺瓦片 |
 
 ---
@@ -65,9 +49,9 @@
 
 | 宿主引擎 | 支持版本 | 说明 |
 |---|---|---|
-| **MapLibre GL JS** | `v4.x` / `v5.x` | 一等公民支持；v5 原生兼容 Globe 与 Mercator 模式 |
+| **MapLibre GL JS** | `v4.x` / `v5.x` / `v6.x` | 一等公民支持；v5/v6 原生兼容 Globe、Mercator 与 `v6.20+ projectedCamera` |
 | **Mapbox GL JS** | `v2.x` / `v3.x` | 通过自定义图层接口兼容（需注意 Mapbox Token） |
-| **Three.js** | `>= 0.158`（推荐 `0.169+`） | `peerDependencies`，打包器自动去重保证单实例 |
+| **Three.js** | `>= 0.155`（推荐 `0.169+`） | `peerDependencies`，打包器自动去重保证单实例 |
 | **浏览器运行环境** | Chrome / Edge / Firefox / Safari 现代版 | 需要 WebGL2 + WebAssembly（MeshOpt / Draco / CRN 解码） |
 
 ---

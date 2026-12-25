@@ -12,6 +12,13 @@
         -webkit-font-smoothing: antialiased;
       }
       #map { position: absolute; inset: 0; background: #0b101b; }
+      html.s3m-embed #panel,
+      html.s3m-embed #hint,
+      html.s3m-embed #feature,
+      html.s3m-embed .maplibregl-ctrl-top-right,
+      html.s3m-embed .maplibregl-ctrl-bottom-right {
+        display: none !important;
+      }
 
       /* 自定义精致滚动条 */
       ::-webkit-scrollbar { width: 5px; height: 5px; }

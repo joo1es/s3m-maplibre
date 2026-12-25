@@ -24,6 +24,19 @@ import {
  *  @returns {() => void} 清理函数
  */
 export function initDemo(host) {
+const urlParams = new URLSearchParams(window.location.search);
+const embedMode = urlParams.get('embed') === '1';
+const embedZoom = (() => {
+  const v = Number(urlParams.get('zoom'));
+  return Number.isFinite(v) && v >= 10 && v <= 22 ? v : 15.5;
+})();
+const embedPadTop = (() => {
+  const v = Number(urlParams.get('padTop'));
+  return Number.isFinite(v) && v >= 0 && v <= 300 ? v : 136;
+})();
+const initialTheme = urlParams.get('theme') === 'dark' ? 'dark' : 'light';
+const embedBgColor = (theme) => (theme === 'dark' ? '#111318' : '#f5f5f2');
+
 /** 常用预设快捷方式 */
 const PRESETS = [
   {
@@ -35,6 +48,15 @@ const PRESETS = [
     align: 'origin',
     heightOffset: 0,
     underground: false,
+    // cbd.scp 声明的 geoBounds 约 2.3×2.1km，但实际建筑群集中在中央约 448×448m；
+    // 嵌入小窗给 top padding 把地面锚点略下移，让 234m 高楼悬挑顶部留出舒适空间不裁顶。
+    camera: {
+      center: [116.4582, 39.9140],
+      zoom: embedMode ? embedZoom : 16.2,
+      pitch: 55,
+      bearing: -30,
+      padding: embedMode ? { top: embedPadTop, bottom: 0, left: 0, right: 0 } : undefined,
+    },
   },
   {
     id: 'comModel',
@@ -337,7 +359,9 @@ function baseStyle() {
       attribution: 'Elevation: AWS Terrain Tiles',
     },
   };
-  const layers = [{ id: 'bg', type: 'background', paint: { 'background-color': '#e9edf2' } }];
+  const layers = [
+    { id: 'bg', type: 'background', paint: { 'background-color': embedMode ? embedBgColor(initialTheme) : '#e9edf2' } },
+  ];
 
   if (!noBasemap) {
     sources.osm = {
@@ -567,14 +591,15 @@ function initBasemapControls() {
 const map = new maplibregl.Map({
   container: host,
   style: baseStyle(),
-  center: [116.4581, 39.9123],
-  zoom: 16.2,
-  pitch: 60,
+  center: [116.4582, 39.9140],
+  zoom: embedMode ? embedZoom : 16.2,
+  pitch: 55,
   bearing: -30,
   maxPitch: 85,
   antialias: true,
   attributionControl: { compact: true },
 });
+if (embedMode) map.setPadding({ top: embedPadTop, bottom: 0, left: 0, right: 0 });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
 
 /**
@@ -891,7 +916,13 @@ async function loadSource(rawUrl) {
   //  16.6，出来只有一两个像素；预设直接给近景镜头。
   if (!userMovedCamera && matchedPreset?.camera) {
     const c = matchedPreset.camera;
-    map.jumpTo({ center: c.center, zoom: c.zoom, pitch: c.pitch ?? 58, bearing: c.bearing ?? -25 });
+    map.jumpTo({
+      center: c.center,
+      zoom: c.zoom,
+      pitch: c.pitch ?? 58,
+      bearing: c.bearing ?? -25,
+      ...(c.padding ? { padding: c.padding } : {}),
+    });
   } else {
     fitLayerBounds(matchedPreset ? { pitch: matchedPreset.pitch ?? 58, bearing: matchedPreset.bearing ?? -25 } : undefined);
   }
@@ -2706,7 +2737,224 @@ function renderFeature(f) {
   }
 }
 
-layer.onPick = (f) => renderFeature(f);
+const postEmbed = (payload) => {
+  if (embedMode && window.parent && window.parent !== window) {
+    window.parent.postMessage(payload, '*');
+  }
+};
+
+let embedOrbitRaf = 0;
+let embedLastPick = null;
+const stopEmbedOrbit = () => {
+  if (embedOrbitRaf) {
+    cancelAnimationFrame(embedOrbitRaf);
+    embedOrbitRaf = 0;
+  }
+};
+if (embedMode) {
+  map.on('mousedown', stopEmbedOrbit);
+  map.on('touchstart', stopEmbedOrbit);
+  map.on('wheel', stopEmbedOrbit);
+}
+
+const resolveSampleSmid = () => {
+  if (embedLastPick?.smid != null) return embedLastPick.smid;
+  const canvas = map.getCanvas();
+  const w = canvas.clientWidth || 400;
+  const h = canvas.clientHeight || 300;
+  for (const [rx, ry] of [[0.5, 0.52], [0.5, 0.42], [0.46, 0.55], [0.55, 0.48], [0.5, 0.62]]) {
+    const hit = layer.pick(w * rx, h * ry);
+    if (hit?.smid != null) {
+      embedLastPick = hit;
+      postEmbed({
+        type: 's3m:pick',
+        hit: { smid: hit.smid, height: hit.height ?? null, floors: hit.floors ?? null, triangles: hit.triangles ?? null },
+      });
+      return hit.smid;
+    }
+  }
+  return null;
+};
+
+layer.onPick = (f) => {
+  embedLastPick = f ?? null;
+  renderFeature(f);
+  postEmbed({
+    type: 's3m:pick',
+    hit: f
+      ? {
+          smid: f.smid ?? null,
+          height: f.height ?? null,
+          floors: f.floors ?? null,
+          triangles: f.triangles ?? null,
+          datasetId: f.datasetId ?? '',
+        }
+      : null,
+  });
+};
+
+const onEmbedMessage = (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.type !== 's3m:cmd') return;
+  try {
+    if (msg.cmd === 'setStyle' && msg.patch) {
+      layer.setStyle(msg.patch, msg.transition);
+    } else if (msg.cmd === 'setMode' && typeof msg.mode === 'number') {
+      void layer.setMode(msg.mode, msg.opts);
+    } else if (msg.cmd === 'setEdges') {
+      layer.setEdges(msg.edges, msg.transition);
+    } else if (msg.cmd === 'setProjection') {
+      layer.setProjection(msg.projection, msg.transition);
+    } else if (msg.cmd === 'setLight' && msg.light) {
+      layer.setLight(msg.light);
+    } else if (msg.cmd === 'setPickCacheSize' && typeof msg.size === 'number') {
+      layer.setPickCacheSize(msg.size);
+    } else if (msg.cmd === 'setNearPlaneScale' && typeof msg.scale === 'number') {
+      layer.setNearPlaneScale(msg.scale);
+    } else if (msg.cmd === 'setDepthMode' && typeof msg.mode === 'string') {
+      layer.setDepthMode(msg.mode);
+    } else if (msg.cmd === 'setClip') {
+      if (typeof msg.height === 'number' && Number.isFinite(msg.height)) {
+        layer.setClipping({ type: 'plane', point: [0, 0, msg.height], normal: [0, 0, -1] });
+      } else {
+        layer.setClipping(null);
+      }
+    } else if (msg.cmd === 'setPost') {
+      const mode = msg.mode ?? 'off';
+      if (mode === 'off') {
+        layer.setPresenter(null);
+        postEffect?.dispose();
+        postEffect = null;
+        postMode = null;
+      } else {
+        const radius = msg.radius ?? (mode === 'blur' ? 5 : 8);
+        const strength = msg.strength ?? 1.5;
+        const threshold = msg.threshold ?? 0.55;
+        if (!postEffect || postMode !== mode) {
+          layer.setPresenter(null);
+          postEffect?.dispose();
+          postEffect = createPostPresenter(layer, { mode, radius, strength, threshold });
+          layer.setPresenter(postEffect.presenter);
+          postMode = mode;
+        } else {
+          postEffect.setRadius(radius);
+          postEffect.setStrength(strength);
+          postEffect.setThreshold(threshold);
+        }
+      }
+    } else if (msg.cmd === 'setOverlay') {
+      if (typeof msg.cover === 'boolean') {
+        modelCover?.handle.remove();
+        modelCover = null;
+        if (msg.cover) {
+          modelCover = addModelCover(layer, {
+            center: [116.4580, 39.9133, 0],
+            size: [340, 340],
+            height: 270,
+            opacity: 0.22,
+          });
+        }
+      }
+      if (typeof msg.glow === 'boolean') {
+        glowCube?.handle.remove();
+        glowCube = null;
+        if (msg.glow) {
+          glowCube = addGlowCube(layer, {
+            center: [116.4580, 39.9133, 0],
+            size: [360, 360],
+            height: 290,
+            color: '#2563eb',
+            glow: 0.85,
+            haloWidth: 16,
+            speed: 0.12,
+            chroma: 0.55,
+            pool: true,
+            shell: true,
+          });
+        }
+      }
+    } else if (msg.cmd === 'setOrbit') {
+      stopEmbedOrbit();
+      if (msg.enabled) {
+        let lastTs = performance.now();
+        const step = (ts) => {
+          const dt = Math.min(0.05, (ts - lastTs) / 1000);
+          lastTs = ts;
+          map.setBearing(map.getBearing() + dt * 16);
+          embedOrbitRaf = requestAnimationFrame(step);
+        };
+        embedOrbitRaf = requestAnimationFrame(step);
+      }
+    } else if (msg.cmd === 'animateSampleFeature') {
+      const smid = msg.smid ?? resolveSampleSmid();
+      if (smid != null) {
+        if (msg.elevated) {
+          layer.animateFeature(
+            smid,
+            { elevation: 32, color: '#2563eb' },
+            { spring: { stiffness: 180, damping: 16 } },
+          );
+        } else {
+          layer.animateFeature(smid, { elevation: 0 }, { duration: 420, easing: 'easeOutCubic' });
+          setTimeout(() => layer.removeFeatureStyle(smid), 440);
+        }
+      }
+    } else if (msg.cmd === 'styleFeature') {
+      if (msg.reset) {
+        layer.clearFeatureStyles();
+      } else {
+        const smid = msg.smid ?? resolveSampleSmid();
+        if (smid != null) layer.setFeatureStyle(smid, msg.style ?? {});
+      }
+    } else if (msg.cmd === 'flyCloseUp') {
+      stopEmbedOrbit();
+      const cbdCam = PRESETS[0].camera;
+      if (msg.close) {
+        map.easeTo({
+          center: [116.4581, 39.9136],
+          zoom: 17.5,
+          pitch: 72,
+          bearing: -26,
+          padding: { top: 40, bottom: 0, left: 0, right: 0 },
+          duration: 600,
+        });
+      } else if (cbdCam) {
+        map.easeTo({
+          center: cbdCam.center,
+          zoom: cbdCam.zoom,
+          pitch: cbdCam.pitch,
+          bearing: cbdCam.bearing,
+          ...(cbdCam.padding ? { padding: cbdCam.padding } : {}),
+          duration: 500,
+        });
+      }
+    } else if (msg.cmd === 'setTheme' && (msg.theme === 'dark' || msg.theme === 'light')) {
+      const col = embedBgColor(msg.theme);
+      if (map.getLayer('bg')) map.setPaintProperty('bg', 'background-color', col);
+      document.documentElement.style.background = col;
+      document.body.style.background = col;
+    } else if (msg.cmd === 'resetCamera') {
+      stopEmbedOrbit();
+      const cbdCam = PRESETS[0].camera;
+      if (cbdCam) {
+        map.easeTo({
+          center: cbdCam.center,
+          zoom: cbdCam.zoom,
+          pitch: cbdCam.pitch,
+          bearing: cbdCam.bearing,
+          ...(cbdCam.padding ? { padding: cbdCam.padding } : {}),
+          duration: 480,
+        });
+      } else {
+        const b = layer.getBounds();
+        if (b) map.fitBounds(b, { padding: 24, pitch: 62, bearing: -32, duration: 480, maxZoom: 17.2 });
+      }
+    }
+  } catch {
+    /* 嵌入式演示指令异常不污染宿主 */
+  }
+};
+if (embedMode) window.addEventListener('message', onEmbedMessage);
 
 /* ---------------------------------------------------------------- 地图加载入口 */
 
@@ -2895,13 +3143,24 @@ const statsTimer = setInterval(() => {
     $('stPrograms').textContent = s.programs;
     $('stTex').textContent = s.textures;
     $('stGeo').textContent = s.geometries;
+    postEmbed({
+      type: 's3m:stats',
+      stats: {
+        tiles: s.tiles,
+        triangles: s.triangles,
+        drawCalls: s.drawCalls,
+        fps: layer.fps || 0,
+      },
+    });
   }
   if (currentDatasets.length > 0) updateLegend();
 }, 600);
 
 window.__s3m = { map, layer, renderFeature, loadSource, captureScreenshot };
+if (embedMode) postEmbed({ type: 's3m:ready' });
 
 return () => {
+  if (embedMode) window.removeEventListener('message', onEmbedMessage);
   captureController?.abort();
   clearInterval(statsTimer);
   // 先摘掉自己的覆盖物，触发 onRemove 释放几何与材质；map.remove() 之后底座就没了

@@ -42,6 +42,8 @@
         width: 290px; padding: 14px 16px;
         display: flex; flex-direction: column; gap: 12px;
       }
+      html.s3m-in-docs .demo-tabs { display: none !important; }
+      html.s3m-in-docs #panel { top: 14px !important; }
 
       /* 演示切换栏 —— 与 site/src/shared/demo-tabs.ts 产出的标记 / 样式保持一致。
          这一页没有构建入口（直接维护产物），所以这里是手写副本，改那边记得同步这里。 */
@@ -182,6 +184,7 @@
     </style>
   </head>
   <body>
+    <script>if (new URLSearchParams(location.search).get('inDocs') === '1') document.documentElement.classList.add('s3m-in-docs');</script>
     <nav class="demo-tabs" aria-label="演示切换">
       <a href="./index.html">数据集演示</a>
       <a class="on" aria-current="page" href="./three.html">three.js</a>

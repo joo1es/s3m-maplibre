@@ -54,6 +54,7 @@ export * from 's3m-three';
 export type { MapLike, MapMouseEventLike, WorldCoordinateHelperLike } from './MapLibreGeoAdapter.js';
 export { DEFAULT_FOV, createMapLibreGeoAdapter, extractWorldCoordinateHelper } from './MapLibreGeoAdapter.js';
 
+/** S3MLayer 构造选项：继承 HostRendererOptions，并支持自定义 GeoAdapter 接管投影换算 */
 export interface S3MLayerOptions extends HostRendererOptions {
   /**
    * 自定义 GeoAdapter，完全接管「经纬度 → 宿主世界坐标」的换算。
@@ -118,6 +119,10 @@ const VIEWER_READONLY_PROPS = [
 const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor', 'calmWhileInteracting'] as const;
 
 
+/**
+ * MapLibre GL JS / Mapbox GL JS 原生自定义三维图层。
+ * 封装墨卡托投影换算、逐帧相机同步、正交投影、近裁剪面自适应与交互拾取，并完整透传 S3MViewer 内核能力。
+ */
 export class S3MLayer extends HostRenderer {
   readonly type = 'custom' as const;
   readonly renderingMode = '3d' as const;
