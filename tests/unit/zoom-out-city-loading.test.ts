@@ -428,3 +428,121 @@ describe('点云分类码着色兜底（MeshOpt 全黑占位 color + classificat
     expect(col[6]!).toBe(0);
   });
 });
+
+describe('大瓦片流式下载活跃保活（防 40MB 瓦片被固定总超时误杀导致画面缺块）', () => {
+  test('持续收到分块数据的超大瓦片总耗时超过 tileTimeoutMs 仍完整成功，且本地解析不再被网络超时中止', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/config')) {
+        return new Response(
+          JSON.stringify({
+            version: 3.01,
+            position: { x: 118.14, y: 48.33, z: 0, units: 'Degree' },
+            rootTiles: [{ url: './big.s3mb' }],
+          }),
+          { status: 200 }
+        );
+      }
+      // 模拟 40MB 大瓦片：共 6 个分块，每 35ms 到一块（总计 ~210ms > tileTimeoutMs=90ms），但从未静默卡死
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          for (let i = 0; i < 6; i++) {
+            if (init?.signal?.aborted) {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 35));
+            if (init?.signal?.aborted) {
+              controller.error(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const ts = new S3MTileset({
+        configUrl: 'https://example.com/sng/config',
+        tileTimeoutMs: 90,
+        maxRetries: 0,
+        useWorker: false,
+        buildTile: async () => ({
+          group: new THREE.Group(),
+          stats: { meshes: 1, vertices: 3, triangles: 1, textures: 0, instanced: 0, edgeLines: 0, skipped: [] },
+          objects: [],
+        }),
+        onError: () => {},
+      });
+      // 模拟大瓦片本地解析耗时 130ms（> tileTimeoutMs=90ms），此时字节早已下完，绝不该被网络超时打断
+      (ts as any)._parseClassicTile = async (buf: ArrayBuffer) => {
+        expect(buf.byteLength).toBe(24);
+        await new Promise((r) => setTimeout(r, 130));
+        return {
+          tile: {
+            version: 3.01,
+            compressedType: 1,
+            options: 0,
+            groupNode: { pageLods: [] },
+            geoPackage: {},
+            textures: {},
+            materials: {},
+          },
+        };
+      };
+      await ts.init();
+      expect(ts.nodes.size).toBe(1);
+      expect(ts.failed.size).toBe(0);
+      ts.dispose();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test('真正半开静默卡死的连接仍严格在 tileTimeoutMs 内超时中止', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/config')) {
+        return new Response(
+          JSON.stringify({
+            version: 3.01,
+            position: { x: 118.14, y: 48.33, z: 0, units: 'Degree' },
+            rootTiles: [{ url: './stalled.s3mb' }],
+          }),
+          { status: 200 }
+        );
+      }
+      // 模拟半开连接：永远不返回任何字节，仅在 signal abort 时退出
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+    }) as typeof fetch;
+
+    try {
+      const ts = new S3MTileset({
+        configUrl: 'https://example.com/sng/config',
+        tileTimeoutMs: 70,
+        maxRetries: 0,
+        useWorker: false,
+        buildTile: async () => ({
+          group: new THREE.Group(),
+          stats: { meshes: 1, vertices: 3, triangles: 1, textures: 0, instanced: 0, edgeLines: 0, skipped: [] },
+          objects: [],
+        }),
+        onError: () => {},
+      });
+      await ts.init();
+      expect(ts.nodes.size).toBe(0);
+      expect(ts.failed.size).toBe(1);
+      expect(ts._getDiagnostics().timedOut).toBeGreaterThanOrEqual(1);
+      ts.dispose();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});

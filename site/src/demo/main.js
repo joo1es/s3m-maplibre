@@ -112,8 +112,8 @@ const PRESETS = [
       'https://www.supermapol.com/realspace/services/3D-ShouNingGe' +
       '/rest/realspace/datas/寿宁阁/config',
     color: '#7c3aed',
-    tip: 'SuperMap Online 公有服务 · 高斯泼溅按点渲染，靠近会自动细化',
-    align: 'origin',
+    tip: 'SuperMap Online 公有服务 · 高斯泼溅按点渲染，底部贴地避免近景高俯仰钻入地板下方',
+    align: 'bottom',
     heightOffset: 0,
     underground: false,
     pitch: 72,
@@ -651,6 +651,8 @@ const layer = new S3MLayer({
   // 6 = 浏览器对同一 origin 的并发连接上限（HTTP/1.1）。给 4 时每一波都会空出两个
   // 连接槽白等；大服务（几十块根瓦片）首屏能明显看到「一波一波」地来。
   maxConcurrent: 6,
+  // 近平面缩放到 0.05：MapLibre 写死 nearZ = canvasHeight / 50，贴近建筑或寿宁阁等小尺度模型时会直接切穿消失。
+  nearPlaneScale: 0.05,
   // 大范围城市白膜/倾斜摄影场景（如 43km 跨度、117 块根瓦片的重庆白膜）必须开启视锥细化剔除与
   // 增量细化：视锥外跳过细化，子瓦就绪一块显示一块不被最慢兄弟阻塞，DPR 封顶 2 避免高分屏过度细化。
   cullRefine: true,

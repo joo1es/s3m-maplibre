@@ -87,6 +87,8 @@ export class SplatLayer {
   private readonly _disposed = new WeakSet<THREE.Object3D>();
   private readonly _meshIds = new WeakMap<THREE.Object3D, number>();
   private readonly _workerCached = new WeakMap<THREE.Object3D, S3MWorkerClient>();
+  /** 跨瓦片 back-to-front 绘制顺序复用缓冲，避免每帧分配 */
+  private readonly _tileOrderScratch: Array<{ mesh: THREE.Object3D; viewZ: number; baseOrder: number }> = [];
   private _workerDisabled = false;
 
   constructor(requestRepaint?: () => void) {
@@ -145,6 +147,8 @@ export class SplatLayer {
     let firstRevealSplats = 0;
     let hasHidden = false;
     let deferred = false;
+    const tileOrder = this._tileOrderScratch;
+    tileOrder.length = 0;
     let fallbacks: Array<{
       mesh: THREE.Mesh;
       dot: number;
@@ -166,6 +170,18 @@ export class SplatLayer {
         _localView.multiplyMatrices(view, pc.matrixWorld);
         const e = _localView.elements;
         const r0 = e[2]!, r1 = e[6]!, r2 = e[10]!;
+
+        // 跨瓦片 back-to-front 绘制序：Three.js 透明队列只看 mesh 原点 (0,0,0) 的世界位置，
+        // perTilePlacement 下每块瓦片原点都靠近 (0,0,0)，导致远景地面/道路瓦片按加载序画到前景屋顶上。
+        // 直接复用 _localView 第 3 行对瓦片几何包围球中心做点积即得真实视深（更负 = 更远）。
+        const ud = pc.userData as { _splatBaseOrder?: number };
+        const baseOrder = ud._splatBaseOrder ?? (ud._splatBaseOrder = pc.renderOrder);
+        const bsCenter = (pc as THREE.Mesh).geometry?.boundingSphere?.center;
+        const viewZ = bsCenter
+          ? r0 * bsCenter.x + r1 * bsCenter.y + r2 * bsCenter.z + e[14]!
+          : e[14]!;
+        tileOrder.push({ mesh: pc, viewZ, baseOrder });
+
         const len = Math.hypot(r0, r1, r2);
         if (len <= 1e-12) {
           sortSplatMesh(pc as unknown as THREE.Mesh, view);
@@ -268,6 +284,25 @@ export class SplatLayer {
       }
       if (deferred) this._requestRepaint?.();
     }
+
+    // 按「基础档位 → 视深由远到近（viewZ 升序）」回写 renderOrder，保证透明泼溅瓦片严格从后往前合成
+    if (tileOrder.length > 1) {
+      tileOrder.sort((a, b) => a.baseOrder - b.baseOrder || a.viewZ - b.viewZ);
+      let rank = 0;
+      let prevBase = tileOrder[0]!.baseOrder;
+      for (let i = 0; i < tileOrder.length; i++) {
+        const item = tileOrder[i]!;
+        if (item.baseOrder !== prevBase) {
+          prevBase = item.baseOrder;
+          rank = 0;
+        }
+        item.mesh.renderOrder = item.baseOrder + rank;
+        rank++;
+      }
+    } else if (tileOrder.length === 1) {
+      tileOrder[0]!.mesh.renderOrder = tileOrder[0]!.baseOrder;
+    }
+    tileOrder.length = 0;
 
     this._lastView.copy(view);
     this._sorted = !hasHidden && !deferred;

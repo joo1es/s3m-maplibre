@@ -1465,14 +1465,28 @@ export class S3MTileset {
     if (this._abortController.signal.aborted) tileCtrl.abort();
     else this._abortController.signal.addEventListener('abort', onMasterAbort, { once: true });
     this._tileAborts.set(url, tileCtrl);
-    // 防半开连接/代理静默卡死占满并发槽位：单块瓦片取源超过 tileTimeoutMs（默认 15s）自动中止并走退避重试，立即释放 _active
-    const loadTimeout = setTimeout(() => {
-      if (!this._disposed && !tileCtrl.signal.aborted) {
-        timedOut = true;
-        this._timedOutCount++;
-        tileCtrl.abort();
+    // 防半开连接/代理静默卡死占满并发槽位：按「无响应/无分块到达静默时长」计时，
+    // 收到响应头或流式分块时重置定时器（不误杀 30~40MB 健康大瓦片），字节完整落地即清除。
+    let loadTimeout: ReturnType<typeof setTimeout> | null = null;
+    const clearLoadTimeout = (): void => {
+      if (loadTimeout !== null) {
+        clearTimeout(loadTimeout);
+        loadTimeout = null;
       }
-    }, this._tileTimeoutMs);
+    };
+    const resetLoadTimeout = (): void => {
+      clearLoadTimeout();
+      if (this._disposed || tileCtrl.signal.aborted) return;
+      loadTimeout = setTimeout(() => {
+        loadTimeout = null;
+        if (!this._disposed && !tileCtrl.signal.aborted) {
+          timedOut = true;
+          this._timedOutCount++;
+          tileCtrl.abort();
+        }
+      }, this._tileTimeoutMs);
+    };
+    resetLoadTimeout();
     try {
       // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
       // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
@@ -1493,10 +1507,11 @@ export class S3MTileset {
         url,
         tileCtrl.signal,
         cacheTier,
-        authCtx
+        authCtx,
+        { onActivity: resetLoadTimeout, onBytesReady: clearLoadTimeout }
       );
-      // 取源已完成，立即清掉网络超时定时器，避免后续大瓦片图集拼装/构建误触发网络超时
-      clearTimeout(loadTimeout);
+      // 兜底清掉网络超时定时器，避免后续大瓦片图集拼装/构建误触发网络超时
+      clearLoadTimeout();
       if (this._disposed) return;
       if (tileCtrl.signal.aborted) {
         if (timedOut) throw new Error(`加载瓦片超时 (${this._tileTimeoutMs}ms): ${url}`);
@@ -1732,7 +1747,7 @@ export class S3MTileset {
         this._onError(e);
       }
     } finally {
-      clearTimeout(loadTimeout);
+      clearLoadTimeout();
       this._abortController.signal.removeEventListener('abort', onMasterAbort);
       this._tileAborts.delete(url);
       this.pending.delete(url);

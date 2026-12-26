@@ -97,6 +97,39 @@ describe('1. 3DGS SplatLayer 真实视线深度排序与隐藏瓦片跳过', () 
     splatLayer.sort(camFromWest, [[mesh]]);
     expect([cAttr.getX(0), cAttr.getX(1), cAttr.getX(2)]).toEqual([10, 0, -10]);
   });
+
+  test('多块泼溅瓦片即便都挂在原点 (0,0,0)，也按包围球中心世界视深从远到近更新 renderOrder（防止远景草地盖住前景屋顶）', () => {
+    const splatLayer = new SplatLayer();
+    // 模拟寿宁阁真实形态：3 块瓦片的 mesh.position 都在 (0,0,0)，几何分布在 x=-30 / x=0 / x=+30
+    const tileWest = makeSplatInstancedMesh([-31, -30, -29]);
+    tileWest.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(-30, 0, 0), 2);
+    tileWest.renderOrder = 1001;
+    tileWest.updateMatrixWorld(true);
+
+    const tileCenter = makeSplatInstancedMesh([-1, 0, 1]);
+    tileCenter.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 2);
+    tileCenter.renderOrder = 1001;
+    tileCenter.updateMatrixWorld(true);
+
+    const tileEast = makeSplatInstancedMesh([29, 30, 31]);
+    tileEast.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(30, 0, 0), 2);
+    tileEast.renderOrder = 1001;
+    tileEast.updateMatrixWorld(true);
+
+    const meshes = [tileEast, tileCenter, tileWest];
+
+    // 相机在 +X (100, 0, 0) 看向原点：最远 tileWest < tileCenter < 最近 tileEast
+    const camFromEast = makeHostMvpCamera([100, 0, 0], [0, 0, 0]);
+    splatLayer.sort(camFromEast, [meshes]);
+    expect(tileWest.renderOrder).toBeLessThan(tileCenter.renderOrder);
+    expect(tileCenter.renderOrder).toBeLessThan(tileEast.renderOrder);
+
+    // 相机绕到 -X (-100, 0, 0) 看向原点：最远 tileEast < tileCenter < 最近 tileWest
+    const camFromWest = makeHostMvpCamera([-100, 0, 0], [0, 0, 0]);
+    splatLayer.sort(camFromWest, [meshes]);
+    expect(tileEast.renderOrder).toBeLessThan(tileCenter.renderOrder);
+    expect(tileCenter.renderOrder).toBeLessThan(tileWest.renderOrder);
+  });
 });
 
 describe('2. SelectionDecorator 在 LOD 细化与瓦片淘汰时重放选中轮廓', () => {
