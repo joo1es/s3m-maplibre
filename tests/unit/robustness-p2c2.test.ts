@@ -315,13 +315,17 @@ describe('GroundManager', () => {
     gm.dispose();
   });
 
-  test('地表平面覆盖远景地平线（>= 20km）、外缘平滑淡出，且网格线按 fwidth 衰减避免远景亮蓝混叠', () => {
+  test('地表平面覆盖远景地平线（>= 20km）、外缘平滑淡出，网格线按 fwidth 衰减，且 translucent 模式保持全域统一透明度不挖白块', () => {
     const gm = new GroundManager({ mode: 'translucent' });
     expect(gm.size).toBeGreaterThanOrEqual(20000);
     const code = src('GroundManager.ts');
     expect(code).toContain('smoothstep');
     // gridLine 内必须按像素步长 w 衰减（Nyquist 抗混叠），防止远景 grazing angle 全部饱和成 1.0 亮蓝带
     expect(code).toMatch(/smoothstep\(\s*0\.25\s*,\s*0\.75\s*,\s*w\s*\)/);
+    // translucent（uMode == 1）不得对 excavationBounds 降透明度，否则在浅色底图上露出亮白矩形块；
+    // 只有 excavate（uMode == 2）才按 insidePit 挖空
+    expect(code).not.toMatch(/uMode\s*==\s*1\s*&&/);
+    expect(code).toMatch(/if\s*\(\s*uMode\s*==\s*2\s*&&\s*insidePit\s*\)\s*discard/);
     gm.dispose();
   });
 });

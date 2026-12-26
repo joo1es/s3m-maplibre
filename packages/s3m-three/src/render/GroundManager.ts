@@ -173,19 +173,15 @@ export class GroundManager {
           bool insidePit = uHasExcavation == 1 &&
             vEnuPos.x >= uExcavationMin.x && vEnuPos.x <= uExcavationMax.x &&
             vEnuPos.y >= uExcavationMin.y && vEnuPos.y <= uExcavationMax.y;
+          // 只有基坑开挖模式（uMode == 2）才按 excavationBounds 挖空；
+          // 全域半透明模式（uMode == 1）整片地表保持与周边一致的统一透明度与阴影，
+          // 避免浅色底图透过降透明矩形形成突兀的亮白方块。
           if (uMode == 2 && insidePit) discard;
 
           vec2 coord = vEnuPos / uGridSize;
           float gridFactor = clamp(gridLine(coord) * 0.4 + gridLine(coord / 5.0) * 0.7, 0.0, 1.0);
           vec3 finalColor = mix(uColor, uGridColor, gridFactor);
-          float outerAlpha = mix(uOpacity * 0.82, min(1.0, uOpacity + 0.3), gridFactor);
-          float finalAlpha = outerAlpha;
-          if (uMode == 1 && uHasExcavation == 1) {
-            vec2 pitDist = max(max(uExcavationMin - vEnuPos, vEnuPos - uExcavationMax), vec2(0.0));
-            float pitBlend = smoothstep(0.0, 8.0, length(pitDist));
-            float pitAlpha = mix(0.18, 0.38, gridFactor);
-            finalAlpha = mix(pitAlpha, outerAlpha, pitBlend);
-          }
+          float finalAlpha = mix(uOpacity * 0.82, min(1.0, uOpacity + 0.3), gridFactor);
           // 远景外缘径向平滑淡出，避免高俯仰视角在平面边界出现硬切白边
           float edgeFade = 1.0 - smoothstep(uHalfSize * 0.65, uHalfSize, length(vLocalPos));
           gl_FragColor = vec4(finalColor, finalAlpha * edgeFade);
