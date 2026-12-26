@@ -10,6 +10,7 @@ import { describe, expect, test } from 'bun:test';
 import * as THREE from 'three';
 import { S3MViewer, type PickResult } from '../../packages/s3m-three/src/render/S3MViewer';
 import { SplatLayer } from '../../packages/s3m-three/src/render/viewer/SplatLayer';
+import { buildSplatMesh } from '../../packages/s3m-three/src/render/SplatBuilder';
 import { GpuEdgePass } from '../../packages/s3m-three/src/render/GpuEdgePass';
 import { captureRadialCube, captureSkylineDepth } from '../../packages/s3m-three/src/render/analysis/DepthPass';
 import { createStyledMaterial } from '../../packages/s3m-three/src/render/StyleMaterial';
@@ -129,6 +130,78 @@ describe('1. 3DGS SplatLayer 真实视线深度排序与隐藏瓦片跳过', () 
     splatLayer.sort(camFromWest, [meshes]);
     expect(tileEast.renderOrder).toBeLessThan(tileCenter.renderOrder);
     expect(tileCenter.renderOrder).toBeLessThan(tileWest.renderOrder);
+  });
+
+  test('不同 LOD 深度的 3DGS 瓦片（depth=2 前景柱子 vs depth=3 远景地面）不被 group.renderOrder 劫持绘制顺序，且跨数据集档位保留', () => {
+    const splatLayer = new SplatLayer();
+    // 复现寿宁阁真实缺陷：Three.js reversePainterSortStable 先比较 groupOrder（即 node.group.renderOrder），
+    // 再比较 mesh.renderOrder。TileVisibility 给 depth=3 远景地面写了 group.renderOrder=103，
+    // 给 depth=2 前景柱子写了 group.renderOrder=102，导致远景地面永远晚于前景柱子绘制并盖住红柱！
+    const pillarsGroup = new THREE.Group();
+    pillarsGroup.renderOrder = 102; // depth = 2
+    const pillars = makeSplatInstancedMesh([-1, 0, 1]);
+    pillars.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 4);
+    pillars.renderOrder = 1001;
+    pillarsGroup.add(pillars);
+    pillarsGroup.updateMatrixWorld(true);
+
+    const farGroundGroup = new THREE.Group();
+    farGroundGroup.renderOrder = 103; // depth = 3（更深，但位于柱子后方 30m！）
+    const farGround = makeSplatInstancedMesh([-31, -30, -29]);
+    farGround.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(-30, 0, 0), 4);
+    farGround.renderOrder = 1001;
+    farGroundGroup.add(farGround);
+    farGroundGroup.updateMatrixWorld(true);
+
+    // 另一高优先级数据集（dataset renderOrder = 1 → baseOrder = 1000）必须保持在 1000 档位不串味
+    const otherDsGroup = new THREE.Group();
+    otherDsGroup.renderOrder = 1102;
+    const otherDs = makeSplatInstancedMesh([-50, -49, -48]);
+    otherDs.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(-49, 0, 0), 4);
+    otherDs.renderOrder = 1001;
+    otherDsGroup.add(otherDs);
+    otherDsGroup.updateMatrixWorld(true);
+
+    const camFromEast = makeHostMvpCamera([40, 0, 0], [0, 0, 0]);
+    splatLayer.sort(camFromEast, [[pillars, farGround, otherDs]]);
+
+    // 同数据集内 groupOrder 归齐，Three.js 严格按 mesh.renderOrder 从远到近绘制（远景地面 < 前景红柱）
+    expect(pillarsGroup.renderOrder).toBe(0);
+    expect(farGroundGroup.renderOrder).toBe(0);
+    expect(farGround.renderOrder).toBeLessThan(pillars.renderOrder);
+    // 跨数据集档位（1000）完整保留
+    expect(otherDsGroup.renderOrder).toBe(1000);
+  });
+
+  test('buildSplatMesh 保持单通道零冗余 Draw Call，着色器内置视锥提前剔除与低 alpha 无损缩框', () => {
+    const pos = new Float32Array([0, 0, 0, 1, 0, 0]);
+    const scale = new Float32Array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1]);
+    const rot = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1]);
+    const col = new Uint8Array([255, 0, 0, 255, 255, 0, 0, 200]);
+    const prim: any = {
+      vertexCount: 2,
+      attributes: {
+        position: { array: pos, components: 3 },
+        aColor: { array: col, components: 4, normalized: true },
+      },
+    };
+    const vp: any = {
+      verticesCount: 2,
+      vertexAttributes: [
+        { semantic: 'gsScale', dtype: 'f32', components: 3, stride: 12, offsetInBytes: 0, data: new Uint8Array(scale.buffer) },
+        { semantic: 'gsRotation', dtype: 'f32', components: 4, stride: 16, offsetInBytes: 0, data: new Uint8Array(rot.buffer) },
+        { semantic: 'color', dtype: 'u8', components: 4, stride: 4, offsetInBytes: 0, data: col },
+      ],
+    };
+    const built = buildSplatMesh(prim, vp, { value: 1 }, 1001)!;
+    expect(built).not.toBeNull();
+    // 不再挂载双通道 depthMesh，避免双倍 Draw Call / 双倍顶点计算 / 半透明打孔
+    expect(built.mesh.children.length).toBe(0);
+    const mat = built.mesh.material as THREE.ShaderMaterial;
+    expect(mat.transparent).toBe(true);
+    expect(mat.depthWrite).toBe(false);
+    expect(mat.vertexShader).toContain('abs(clip.x)');
+    expect(mat.vertexShader).toContain('alphaScale');
   });
 });
 

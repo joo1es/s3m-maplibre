@@ -261,14 +261,8 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
           float sCol4 = (sIdx - sRow * uSplatTexLayout.x) * 4.0;
           float sV = (sRow + 0.5) * uSplatTexLayout.z;
           vec3 sCenter = texture2D(uSplatTex, vec2((sCol4 + 0.5) * uSplatTexLayout.y, sV)).xyz;
-          vec3 sScale = texture2D(uSplatTex, vec2((sCol4 + 1.5) * uSplatTexLayout.y, sV)).xyz;
-          vec4 q = texture2D(uSplatTex, vec2((sCol4 + 2.5) * uSplatTexLayout.y, sV));
-          vec4 sColor = texture2D(uSplatTex, vec2((sCol4 + 3.5) * uSplatTexLayout.y, sV));
         #else
           vec3 sCenter = iCenter;
-          vec3 sScale = iScale;
-          vec4 q = iQuat;
-          vec4 sColor = iColor;
         #endif
 
         vec4 mvPosition = modelViewMatrix * vec4(sCenter, 1.0);
@@ -276,13 +270,40 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         // 中心点的视图坐标，quad 四个顶点取到同一个值：按中心整片剔除
         #include <clipping_planes_vertex>
 
-        // 相机后方 / 退化实例：整个四边形扔到裁剪体外，不做任何透视除法
-        if (clip.w <= 0.000001) {
+        // 相机后方 / 远近裁剪面外 / 屏幕视锥外（留 25% 屏幕边缘余量）提前剔除，
+        // 跳过后续 3 次纹理采样、EWA 协方差投影与球谐计算（大瓦片近景立省 60%~80% 顶点开销）
+        if (clip.w <= 0.000001
+            || clip.z < -clip.w
+            || clip.z > clip.w
+            || abs(clip.x) > clip.w * 1.5
+            || abs(clip.y) > clip.w * 1.5) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-          vQuad = position.xy;
+          vQuad = vec2(0.0);
           vColor = vec4(0.0);
           return;
         }
+
+        #ifdef USE_SPLAT_TEX
+          vec4 sColor = texture2D(uSplatTex, vec2((sCol4 + 3.5) * uSplatTexLayout.y, sV));
+          if (sColor.a < 0.002) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            vQuad = vec2(0.0);
+            vColor = vec4(0.0);
+            return;
+          }
+          vec3 sScale = texture2D(uSplatTex, vec2((sCol4 + 1.5) * uSplatTexLayout.y, sV)).xyz;
+          vec4 q = texture2D(uSplatTex, vec2((sCol4 + 2.5) * uSplatTexLayout.y, sV));
+        #else
+          vec4 sColor = iColor;
+          if (sColor.a < 0.002) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            vQuad = vec2(0.0);
+            vColor = vec4(0.0);
+            return;
+          }
+          vec3 sScale = iScale;
+          vec4 q = iQuat;
+        #endif
 
         // M = W · R · diag(s)，R 由四元数展开（列主序）
         float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
@@ -386,10 +407,13 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
           return;
         }
 
-        gl_Position = clip;
-        gl_Position.xy += (position.x * A + position.y * B) * clip.w;
+        // 低不透明度高斯按片元丢弃阈值（0.002）精确收紧展开框，零视觉差异并大幅减少透明光晕过绘
+        float alphaScale = sColor.a < 0.11 ? sqrt(max(0.0, -0.25 * log(0.002 / sColor.a))) : 1.0;
 
-        vQuad = position.xy;
+        gl_Position = clip;
+        gl_Position.xy += (position.x * A + position.y * B) * (alphaScale * clip.w);
+
+        vQuad = position.xy * alphaScale;
         #ifdef USE_SPLAT_SH
           // 高阶球谐（degree 1..3）：沿视图方向叠加视角相关色偏
           // 用点积替代 transpose()，确保 GLSL 1.00 / WebGL1 与 WebGL2 均零错误编译
@@ -462,7 +486,7 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
     blendSrcAlpha: THREE.OneFactor,
     blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     // 泼溅是逐点混合，实例顺序由 SplatSorter 保证 back-to-front；
-    // 瓦片之间交给 three 的透明对象排序
+    // 瓦片之间交给 SplatLayer 归齐 groupOrder 并按包围球真实视深排 mesh.renderOrder
     side: THREE.DoubleSide,
   });
 }

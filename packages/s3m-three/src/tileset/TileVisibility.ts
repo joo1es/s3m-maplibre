@@ -717,7 +717,13 @@ export class TileVisibility {
             isPoints?: boolean;
             isLine?: boolean;
             material?: any;
-            children?: Array<{ userData?: { isThickEdge?: boolean; isEdgeHull?: boolean; isSelectionEdge?: boolean } }>;
+            children?: Array<{
+              userData?: {
+                isThickEdge?: boolean;
+                isEdgeHull?: boolean;
+                isSelectionEdge?: boolean;
+              };
+            }>;
           };
           if (obj.children && obj.children.length > 0) {
             let onlyDecor = true;
@@ -930,7 +936,12 @@ export class TileVisibility {
         if (!node.group.visible) { node.group.visible = true; changed = true; }
         this._restoreCrossFade(url, node);
         const depth = this._nodeDepths.get(url) ?? 0;
-        const targetOrder = baseOrder + (isPrimary ? 100 : 0) + depth;
+        // 3DGS 泼溅瓦片靠 SplatLayer 按真实视深给 mesh.renderOrder 排序；Three.js reversePainterSortStable
+        // 优先比较父组 groupOrder（即 node.group.renderOrder），若把 LOD 深度 (100 + depth) 写进 group.renderOrder，
+        // 会导致更深层级的远景地面瓦片（depth=3 → 103）永远晚于浅层前景亭柱（depth=2 → 102）绘制并盖住柱子。
+        // 泼溅瓦片统一归齐到数据集级 baseOrder，既保多数据集层级隔离，又把组内先后完全交给视深排序。
+        const isSplatTile = (node.splatSigma ?? 0) > 0 || (node.splatCount ?? 0) > 0;
+        const targetOrder = isSplatTile ? baseOrder : baseOrder + (isPrimary ? 100 : 0) + depth;
         if (node.group.renderOrder !== targetOrder) { node.group.renderOrder = targetOrder; changed = true; }
         if (isPrimary) {
           if (this.host.fallbackNodes.has(url) && this.restorePolygonOffset(node)) changed = true;
@@ -943,7 +954,8 @@ export class TileVisibility {
         // incremental 模式下 4 个兄弟子瓦可能不同步到达：前 3 块已 1.0 实心、第 4 块刚 0→1 时，
         // 父瓦仍需保留 fallbackPolygonOffset 与对应层级 renderOrder，避免父瓦与前 3 块实心子瓦 Z-fighting
         const depth = this._nodeDepths.get(url) ?? 0;
-        const targetOrder = baseOrder + depth;
+        const isSplatTile = (node.splatSigma ?? 0) > 0 || (node.splatCount ?? 0) > 0;
+        const targetOrder = isSplatTile ? baseOrder : baseOrder + depth;
         if (node.group.renderOrder !== targetOrder) node.group.renderOrder = targetOrder;
         if (!this.host.fallbackNodes.has(url) || this._lastFallbackDepths.get(url) !== depth) {
           if (this.applyFallbackPolygonOffset(node, depth)) changed = true;
