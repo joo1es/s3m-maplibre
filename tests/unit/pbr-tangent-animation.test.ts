@@ -380,6 +380,9 @@ describe('S3MB v3 PageLOD 节点与骨骼关键帧动画', () => {
     // 严禁在 S3M_PLAIN_SEC 分支用 UV0（vMapUv）采样烘焙图 uSecMap，必须用第二套 UV（vSecUv）
     expect(styledSrc).toContain('diffuseColor *= texture2D( uSecMap, vSecUv );');
     expect(styledSrc).not.toContain('texture2D( uSecMap, vMapUv )');
+    // 无 envMap 时 PBR 金属程序化 IBL 兜底必须严格限定在 STANDARD && !USE_ENVMAP 且锚点存在
+    expect(styledSrc).toContain('#if defined( STANDARD ) && !defined( USE_ENVMAP )');
+    expect(THREE.ShaderLib.standard.fragmentShader).toContain('#include <lights_fragment_end>');
 
     const splatSrc = readFileSync(
       fileURLToPath(new URL('../../packages/s3m-three/src/render/SplatMaterial.ts', import.meta.url)),

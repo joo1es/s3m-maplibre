@@ -330,4 +330,99 @@ describe('S3M 全格式分支深度回归', () => {
       client.dispose();
     }
   });
+
+  test('真实线上服务回归：OSGB 原生魔数与 HTML 错误页抛出永久 S3MFormatError', async () => {
+    const { S3MFormatError } = await import('../../packages/s3m-three/src/core/S3MBParser');
+    // 1) OSGB magic (3D-saercibao_dantihua_etc/pvr)
+    const osgb = new ArrayBuffer(16);
+    const dv = new DataView(osgb);
+    dv.setUint32(0, 0x6c910ea1, true);
+    dv.setUint32(4, 0x1afb4545, true);
+    await expect(parseS3MB(osgb)).rejects.toBeInstanceOf(S3MFormatError);
+
+    // 2) HTML error response (3D-ChunShuiLvSeGuanDao)
+    const html = new TextEncoder().encode('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">');
+    await expect(parseS3MB(html.buffer.slice(0) as ArrayBuffer)).rejects.toBeInstanceOf(S3MFormatError);
+  });
+
+  test('真实线上 PBR 回归（3D-PowerPlant-2 形态）：pbrMetallicRoughness 内嵌贴图线性采样 + baseColorTextureIndex=-1 不误绑 + opaque 忽略 254/255 alpha', async () => {
+    const mkTex = (r: number, g: number, b: number): S3MTexture => ({
+      width: 2, height: 2, compressType: 0, pixelFormat: 28,
+      data: new Uint8Array([r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255]),
+    });
+    const makePbrTile = (baseIdx: number): ParsedTile => ({
+      version: 3,
+      groupNode: {
+        pageLods: [{
+          rangeMode: 1, rangeValue: 100,
+          boundingSphere: { center: { x: 0, y: 0, z: 0 }, radius: 10 },
+          childTile: '',
+          geodes: [{ matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], skeletonNames: ['g0'] }],
+          animations: { animationContents: [], nodes: [], skins: [] }, // 空动画不应建 player
+        }],
+      },
+      geoPackage: {
+        g0: {
+          vertexPackage: {
+            verticesCount: 3, vertexDimension: 3, vertexStride: 12,
+            vertexAttributes: [
+              { semantic: 'position', components: 3, stride: 12, offsetInBytes: 0, dtype: 'f32', data: new Uint8Array(new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]).buffer) },
+              { semantic: 'uv', components: 2, stride: 8, offsetInBytes: 0, dtype: 'f32', data: new Uint8Array(new Float32Array([0, 0, 1, 0, 0, 1]).buffer) },
+            ],
+            instanceCount: 0, instanceMode: 0, instanceIndex: -1, instanceBuffer: null,
+          },
+          indexPackages: [{ indexCount: 3, indexType: 0, useIndex: 1, primitiveType: 4, indices: new Uint16Array([0, 1, 2]), passNames: ['pbr0'] }],
+          pickInfo: {},
+        },
+      },
+      textures: { t_base: mkTex(200, 180, 160), t_mr: mkTex(0, 180, 50), t_nrm: mkTex(128, 128, 255), t_ao: mkTex(220, 220, 220) },
+      materials: {
+        material: [{
+          material: {
+            id: 'pbr0',
+            alphaMode: 'opaque',
+            pbrMetallicRoughness: {
+              baseColor: { x: 1, y: 1, z: 1, w: 0.996078 }, // 254/255 实测值
+              baseColorTextureIndex: baseIdx,
+              metallicFactor: 0.5,
+              roughnessFactor: 0.8,
+              metallicRoughnessTextureIndex: 1,
+              normalTextureIndex: 2,
+              normalTextureScale: 1,
+              occlusionTextureIndex: 3,
+              occlusionTextureStrength: 0.9,
+              occlusionTextureCoordIndex: 0,
+            },
+            textureunitstates: [
+              { textureunitstate: { id: 't_base' } },
+              { textureunitstate: { id: 't_mr' } },
+              { textureunitstate: { id: 't_nrm' } },
+              { textureunitstate: { id: 't_ao' } },
+            ],
+          },
+        }],
+      },
+      bytesRead: 0, bytesTotal: 0,
+    });
+
+    // 1) baseColorTextureIndex = 0：法线/MR/AO 必须绑上且为线性空间，aoMap.channel=0，不透明且不建空 animationPlayer
+    const built = await buildTileObjects(makePbrTile(0), { uniforms: createSharedUniforms(), batching: false });
+    const mat = (built.objects[0] as THREE.Mesh).material as THREE.MeshStandardMaterial;
+    expect(mat.transparent).toBe(false);
+    expect(mat.depthWrite).toBe(true);
+    expect(mat.map).not.toBeNull();
+    expect(mat.normalMap).not.toBeNull();
+    expect(mat.normalMap!.colorSpace).toBe(THREE.NoColorSpace);
+    expect(mat.metalnessMap!.colorSpace).toBe(THREE.NoColorSpace);
+    expect(mat.aoMap).not.toBeNull();
+    expect(mat.aoMap!.colorSpace).toBe(THREE.NoColorSpace);
+    expect((mat.aoMap as THREE.Texture & { channel?: number }).channel).toBe(0);
+    expect(built.group.userData.animationPlayer).toBeUndefined();
+
+    // 2) baseColorTextureIndex = -1：绝不回退绑 units[0]
+    const builtNoBase = await buildTileObjects(makePbrTile(-1), { uniforms: createSharedUniforms(), batching: false });
+    const matNoBase = (builtNoBase.objects[0] as THREE.Mesh).material as THREE.MeshStandardMaterial;
+    expect(matNoBase.map).toBeNull();
+    expect(matNoBase.normalMap).not.toBeNull();
+  });
 });

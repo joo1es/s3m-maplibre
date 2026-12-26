@@ -598,6 +598,8 @@ export class StyleController {
       if (!owned?.length) continue;
       for (const tex of owned) {
         ownedClones.push(tex);
+        // 法线 / 金属粗糙度 / 遮挡数据纹理必须恒为线性（NoColorSpace），不随 colorPipeline 切 sRGB
+        if ((tex.userData as { s3mLinearData?: boolean })?.s3mLinearData) continue;
         if (tex.colorSpace === want) continue;
         abandonBandedUploads([tex]);
         tex.colorSpace = want;

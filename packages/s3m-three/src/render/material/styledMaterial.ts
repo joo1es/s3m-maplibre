@@ -630,6 +630,28 @@ const FRAG_SURFACE = /* glsl */ `
   if ( uRoughness >= 0.0 ) roughnessFactor = clamp( uRoughness, 0.04, 1.0 );
 `;
 
+/**
+ * 无环境贴图时的 PBR 金属程序化半球 IBL 兜底。
+ *
+ * S3M PBR 金属材质（如 3D-PowerPlant-2 储罐、3D-BianDianZhan3 拉丝铝，metallicFactor=1）
+ * 在默认无 envMap 时漫反射被 (1-metalness) 清零、又无 IBL 补能，会整片死黑；
+ * 仅在 #if defined(STANDARD) && !defined(USE_ENVMAP) 且 metalnessFactor > 0.01 时生效，
+ * 非金属模型零影响，用户调用 setEnvironment() 后自动退场。
+ */
+const FRAG_METAL_IBL = /* glsl */ `
+  #if defined( STANDARD ) && !defined( USE_ENVMAP )
+    if ( metalnessFactor > 0.01 ) {
+      vec3 s3mRefl = reflect( -geometryViewDir, geometryNormal );
+      float s3mSkyMix = clamp( s3mRefl.y * 0.5 + 0.5, 0.0, 1.0 );
+      vec3 s3mHemiEnv = mix( vec3( 0.42, 0.44, 0.48 ), vec3( 0.92, 0.96, 1.0 ), s3mSkyMix );
+      s3mHemiEnv = mix( s3mHemiEnv, vec3( 0.68 ), material.roughness * 0.65 );
+      float s3mNdotV = clamp( dot( geometryNormal, geometryViewDir ), 0.0, 1.0 );
+      vec3 s3mFresnel = material.specularColor + ( vec3( 1.0 ) - material.specularColor ) * pow( 1.0 - s3mNdotV, 5.0 ) * ( 1.0 - material.roughness * 0.7 );
+      reflectedLight.indirectSpecular += s3mHemiEnv * s3mFresnel * metalnessFactor;
+    }
+  #endif
+`;
+
 /** 根据材质宏开关构造主材质的声明式着色器补丁列表 */
 export function buildStyledShaderPatches(opts: {
   atlas: boolean;
@@ -696,6 +718,15 @@ export function buildStyledShaderPatches(opts: {
     hook: '#include <metalnessmap_fragment>',
     mode: 'after',
     code: FRAG_SURFACE,
+    optional: true,
+  });
+
+  // 无 envMap 时给高金属度 PBR 补程序化半球间接反射（仅 STANDARD 且 !USE_ENVMAP 生效）
+  patches.push({
+    stage: 'fragment',
+    hook: '#include <lights_fragment_end>',
+    mode: 'after',
+    code: FRAG_METAL_IBL,
     optional: true,
   });
 

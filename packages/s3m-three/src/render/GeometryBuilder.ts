@@ -17,7 +17,7 @@ import type { TextureCreateOptions } from './TextureFactory.js';
 import { createSharedUniforms, createStyledMaterial } from './StyleMaterial.js';
 import { createAnimatedWaterMaterial } from './WaterMaterial.js';
 import { S3MAnimationPlayer } from './S3MAnimationPlayer.js';
-import { isTransparentMaterial, minVertexAlpha } from './materialAlpha.js';
+import { isTransparentMaterial, minVertexAlpha, resolveAlphaMode } from './materialAlpha.js';
 import { markSharedMaterial } from './viewer/materialHelpers.js';
 import type { StyledMaterial } from './StyleMaterial.js';
 import { assembleTileGeometry, LINE_PRIMITIVE, POINT_PRIMITIVE } from '../core/TileGeometry.js';
@@ -150,6 +150,16 @@ interface RawPbrMetallicRoughness {
   roughnessFactor?: number;
   metallicRoughnessTexture?: { index?: number };
   metallicRoughnessTextureIndex?: number;
+  normalTexture?: { index?: number; scale?: number };
+  normalTextureIndex?: number;
+  normalTextureScale?: number;
+  occlusionTexture?: { index?: number; strength?: number };
+  occlusionTextureIndex?: number;
+  occlusionTextureStrength?: number;
+  occlusionTextureCoordIndex?: number;
+  emissiveFactor?: { x?: number; y?: number; z?: number; r?: number; g?: number; b?: number } | number[];
+  emissiveTexture?: { index?: number };
+  emissiveTextureIndex?: number;
 }
 
 interface RawPbrSpecularGlossiness {
@@ -186,6 +196,7 @@ interface RawMaterialDef {
   occlusionTextureIndex?: number;
   occlusionTexture?: { index?: number; strength?: number };
   occlusionTextureStrength?: number;
+  occlusionTextureCoordIndex?: number;
   emissiveFactor?: { x?: number; y?: number; z?: number; r?: number; g?: number; b?: number } | number[];
   emissiveTextureIndex?: number;
   emissiveTexture?: { index?: number };
@@ -554,13 +565,16 @@ export async function buildTileObjects(
       m?.occlusionTextureIndex !== undefined ||
       m?.occlusionTexture !== undefined;
 
-    const baseIdx =
+    const explicitBaseIdx =
       m?.baseColorTextureIndex ??
       pbrMR?.baseColorTextureIndex ??
       pbrMR?.baseColorTexture?.index ??
-      pbrSG?.diffuseTexture?.index ??
-      0;
-    const unit0 = units[baseIdx] ?? units[0];
+      pbrSG?.diffuseTexture?.index;
+    // PBR 材质显式声明 baseColorTextureIndex: -1 表示纯色无底色贴图，绝不能回退绑 units[0]（那可能是法线/粗糙度贴图）
+    const unit0 =
+      explicitBaseIdx !== undefined
+        ? (explicitBaseIdx >= 0 ? units[explicitBaseIdx] : undefined)
+        : units[0];
     let map = unit0 ? (textureByCode.get(texKeyOf(materialName(unit0) ?? unit0.id ?? '')) ?? null) : null;
     // S3MBLOCK 的烘焙图（unit1 / BakeTex）是光照烘焙，官方与 base 相乘；缺它建筑就是一片平白；
     // 非 PBR 普通 S3MB 仅在几何体真实携带第二套 UV（uv1 / aSecUv）时才绑定 unit1 作为烘焙图，
@@ -608,6 +622,11 @@ export async function buildTileObjects(
           defaultDiffuse
         )
       : readRgba(m?.diffuse, defaultDiffuse);
+    // 实测 SuperMap PBR（如 3D-PowerPlant-2）在 alphaMode="opaque" 下常写出 baseColor.w = 0.996078 (254/255)，
+    // 按 glTF/S3M 规范 opaque 模式必须忽略 alpha 因子，否则整栋不透明模型被关掉 depthWrite 产生穿透错误
+    if (isPbrMaterial && resolveAlphaMode(m?.alphaMode) === 'opaque') {
+      diffuse.a = 1;
+    }
     // SuperMap 的内置水面：纹理单元 id 是 `103.water`，块里**根本没有像素**
     // （实测 Waters 的 s3mb 只有 1081 字节，textures = 0，材质 diffuse 还是纯白）。
     // 以前当白色漫反射渲染，整片湖就是一块白板。这里按内置水面材质上色。
@@ -679,32 +698,53 @@ export async function buildTileObjects(
         }
       }
 
+      /** PBR 数据纹理（法线 / 金属粗糙度 / 遮挡）必须以线性空间采样，绝不能走 sRGB 解码 */
+      const asLinearDataTex = (src: THREE.Texture | null, channel?: number): THREE.Texture | null => {
+        if (!src) return null;
+        const c = src.clone();
+        c.colorSpace = THREE.NoColorSpace;
+        (c.userData as { s3mLinearData?: boolean }).s3mLinearData = true;
+        if (channel !== undefined) (c as THREE.Texture & { channel?: number }).channel = channel;
+        c.needsUpdate = true;
+        ownedClones.push(c);
+        return c;
+      };
+
       const mrIdx = m?.metallicRoughnessTextureIndex ?? pbrMR?.metallicRoughnessTextureIndex ?? pbrMR?.metallicRoughnessTexture?.index;
-      const mrTex = texAt(mrIdx);
+      const mrTex = asLinearDataTex(texAt(mrIdx));
       if (mrTex) {
         metalnessMap = mrTex;
         roughnessMap = mrTex;
       }
 
-      const nIdx = m?.normalTextureIndex ?? m?.normalTexture?.index;
-      normalMap = texAt(nIdx);
-      const nScale = m?.normalTextureScale ?? m?.normalTexture?.scale;
+      const nIdx = m?.normalTextureIndex ?? m?.normalTexture?.index ?? pbrMR?.normalTextureIndex ?? pbrMR?.normalTexture?.index;
+      normalMap = asLinearDataTex(texAt(nIdx));
+      const nScale = m?.normalTextureScale ?? m?.normalTexture?.scale ?? pbrMR?.normalTextureScale ?? pbrMR?.normalTexture?.scale;
       if (normalMap && typeof nScale === 'number' && Number.isFinite(nScale)) {
         normalScale = new THREE.Vector2(nScale, nScale);
       }
 
-      const aoIdx = m?.occlusionTextureIndex ?? m?.occlusionTexture?.index;
-      aoMap = texAt(aoIdx);
-      const aoStr = m?.occlusionTextureStrength ?? m?.occlusionTexture?.strength;
+      const aoIdx = m?.occlusionTextureIndex ?? m?.occlusionTexture?.index ?? pbrMR?.occlusionTextureIndex ?? pbrMR?.occlusionTexture?.index;
+      const aoRawTex = texAt(aoIdx);
+      if (aoRawTex) {
+        // Three.js aoMap 默认采样 uv1（channel=1）；当 S3M 声明 occlusionTextureCoordIndex=0 或几何无 uv1 时必须切回 channel=0
+        const aoCoord = m?.occlusionTextureCoordIndex ?? pbrMR?.occlusionTextureCoordIndex;
+        const aoChannel = aoCoord === 1 && hasSecUv ? 1 : 0;
+        aoMap = asLinearDataTex(aoRawTex, aoChannel);
+      }
+      const aoStr = m?.occlusionTextureStrength ?? m?.occlusionTexture?.strength ?? pbrMR?.occlusionTextureStrength ?? pbrMR?.occlusionTexture?.strength;
       if (aoMap && typeof aoStr === 'number' && Number.isFinite(aoStr)) {
         aoMapIntensity = Math.max(0, Math.min(1, aoStr));
       }
 
-      const emIdx = m?.emissiveTextureIndex ?? m?.emissiveTexture?.index;
+      const emIdx = m?.emissiveTextureIndex ?? m?.emissiveTexture?.index ?? pbrMR?.emissiveTextureIndex ?? pbrMR?.emissiveTexture?.index;
       emissiveMap = texAt(emIdx);
-      if (m?.emissiveFactor) {
-        const ef = readRgba(m.emissiveFactor, { r: 0, g: 0, b: 0, a: 1 });
-        emissive = new THREE.Color(ef.r, ef.g, ef.b);
+      const emFactor = m?.emissiveFactor ?? pbrMR?.emissiveFactor;
+      if (emFactor) {
+        const ef = readRgba(emFactor, { r: 0, g: 0, b: 0, a: 1 });
+        if (ef.r > 0 || ef.g > 0 || ef.b > 0 || emissiveMap) {
+          emissive = new THREE.Color(ef.r, ef.g, ef.b);
+        }
       } else if (emissiveMap) {
         emissive = new THREE.Color(1, 1, 1);
       }
@@ -1068,7 +1108,9 @@ export async function buildTileObjects(
     }
   }
 
-  const animData = (tile.groupNode?.pageLods ?? []).find((p) => !!p.animations)?.animations;
+  const animData = (tile.groupNode?.pageLods ?? []).find(
+    (p) => !!p.animations && (p.animations.animationContents?.length ?? 0) > 0
+  )?.animations;
   if (animData) {
     group.userData.animationPlayer = new S3MAnimationPlayer(animData, objects, group);
   }

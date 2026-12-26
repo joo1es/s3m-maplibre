@@ -113,9 +113,15 @@ function parsePageLOD(r: BinaryReader, version: number): PageLOD {
   if (version >= 3) {
     const animStr = r.string();
     if (animStr) {
-      const parsed = safeJson(animStr);
-      if (parsed && typeof parsed === 'object') {
-        pageLod.animations = parsed as PageLOD['animations'];
+      const parsed = safeJson(animStr) as PageLOD['animations'] | null;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        ((parsed.animationContents?.length ?? 0) > 0 ||
+          (parsed.nodes?.length ?? 0) > 0 ||
+          (parsed.skins?.length ?? 0) > 0)
+      ) {
+        pageLod.animations = parsed;
       }
     }
   }
@@ -826,15 +832,43 @@ export async function parseS3MB(arrayBuffer: ArrayBuffer, options: ParseOptions 
   // 容器与结构标定见 S3M1Parser.ts。
   if (isS3M1Buffer(arrayBuffer)) return parseS3M1(arrayBuffer, options);
   if (isSPZBuffer(arrayBuffer)) return parseSPZ(arrayBuffer);
+
+  // 识别常见非 S3MB 容器，直接抛出永久错误（S3MFormatError），避免走无意义的退避重试或误导性解压报错
+  if (arrayBuffer.byteLength >= 8) {
+    const headDv = new DataView(arrayBuffer);
+    // OpenSceneGraph 原生二进制 (.osgb)：magic = 0x6C910EA1, 0x1AFB4545（实测 3D-saercibao_dantihua_*）
+    if (headDv.getUint32(0, true) === 0x6c910ea1 && headDv.getUint32(4, true) === 0x1afb4545) {
+      throw new S3MFormatError(
+        '[s3m] 文件是 OpenSceneGraph 原生二进制 (.osgb)，非 S3M/S3MB 格式；请在服务端导出为 S3M 缓存'
+      );
+    }
+    const b0 = headDv.getUint8(0);
+    if (b0 === 0x3c /* '<' */ || b0 === 0x7b /* '{' */) {
+      throw new S3MFormatError('[s3m] 瓦片响应不是 S3MB 二进制（收到 HTML/XML/JSON 文本，请检查服务端路径或权限）');
+    }
+  }
+
   const trace = options.trace;
   const r = new BinaryReader(arrayBuffer);
+  if (r.remaining < 8) {
+    throw new S3MFormatError(`[s3m] S3MB 文件头截断（仅 ${arrayBuffer.byteLength} 字节）`);
+  }
 
-  const version = Number(r.f32().toFixed(2));
+  const rawVer = r.f32();
+  const version = Number(rawVer.toFixed(2));
+  if (!Number.isFinite(version) || version < 0.5 || version > 10) {
+    throw new S3MFormatError(`[s3m] 非法 S3MB 版本号：${rawVer}（可能不是 S3MB 容器）`);
+  }
 
   let compressedType = 0;
   if (version >= 3) compressedType = r.u32();
   if (version >= 2) r.u32(); // uncompressedSize
   const compressedSize = r.u32();
+  if (compressedSize > r.remaining) {
+    throw new S3MFormatError(
+      `[s3m] S3MB 压缩载荷长度越界：声明 ${compressedSize} 字节，实际剩余 ${r.remaining} 字节`
+    );
+  }
 
   const payload = new Uint8Array(arrayBuffer, r.base + r.offset, compressedSize);
 
