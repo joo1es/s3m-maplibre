@@ -1639,6 +1639,126 @@ export function dropCoincidentTriangles(
 }
 
 /**
+ * 为瓦片内无贴图、非 PBR、非水面、完全不透明的普通材质构造等效合批签名。
+ *
+ * 城市白模（如重庆白模 `CityBuiMat1..8` / `TOPMat` / `OSGBEmpty`）常在单块瓦片里声明 8~10 个
+ * 仅名字不同、渲染参数 100% 相同的纯色材质，直接按名称分桶会把单块瓦片拆成 10 个 Mesh / Draw Call。
+ * 这里只在「渲染层 `GeometryBuilder.makeMaterial` 产出的材质参数完全一致」时归并到同一桶，
+ * 任何贴图、PBR、水面、透明、颜色/粗糙度/裁剪面差异全部保留原材质名独立成桶。
+ */
+function buildCanonicalMaterialKeyMap(materialsDoc: unknown): {
+  keys: Map<string, string>;
+  order: Map<string, number>;
+} {
+  const keys = new Map<string, string>();
+  const order = new Map<string, number>();
+  if (!materialsDoc) return { keys, order };
+  const rawList = Array.isArray(materialsDoc)
+    ? materialsDoc
+    : ((materialsDoc as { materials?: unknown; material?: unknown }).materials ??
+        (materialsDoc as { materials?: unknown; material?: unknown }).material);
+  if (!Array.isArray(rawList) || rawList.length < 2) return { keys, order };
+
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i] as Record<string, any> | null | undefined;
+    if (!entry || typeof entry !== 'object') continue;
+    const inner = (entry.material && typeof entry.material === 'object' ? entry.material : entry) as Record<string, any>;
+    const m =
+      inner.pass && typeof inner.pass === 'object'
+        ? { ...inner.pass, name: inner.name ?? inner.pass.name, id: inner.id ?? inner.pass.id, type: inner.type ?? inner.pass.type }
+        : inner;
+    const name = m.name ?? m.id;
+    if (typeof name !== 'string' || !name || order.has(name)) continue;
+    order.set(name, i);
+
+    // 必须显式声明了 diffuse 才参与等效归并（空壳占位材质保持各自独立与文件顺序 renderOrder）
+    const d = m.diffuse;
+    if (!d || typeof d !== 'object') continue;
+
+    // PBR 或带自定义着色器的材质不参与等效合并
+    if (
+      String(m.type ?? '').toUpperCase() === 'PBR' ||
+      m.pbrMetallicRoughness != null ||
+      m.pbrSpecularGlossiness != null ||
+      m.metallicFactor !== undefined ||
+      m.roughnessFactor !== undefined ||
+      m.baseColor !== undefined ||
+      m.baseColorFactor !== undefined ||
+      m.baseColorTextureIndex !== undefined ||
+      m.metallicRoughnessTextureIndex !== undefined ||
+      m.normalTextureIndex !== undefined ||
+      m.normalTexture !== undefined ||
+      m.emissiveTextureIndex !== undefined ||
+      m.emissiveTexture !== undefined ||
+      m.emissiveFactor !== undefined ||
+      m.occlusionTextureIndex !== undefined ||
+      m.occlusionTexture !== undefined ||
+      m.vertexShaderName ||
+      m.fragmentShaderName
+    ) {
+      continue;
+    }
+
+    // 任一纹理单元声明了有效贴图/水面名（非空 id / url / textureName）就不合并
+    const rawUnits = m.textureStates ?? m.textureunitstates;
+    let hasTextureRef = false;
+    if (Array.isArray(rawUnits)) {
+      for (let u = 0; u < rawUnits.length; u++) {
+        const rawU = rawUnits[u];
+        const unit = rawU?.textureunitstate ?? rawU?.textureUnitState ?? rawU;
+        if (!unit) continue;
+        const tid = unit.name ?? unit.id ?? unit.textureName ?? unit.url ?? '';
+        if (typeof tid === 'string' && tid.trim().length > 0) {
+          hasTextureRef = true;
+          break;
+        }
+      }
+    }
+    if (hasTextureRef) continue;
+
+    // 仅合并完全不透明材质
+    const alphaMode = String(m.alphaMode ?? '').toLowerCase();
+    if (alphaMode && alphaMode !== 'opaque') continue;
+    if (m.transparentsorting === true) continue;
+
+    const dr = typeof d.r === 'number' && Number.isFinite(d.r) ? d.r : 1;
+    const dg = typeof d.g === 'number' && Number.isFinite(d.g) ? d.g : 1;
+    const db = typeof d.b === 'number' && Number.isFinite(d.b) ? d.b : 1;
+    const da = typeof d.a === 'number' && Number.isFinite(d.a) ? d.a : 1;
+    if (da < 0.999) continue;
+
+    const rough =
+      typeof m.shininess === 'number' && Number.isFinite(m.shininess) && m.shininess > 0
+        ? Math.max(0.15, 1 - m.shininess / 128)
+        : 0.95;
+    const cull = String(m.cullMode ?? '').toUpperCase();
+    const side = cull === 'CULL_BACK' || cull === 'BACKWARD' ? 'F' : cull === 'CULL_FRONT' ? 'B' : 'D';
+
+    keys.set(
+      name,
+      `__eq__:${Math.round(dr * 10000)},${Math.round(dg * 10000)},${Math.round(db * 10000)}|${Math.round(rough * 10000)}|${side}`
+    );
+  }
+  return { keys, order };
+}
+
+/** 判定顶点色缓冲是否存在半透明顶点（防止不透明与半透明顶点误合批把整片白模拖进透明队列） */
+function hasTransparentVertexAlpha(aColor: PlainAttribute | undefined): boolean {
+  const arr = aColor?.array;
+  if (!arr || arr.length < 4) return false;
+  if (arr instanceof Uint8Array) {
+    for (let i = 3; i < arr.length; i += 4) {
+      if (arr[i]! < 254) return true;
+    }
+    return false;
+  }
+  for (let i = 3; i < arr.length; i += 4) {
+    if (arr[i]! < 0.999) return true;
+  }
+  return false;
+}
+
+/**
  * 瓦片几何组装入口。与 GeometryBuilder 的摆放/分组逻辑逐位对齐，
  * 但只产出纯数据 —— three 包装在渲染层。
  */
@@ -1659,6 +1779,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
 
   const primitives: PrimitiveData[] = [];
   const batchGroups = new Map<string, Candidate[]>();
+  const canonicalMats = batching ? buildCanonicalMaterialKeyMap(tile.materials) : null;
   let placed = 0;
 
   const emit = (p: PrimitiveData): void => {
@@ -1666,7 +1787,9 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
     primitives.push(p);
   };
   const group = (candidate: Candidate): void => {
-    const matKey = candidate.passNames[0] ?? '__default__';
+    const rawKey = candidate.passNames[0] ?? '__default__';
+    const baseKey = canonicalMats?.keys.get(rawKey) ?? rawKey;
+    const matKey = hasTransparentVertexAlpha(candidate.attrs.aColor) ? `${baseKey}#va` : baseKey;
     let list = batchGroups.get(matKey);
     if (!list) {
       list = [];
@@ -1764,12 +1887,20 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
 
   // 执行同材质几何合批
   if (batchGroups.size > 0) {
-    for (const [, list] of batchGroups) {
+    for (const [matKey, list] of batchGroups) {
       stats.originalMeshes = (stats.originalMeshes ?? 0) + list.length;
       if (list.length === 1) {
         const c = list[0];
         emit(primitiveOf(c.name, c.name, c.geo, { attrs: c.attrs, packs: [], instanced: false }, c.pack, c.matrix, c.index, compressAttributes));
       } else {
+        // 等效跨材质合批时按文件材质声明顺序稳定排序，保持 LEQUAL 共面胜负与分批次绘制一致
+        if (matKey.startsWith('__eq__:') && canonicalMats && canonicalMats.order.size > 1) {
+          list.sort(
+            (a, b) =>
+              (canonicalMats.order.get(a.passNames[0] ?? '') ?? 0) -
+              (canonicalMats.order.get(b.passNames[0] ?? '') ?? 0)
+          );
+        }
         emit(mergeCandidates(list, compressAttributes));
       }
     }

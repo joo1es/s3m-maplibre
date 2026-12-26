@@ -121,10 +121,14 @@ function rootVolumeOf(
       (v): v is { x: number; y: number; z: number } => !!v
     );
     if (ex.length) {
-      const sx = ex.reduce((s, v) => s + v.x, 0);
-      const sy = ex.reduce((s, v) => s + v.y, 0);
-      const sz = ex.reduce((s, v) => s + v.z, 0);
-      const radius = 0.5 * Math.hypot(sx, sy, sz);
+      // S3M 的 xExtent / yExtent / zExtent 为 OBB 半轴向量（与 Cesium OrientedBoundingBox.halfAxes、
+      // GroundManager 及实测 .s3mb pageLod.boundingSphere.radius 一致）。外接球半径应为三根半轴
+      // 长度的欧氏范数 hypot(|u|, |v|, |w|)，不能先按分量求和（旋转 OBB 反向分量会抵消）再乘 0.5（缩水一半）。
+      let sumSq = 0;
+      for (const v of ex) {
+        sumSq += v.x * v.x + v.y * v.y + v.z * v.z;
+      }
+      const radius = Math.sqrt(sumSq);
       if (Number.isFinite(radius) && radius > 0) {
         const c = bb.center;
         if (Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) {
@@ -2052,7 +2056,25 @@ export class S3MTileset {
         const dz = c.z - camZ;
         dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
       }
-      if (isLodTooFar(node, dist, k, scale, RECLAIM_SLACK)) far.add(url);
+      if (isLodTooFar(node, dist, k, scale, RECLAIM_SLACK)) {
+        far.add(url);
+      } else if (
+        pUrl &&
+        node.rangeValue <= 0 &&
+        !(typeof node.childRangeValue === 'number' && node.childRangeValue > 0)
+      ) {
+        // S3M 叶子瓦片通常声明 rangeValue = 0、childTile = ""，按自身判据在 rangeMode=1 下永不为真；
+        // 当它已隐藏且其父瓦片也已远超回收阈值时，跟随父级远端判据一起回收，避免拉远后叶子常驻显存。
+        const pNode = this.nodes.get(pUrl);
+        if (pNode?.sphere && pNode.needRefine === false) {
+          let pDist = pNode.distance;
+          if (!(typeof pDist === 'number' && Number.isFinite(pDist) && pDist > 0)) {
+            const pc = pNode.sphere.center;
+            pDist = Math.sqrt((pc.x - camX) ** 2 + (pc.y - camY) ** 2 + (pc.z - camZ) ** 2) || 1e-6;
+          }
+          if (isLodTooFar(pNode, pDist, k, scale, RECLAIM_SLACK)) far.add(url);
+        }
+      }
     }
 
     if (!far.size) return;
