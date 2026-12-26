@@ -20,7 +20,7 @@ import type {
   ParsedTile,
   VertexAttribute,
 } from './types.js';
-import { applyCustomAttributeSemantics } from './CustomAttributes.js';
+import { applyCustomAttributeSemantics, decodePointClassificationRgba8 } from './CustomAttributes.js';
 import { bakeMercatorOffsets, type TileAnchorLike, type TileCenterLike } from './BakeMercator.js';
 import { isIdentity4 } from './BinaryReader.js';
 
@@ -1083,6 +1083,8 @@ function assembleSkeleton(
   };
   let colorAttr: VertexAttribute | null = null;
   let secondColorAttr: VertexAttribute | null = null;
+  let classAttr: VertexAttribute | null = null;
+  let hasSplat = false;
   let batchAttr: VertexAttribute | null = null;
   let normalData: PlainAttribute | null = null;
   let tangentData: PlainAttribute | null = null;
@@ -1096,6 +1098,8 @@ function assembleSkeleton(
     if (attr.divisor !== undefined || attr.semantic === 'position') continue; // 实例属性不进顶点流
     if (attr.semantic === 'color') colorAttr = attr;
     else if (attr.semantic === 'secondColor' || attr.semantic === 'color2') secondColorAttr = attr;
+    else if (attr.semantic === 'classification' || attr.semantic === 'PointCloudClassCode') classAttr = attr;
+    else if (attr.semantic === 'gsScale' || attr.semantic === 'gsRotation') hasSplat = true;
     else if (attr.semantic === 'batchId') batchAttr = attr;
     else if (attr.semantic === 'normal') normalData = deinterleave(attr);
     else if (attr.semantic === 'tangent') tangentData = deinterleave(attr);
@@ -1122,9 +1126,39 @@ function assembleSkeleton(
   }
 
   const compress = options?.compressAttributes === true;
+  // 纯点云（非 3DGS）若无 RGB 顶点色或全部为全黑占位色 (0,0,0,255) 且携带 LAS 分类码，
+  // 用 ASPRS 标准分类色带兜底着色（如 3D-DianYunFenLei/LAS_3_4 的 MeshOpt 点云）。
+  const rawPacks = geo.indexPackages ?? [];
+  const isPointCloud =
+    !hasSplat && (rawPacks.length === 0 || rawPacks.every((p) => p.primitiveType === POINT_PRIMITIVE_TYPE));
   attrs.aColor = compress
     ? { array: colorDataU8(colorAttr, vertexCount), components: 4, normalized: true }
     : plainF32(colorData(colorAttr, vertexCount), 4);
+  if (isPointCloud && classAttr && vertexCount > 0) {
+    let allBlackRgb = !colorAttr;
+    if (!allBlackRgb) {
+      const ca = attrs.aColor.array;
+      allBlackRgb = true;
+      for (let i = 0; i < ca.length; i += 4) {
+        if (ca[i]! > 0 || ca[i + 1]! > 0 || ca[i + 2]! > 0) {
+          allBlackRgb = false;
+          break;
+        }
+      }
+    }
+    if (allBlackRgb) {
+      const clsRgba = decodePointClassificationRgba8(classAttr, vertexCount);
+      if (clsRgba) {
+        if (compress) {
+          attrs.aColor = { array: clsRgba, components: 4, normalized: true };
+        } else {
+          const f32 = new Float32Array(clsRgba.length);
+          for (let i = 0; i < clsRgba.length; i++) f32[i] = clsRgba[i]! / 255;
+          attrs.aColor = plainF32(f32, 4);
+        }
+      }
+    }
+  }
   if (compress) {
     const rawBatch = batchAttr ? { array: deinterleave(batchAttr).array, components: 1, normalized: false } : null;
     attrs.aBatchId = compressBatchIdAttr(rawBatch, vertexCount);

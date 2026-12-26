@@ -32,6 +32,7 @@
  * `version === 3` 的判定对 3.01 瓦片不成立），实际解析不了这个服务，所以以实测为准。
  */
 import { type BinaryReader, pushVertexAttr, safeJson } from './BinaryReader.js';
+import { POINT_CLOUD_CLASS_COLORS as CLASS_COLORS } from './CustomAttributes.js';
 import type { IndexPackage, VertexPackage } from './types.js';
 import type { DracoMesh, DracoModule, DracoPointAttribute, DracoPointCloud } from '../vendor/draco_decoder.module.js';
 
@@ -251,35 +252,7 @@ export function decodeColorRgba8(
 }
 
 /* ------------------------------------------------------------ 分类着色 */
-
-/**
- * LAS / ASPRS 标准分类色带（1~18，其余走兜底灰）。
- *
- * 点云分类服务（3D-PointCloudClassific 这类）本身不带顶点色，颜色全靠分类码。
- * 渲染层的点云路径只认 `color` 属性，所以这里直接把分类码烘成 RGBA8 顶点色，
- * 下游零改动。实测该服务的分类分布是 {5: 高植被, 14: 导线, 15: 输电塔, 18: 高噪声}。
- */
-const CLASS_COLORS: Array<[number, number, number]> = [
-  [190, 190, 190], // 0 未分类
-  [166, 166, 166], // 1 未分类（旧）
-  [139, 119, 101], // 2 地面
-  [35, 190, 35], // 3 低植被
-  [60, 179, 60], // 4 中植被
-  [30, 160, 30], // 5 高植被
-  [255, 170, 60], // 6 建筑
-  [255, 110, 190], // 7 低噪点
-  [190, 190, 190], // 8 关键点
-  [60, 120, 255], // 9 水面
-  [255, 235, 80], // 10 铁轨
-  [255, 200, 120], // 11 路面
-  [200, 120, 255], // 12 保留
-  [255, 120, 255], // 13 线缆
-  [255, 235, 60], // 14 导线
-  [255, 200, 40], // 15 输电塔
-  [120, 200, 255], // 16 桥面
-  [200, 160, 255], // 17 桥墩
-  [255, 60, 60], // 18 高噪声
-];
+// 分类色带统一维护在 CustomAttributes.ts（POINT_CLOUD_CLASS_COLORS），Draco 与 MeshOpt 共用。
 
 /* ------------------------------------------------------------ 骨架 */
 
@@ -482,9 +455,14 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
       const name = customNames.get(uid);
       if (name === 'PointCloudClassCode' && comps === 1) {
         const raw = readAttribute(draco, decoder, geometry, attr);
-        if (raw && !(raw instanceof Float32Array)) {
+        if (raw) {
+          // 实测部分 Draco 点云（如 3D-DianYunFenLei/LAS_3_4）将 PointCloudClassCode 存为 Float32Array，
+          // 必须兼容浮点与整型两种编码。
           classCode = new Uint8Array(numPoints);
-          for (let p = 0; p < numPoints; p++) classCode[p] = raw[p] ?? 0;
+          for (let p = 0; p < numPoints; p++) {
+            const v = raw[p] ?? 0;
+            classCode[p] = Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v))) : 0;
+          }
         }
       } else if (name === 'GS_Scale' || name === 'GS_Rotation') {
         const raw = readAttribute(draco, decoder, geometry, attr);
@@ -511,17 +489,36 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
       throw new Error('[s3m] Draco 点云缺少 position 属性');
     }
 
-    // 数据自带顶点色优先；没有色但有分类码时，用分类色带烘一份 RGBA8
-    if (vp.attrLocation.color === undefined && classCode) {
-      const out = new Uint8Array(numPoints * 4);
-      for (let p = 0; p < numPoints; p++) {
-        const c = CLASS_COLORS[classCode[p]] ?? CLASS_COLORS[0];
-        out[p * 4] = c[0];
-        out[p * 4 + 1] = c[1];
-        out[p * 4 + 2] = c[2];
-        out[p * 4 + 3] = 255;
+    // 数据自带有效 RGB 顶点色优先；缺失或全黑占位色 (0,0,0,255) 且带分类码时，用分类色带烘一份 RGBA8
+    if (classCode) {
+      const existingColorIdx = vp.attrLocation.color;
+      const existingColor = existingColorIdx !== undefined ? vp.vertexAttributes[existingColorIdx] : undefined;
+      let isAllBlack = !existingColor?.data;
+      if (!isAllBlack && existingColor?.data) {
+        const d = existingColor.data;
+        isAllBlack = true;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i]! > 0 || d[i + 1]! > 0 || d[i + 2]! > 0) {
+            isAllBlack = false;
+            break;
+          }
+        }
       }
-      pushVertexAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
+      if (isAllBlack) {
+        const out = new Uint8Array(numPoints * 4);
+        for (let p = 0; p < numPoints; p++) {
+          const c = CLASS_COLORS[classCode[p]!] ?? CLASS_COLORS[0]!;
+          out[p * 4] = c[0];
+          out[p * 4 + 1] = c[1];
+          out[p * 4 + 2] = c[2];
+          out[p * 4 + 3] = 255;
+        }
+        if (existingColor) {
+          existingColor.data = out;
+        } else {
+          pushVertexAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
+        }
+      }
     }
 
     vp.verticesCount = numPoints;

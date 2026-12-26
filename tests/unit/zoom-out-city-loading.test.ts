@@ -348,3 +348,83 @@ describe('多根大城市场景拉远与边界正确性', () => {
     expect(ts.nodes.has(leafUrl)).toBe(false);
   });
 });
+
+describe('点云分类码着色兜底（MeshOpt 全黑占位 color + classification）', () => {
+  function makePointCloudTile(colors: number[], classCodes: number[]) {
+    const n = classCodes.length;
+    const pos = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      pos[i * 3] = i;
+      pos[i * 3 + 1] = 0;
+      pos[i * 3 + 2] = i * 2;
+    }
+    const clsF32 = new Float32Array(classCodes);
+    return {
+      version: 3.01,
+      compressedType: 1,
+      options: 0,
+      groupNode: {
+        pageLods: [
+          {
+            rangeMode: 1,
+            rangeValue: 100,
+            boundingSphere: { center: { x: 0, y: 0, z: 0 }, radius: 50 },
+            childTile: '',
+            geodes: [{ matrix: null, skeletonNames: ['pc0'] }],
+          },
+        ],
+      },
+      geoPackage: {
+        pc0: {
+          vertexPackage: {
+            verticesCount: n,
+            instanceIndex: -1,
+            instanceMode: 0,
+            instanceCount: 0,
+            vertexAttributes: [
+              { semantic: 'position', components: 3, dtype: 'f32', stride: 12, offsetInBytes: 0, data: new Uint8Array(pos.buffer) },
+              { semantic: 'color', components: 4, dtype: 'u8', stride: 4, offsetInBytes: 0, data: new Uint8Array(colors) },
+              // 还原 MeshOpt POINT_CLASSIFICATION 真实形态：4 字节 IEEE-754 float 编码为 u8×4
+              { semantic: 'classification', components: 4, dtype: 'u8', stride: 4, offsetInBytes: 0, data: new Uint8Array(clsF32.buffer) },
+            ],
+          },
+          indexPackages: [],
+        },
+      },
+      textures: {},
+      materials: {},
+    } as unknown as ParsedTile;
+  }
+
+  test('点云顶点色全黑 (0,0,0,255) 且带 float32 classification 时，自动按 ASPRS 分类色带着色', () => {
+    const tile = makePointCloudTile(
+      [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+      [2, 5, 18] // 2=地面棕, 5=高植被绿, 18=高噪声红
+    );
+    const asm = assembleTileGeometry(tile);
+    const col = asm.primitives[0]!.attributes.aColor.array;
+    // 点 0 (class 2 地面)：不再是全黑
+    expect(col[0]! + col[1]! + col[2]!).toBeGreaterThan(0.5);
+    // 点 1 (class 5 植被)：绿色通道主导
+    expect(col[5]!).toBeGreaterThan(col[4]!);
+    expect(col[5]!).toBeGreaterThan(col[6]!);
+    // 点 2 (class 18 铁塔/高噪声)：红色通道主导
+    expect(col[8]!).toBeGreaterThan(col[9]!);
+    expect(col[8]!).toBeGreaterThan(col[10]!);
+  });
+
+  test('点云自带有效非黑 RGB 顶点色时保持原色不变，绝不被分类码覆盖', () => {
+    const tile = makePointCloudTile(
+      [10, 20, 200, 255, 0, 0, 0, 255],
+      [2, 5]
+    );
+    const asm = assembleTileGeometry(tile);
+    const col = asm.primitives[0]!.attributes.aColor.array;
+    expect(col[0]!).toBeCloseTo(10 / 255, 3);
+    expect(col[1]!).toBeCloseTo(20 / 255, 3);
+    expect(col[2]!).toBeCloseTo(200 / 255, 3);
+    expect(col[4]!).toBe(0);
+    expect(col[5]!).toBe(0);
+    expect(col[6]!).toBe(0);
+  });
+});
