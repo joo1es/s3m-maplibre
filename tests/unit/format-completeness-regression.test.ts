@@ -425,4 +425,10 @@ describe('S3M 全格式分支深度回归', () => {
     expect(matNoBase.map).toBeNull();
     expect(matNoBase.normalMap).not.toBeNull();
   });
+
+  test('全网 196 服务回归：S3M 1.x 2 B/px LUMINANCE_ALPHA 与 WebP 识别', async () => {
+    const { pixelFormatOfBpp } = await import('../../packages/s3m-three/src/core/S3M1Parser');
+    expect(pixelFormatOfBpp(2.0, 0)).toBe(5); // LUMINANCE_ALPHA (3D-YiQing5 文字标签)
+    expect(pixelFormatOfBpp(0.004, 25)).toBe(25); // WebP (3D-YiQing2)
+  });
 });

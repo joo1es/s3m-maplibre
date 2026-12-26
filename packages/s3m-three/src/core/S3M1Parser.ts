@@ -665,9 +665,11 @@ function readGeometry(
  * 压缩格式与密度是一一对应的，所以用密度判定，并把原始数字留在告警里。
  */
 export function pixelFormatOfBpp(bpp: number, rawFormat: number): number {
+  if (rawFormat === 25) return 25; // WebP（变长压缩，不按 B/px 估算）
   if (!Number.isFinite(bpp) || bpp <= 0) return rawFormat;
   if (Math.abs(bpp - 0.5) < 0.05 || (bpp >= 0.6 && bpp <= 0.75)) return 17; // DXT1（含全 mip 链 ~0.667 B/px）
   if (Math.abs(bpp - 1) < 0.05 || (bpp >= 1.25 && bpp <= 1.5)) return 21; // DXT5（含全 mip 链 ~1.333~1.44 B/px）
+  if (Math.abs(bpp - 2) < 0.05 && (rawFormat === 0 || rawFormat === 5)) return 5; // LUMINANCE_ALPHA（实测 3D-YiQing5 文字标签 2 B/px）
   if (Math.abs(bpp - 4) < 0.05) return 14; // BGRA
   if (Math.abs(bpp - 3) < 0.05) return 10; // RGB
   console.warn(`[s3m] S3M 1.x 纹理密度 ${bpp.toFixed(3)} B/px 不在已知档位，按原 format=${rawFormat} 交给上层判定`);

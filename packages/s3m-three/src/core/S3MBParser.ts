@@ -897,6 +897,9 @@ export async function parseS3MB(arrayBuffer: ArrayBuffer, options: ParseOptions 
   if (version >= 3) {
     const s = t.string();
     extensions = s ? JSON.parse(s) : undefined;
+  } else if (version >= 2 && t.remaining === 4 && t.view.getUint32(t.offset, true) === 0) {
+    // 部分 S3MB v2.0 导出工具在末尾附带 4 字节空 extensions 长度 0（实测 3D-CQmodel / 3D-OlympicGreen_Plan 等 13 组线上服务）
+    t.u32();
   }
 
   // 3DGS：泼溅参数（gsScale / gsRotation）的量化格式已经标定（见 core/GaussianSplat.ts），
