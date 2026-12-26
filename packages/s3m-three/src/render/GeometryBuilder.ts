@@ -24,7 +24,7 @@ import { assembleTileGeometry, LINE_PRIMITIVE, POINT_PRIMITIVE } from '../core/T
 import { bakeMercatorOffsets } from '../core/BakeMercator.js';
 import { mercatorFromLngLat } from './GeoAdapter.js';
 import type { TileGeometryData, PrimitiveData } from '../core/TileGeometry.js';
-import type { WaterEffect } from '../tileset/water.js';
+import { DEFAULT_WATER_EFFECT, type WaterEffect } from '../tileset/water.js';
 import type {
   GeoPackageEntry,
   ParsedTile,
@@ -522,7 +522,8 @@ export async function buildTileObjects(
     hasAtlasRect = false,
     hasTexCoordZ = false,
     vertexAlphaMin = 1,
-    hasMercator = false
+    hasMercator = false,
+    hasSecUv = false
   ): StyledMaterial => {
     // 本材质独占的 clone 纹理（texmodmatrix / addressmode 用）。three 不会自动
     // 释放 material.map 指向的纹理，必须挂 dispose 监听器自己回收。
@@ -562,11 +563,12 @@ export async function buildTileObjects(
     const unit0 = units[baseIdx] ?? units[0];
     let map = unit0 ? (textureByCode.get(texKeyOf(materialName(unit0) ?? unit0.id ?? '')) ?? null) : null;
     // S3MBLOCK 的烘焙图（unit1 / BakeTex）是光照烘焙，官方与 base 相乘；缺它建筑就是一片平白；
-    // 非 PBR 普通 S3MB 若带第 2 个纹理单元也作为 secMap 混合
+    // 非 PBR 普通 S3MB 仅在几何体真实携带第二套 UV（uv1 / aSecUv）时才绑定 unit1 作为烘焙图，
+    // 绝不能拿第一套平铺 UV0（vMapUv）去采样烘焙图
     const unit1 = !isPbrMaterial ? units[1] : undefined;
     const noBake = (globalThis as { __S3M_NO_BAKE?: boolean }).__S3M_NO_BAKE === true;
     const secMap =
-      unit1 && !noBake
+      (hasAtlasRect || hasSecUv) && unit1 && !noBake
         ? (textureByCode.get(texKeyOf(materialName(unit1) ?? unit1.id ?? '')) ?? null)
         : null;
 
@@ -613,8 +615,17 @@ export async function buildTileObjects(
     // 数据集级水面参数（config 的 `*.water` 附件，见 tileset/water.ts）优先于内置常量色：
     // 常量色是「不知道真实参数时的兜底」，有一份写了基色 / 亮度 / alpha 的配置就没理由不用。
     const water = isWater && !map ? (options.water ?? null) : null;
-    if (isWater && !map && water && options.waterAnimation === true) {
-      return createAnimatedWaterMaterial(water, uniforms) as unknown as StyledMaterial;
+    if (isWater && !map && options.waterAnimation === true) {
+      const animWater = createAnimatedWaterMaterial(
+        water ?? { ...DEFAULT_WATER_EFFECT, averageHeight: 0, samplers: [] },
+        uniforms
+      );
+      if (options.polygonOffset) {
+        animWater.polygonOffset = true;
+        animWater.polygonOffsetFactor = options.polygonOffset.factor;
+        animWater.polygonOffsetUnits = options.polygonOffset.units;
+      }
+      return animWater as unknown as StyledMaterial;
     }
     const waterColor = water
       ? // 与 diffuse 同口径：S3M 的颜色就是工作色彩空间里的值，不走 sRGB 解码
@@ -933,8 +944,19 @@ export async function buildTileObjects(
       !!prim.attributes.aAtlasRect,
       !!prim.attributes.aTexCoordZ,
       minVertexAlpha(prim.attributes.aColor),
-      !!prim.attributes.aMercatorOffset
+      !!prim.attributes.aMercatorOffset,
+      !!(prim.attributes.aSecUv || prim.attributes.uv1)
     );
+    // 非图集双纹理（S3M_PLAIN_SEC）：将几何的 uv1 复用为 aSecUv（零拷贝共享 BufferAttribute），
+    // 既避免与 three 内置 uv1 声明冲突，又保证烘焙图严格按第二套 UV 采样
+    if (
+      material.defines &&
+      'S3M_PLAIN_SEC' in (material.defines as Record<string, unknown>) &&
+      !geometry.getAttribute('aSecUv') &&
+      geometry.getAttribute('uv1')
+    ) {
+      geometry.setAttribute('aSecUv', geometry.getAttribute('uv1')!);
+    }
 
     let object: THREE.Mesh | THREE.InstancedMesh;
     const instanced =

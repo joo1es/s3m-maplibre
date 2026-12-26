@@ -3,7 +3,7 @@
  *
  * 支持：
  *   - KTX2 文件头（80 字节）与 Mip Level 索引表解析；
- *   - Supercompression：0（无压缩）、2（ZLIB）、3（ZSTD，走 Decompress.ts）；
+ *   - Supercompression（Khronos KTX 2.0 规范 §3.8）：0（None）、1（BasisLZ）、2（ZSTD，走 Decompress.ts）、3（ZLIB）；
  *   - 常见 Vulkan 格式直接解码：
  *       · Raw RGB8 / RGBA8 / BGRA8（含 sRGB 变体）
  *       · BC1 / BC2 / BC3（DXT1 / DXT3 / DXT5）→ 复用 DXTTextureDecode
@@ -132,11 +132,11 @@ export async function decodeKTX2(bytes: Uint8Array): Promise<KTX2DecodedResult> 
 
   let levelBytes = bytes.subarray(lv0.byteOffset, lv0.byteOffset + lv0.byteLength);
   if (c.supercompressionScheme === 2) {
-    // ZLIB
-    levelBytes = await defaultInflate(levelBytes);
-  } else if (c.supercompressionScheme === 3) {
-    // ZSTD
+    // Khronos KTX 2.0 规范 §3.8: 2 = Zstandard
     levelBytes = await decompressZstd(levelBytes);
+  } else if (c.supercompressionScheme === 3) {
+    // Khronos KTX 2.0 规范 §3.8: 3 = ZLIB
+    levelBytes = await defaultInflate(levelBytes);
   }
 
   // BasisU (vkFormat === 0) 或外部注入的转码器

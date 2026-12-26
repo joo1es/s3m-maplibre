@@ -2992,16 +2992,13 @@ export class S3MViewer {
     if (this.style.mode === STYLE.DYNAMIC || hasAnimatedWater) {
       this.uniforms.uTime.value += 0.016 * (this.style.speed ?? 1);
     }
-    if (hasTileAnimations || hasAnimatedWater) {
-      this.triggerRepaint();
-    }
 
     this.gpuPathManager.updateUniforms(this.uniforms);
     const gpuPathActive = (this.uniforms.uPathTexActive?.value ?? 0) > 0;
     if (gpuPathActive && !this._customPathTime && this.uniforms.uPathTime) {
       this.uniforms.uPathTime.value += 0.016;
     }
-    if (tilesetChanged || animating || gpuPathActive) {
+    if (tilesetChanged || animating || gpuPathActive || hasTileAnimations) {
       this.picker?.invalidateCache();
     }
 
@@ -3069,6 +3066,8 @@ export class S3MViewer {
     // 动画结束那一帧必须精确回到 false，否则 MapLibre 会永远重绘（耗电、发热）。
     const needsNextFrame =
       animating ||
+      hasTileAnimations ||
+      hasAnimatedWater ||
       this.style.mode === STYLE.DYNAMIC ||
       gpuPathActive ||
       // 有动态覆盖物就必须继续驱动：它的 update 钩子还等着下一帧。

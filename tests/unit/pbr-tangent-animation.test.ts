@@ -377,6 +377,9 @@ describe('S3MB v3 PageLOD 节点与骨骼关键帧动画', () => {
     );
     expect(styledSrc).toContain('#if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)');
     expect(styledSrc).toContain('uniform sampler2D uSecMap;');
+    // 严禁在 S3M_PLAIN_SEC 分支用 UV0（vMapUv）采样烘焙图 uSecMap，必须用第二套 UV（vSecUv）
+    expect(styledSrc).toContain('diffuseColor *= texture2D( uSecMap, vSecUv );');
+    expect(styledSrc).not.toContain('texture2D( uSecMap, vMapUv )');
 
     const splatSrc = readFileSync(
       fileURLToPath(new URL('../../packages/s3m-three/src/render/SplatMaterial.ts', import.meta.url)),

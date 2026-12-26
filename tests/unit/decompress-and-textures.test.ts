@@ -277,7 +277,7 @@ describe('纹理格式判定与新解码器（ETC1 / ETC2 / PVRTC / ASTC / KTX2 
       vkFormat: 37,
       width: 2,
       height: 2,
-      supercompression: 2, // ZLIB
+      supercompression: 3, // Khronos KTX 2.0 §3.8: 3 = ZLIB
       payload: zipped,
       uncompressedByteLength: rawPixels.byteLength,
     });
@@ -286,6 +286,7 @@ describe('纹理格式判定与新解码器（ETC1 / ETC2 / PVRTC / ASTC / KTX2 
     expect(parsed.width).toBe(2);
     expect(parsed.height).toBe(2);
     expect(parsed.vkFormat).toBe(37);
+    expect(parsed.supercompressionScheme).toBe(3);
 
     const dec1 = await decodeKTX2(ktx2Raw);
     expect(dec1.rgba).toEqual(rawPixels);

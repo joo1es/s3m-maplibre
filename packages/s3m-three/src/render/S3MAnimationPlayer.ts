@@ -196,14 +196,20 @@ export class S3MAnimationPlayer {
   update(dtSeconds: number): boolean {
     if (!this.playing || this._contents.length === 0) return false;
     this.time += dtSeconds * this.speed;
+    let finished = false;
     if (this._duration > 0) {
       if (this.loop) {
         this.time = ((this.time % this._duration) + this._duration) % this._duration;
-      } else {
-        this.time = Math.max(0, Math.min(this._duration, this.time));
+      } else if (this.speed >= 0 && this.time >= this._duration) {
+        this.time = this._duration;
+        finished = true;
+      } else if (this.speed < 0 && this.time <= 0) {
+        this.time = 0;
+        finished = true;
       }
     }
     this.evaluate(this.time);
+    if (finished) this.playing = false;
     return true;
   }
 

@@ -110,6 +110,7 @@ export function createAnimatedWaterMaterial(
 
   mat.userData.s3mWater = true;
   mat.userData.isAnimatedWater = true;
+  mat.userData.s3mOpts = { transparent };
   mat.userData.uTileFade = mat.uniforms.uTileFade;
   return mat;
 }

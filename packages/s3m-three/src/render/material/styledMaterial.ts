@@ -33,12 +33,14 @@ const VERT_PARS = /* glsl */ `
   attribute float aBatchId;
   // vec4：alpha 是「材质不透明、顶点半透明」这类数据的唯一透明度来源（官方 baseColorWithAlpha = vColor）
   attribute vec4 aColor;
+  #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
+    attribute vec2 aSecUv;
+    varying vec2 vSecUv;
+  #endif
   #ifdef S3M_ATLAS
     attribute vec4 aAtlasRect;
     #ifdef S3M_ATLAS_SEC
       attribute vec4 aAtlasRect1;
-      attribute vec2 aSecUv;
-      varying vec2 vSecUv;
       varying vec4 vSecRect;
     #endif
     varying vec4 vAtlasRect;
@@ -158,10 +160,12 @@ const VERT_WORLD = /* glsl */ `
     vTexMatrix.w = vTexMatrix.z > 0.0 ? log2( uAtlasDim.x * vTexMatrix.z ) : 0.0;
   #endif
 
+  #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
+    vSecUv = aSecUv;
+  #endif
   #ifdef S3M_ATLAS
     vAtlasRect = aAtlasRect;
     #ifdef S3M_ATLAS_SEC
-      vSecUv = aSecUv;
       vSecRect = aAtlasRect1;
     #endif
   #endif
@@ -254,12 +258,12 @@ const FRAG_PARS = /* glsl */ `
   #endif
   #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
     uniform sampler2D uSecMap;
+    varying vec2 vSecUv;
   #endif
   #ifdef S3M_ATLAS
     varying vec4 vAtlasRect;
     #ifdef S3M_ATLAS_SEC
       uniform vec2 uAtlasDim1;
-      varying vec2 vSecUv;
       varying vec4 vSecRect;
     #endif
 
@@ -567,7 +571,7 @@ const FRAG_BAKE = /* glsl */ `
     diffuseColor *= s3mAtlasUnit( vSecUv, vSecRect, uAtlasDim1, uSecMap );
   #elif defined(S3M_PLAIN_SEC)
     #ifdef USE_MAP
-      diffuseColor *= texture2D( uSecMap, vMapUv );
+      diffuseColor *= texture2D( uSecMap, vSecUv );
     #endif
   #endif
 `;

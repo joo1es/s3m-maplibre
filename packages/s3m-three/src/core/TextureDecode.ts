@@ -574,7 +574,8 @@ async function decodeTextureDataRaw(
   if (kind === 'etc2') {
     const bw = (tex.width + 3) >> 2;
     const bh = (tex.height + 3) >> 2;
-    const isRgba = tex.data.byteLength >= bw * bh * 16 && hasAlphaChannel(tex.pixelFormat);
+    const isRgba =
+      tex.data.byteLength >= bw * bh * 16 && (hasAlphaChannel(tex.pixelFormat) || tex.pixelFormat === 0);
     const rgba = isRgba
       ? decodeETC2RGBA(tex.data, tex.width, tex.height)
       : decodeETC2RGB(tex.data, tex.width, tex.height, false);

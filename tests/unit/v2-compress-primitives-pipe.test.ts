@@ -245,7 +245,7 @@ function buildV2CompressedS3MB(opts: {
   file.u32(zipped.byteLength);
   file.bytes(zipped);
   const out = file.toUint8Array();
-  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 
 /** 构造一份包含 instanceMode = 29（管线双矩阵实例化）的 S3MB v3.0 缓冲 */
@@ -392,7 +392,7 @@ function buildPipeInstance29S3MB(): ArrayBuffer {
   file.u32(raw.byteLength);
   file.bytes(raw);
   const out = file.toUint8Array();
-  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
 }
 
 /** 构造仅包含单骨架指定 primitiveType 的 ParsedTile */
