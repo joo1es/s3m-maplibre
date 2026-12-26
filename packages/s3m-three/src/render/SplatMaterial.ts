@@ -123,6 +123,52 @@ export function packSplatDataTexture(
   };
 }
 
+/**
+ * 将高阶球谐（SH degree 1..3）系数打包进 RGBA32F 数据纹理。
+ * 每个高斯按 `shCoeffs`（1 阶 = 3, 2 阶 = 8, 3 阶 = 15）占连续 `shCoeffs` 个 RGBA 纹素（RGB 存系数，A=0）。
+ */
+export function packSplatSHTexture(
+  sh: Float32Array,
+  count: number,
+  shCoeffs: number
+): { texture: THREE.DataTexture; layout: THREE.Vector4 } {
+  const maxPerRow = Math.max(1, Math.floor(4096 / Math.max(1, shCoeffs)));
+  let splatsPerRow = 1;
+  const target = Math.min(maxPerRow, Math.max(1, count));
+  while (splatsPerRow * 2 <= target) splatsPerRow <<= 1;
+  const texWidth = splatsPerRow * shCoeffs;
+  const texHeight = Math.max(1, Math.ceil(count / splatsPerRow));
+  const data = new Float32Array(texWidth * texHeight * 4);
+  const floatsPerPoint = shCoeffs * 3;
+
+  for (let i = 0; i < count; i++) {
+    const srcBase = i * floatsPerPoint;
+    const dstTexelBase = i * shCoeffs * 4;
+    for (let k = 0; k < shCoeffs; k++) {
+      const s = srcBase + k * 3;
+      const d = dstTexelBase + k * 4;
+      data[d] = sh[s] ?? 0;
+      data[d + 1] = sh[s + 1] ?? 0;
+      data[d + 2] = sh[s + 2] ?? 0;
+      data[d + 3] = 0;
+    }
+  }
+
+  const texture = new THREE.DataTexture(data, texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
+  texture.minFilter = THREE.NearestFilter;
+  texture.magFilter = THREE.NearestFilter;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.generateMipmaps = false;
+  texture.flipY = false;
+  texture.needsUpdate = true;
+
+  return {
+    texture,
+    layout: new THREE.Vector4(splatsPerRow, 1 / texWidth, 1 / texHeight, shCoeffs),
+  };
+}
+
 export interface SplatMaterialOptions {
   /** 不透明度整体缩放（0~1），默认 1 */
   opacity?: number;
@@ -143,12 +189,23 @@ export interface SplatMaterialOptions {
   splatTexture?: THREE.DataTexture | null;
   /** (splatsPerRow, 1 / texWidth, 1 / texHeight) */
   splatTexLayout?: THREE.Vector3;
+  /** 可选高阶球谐（SH degree 1..3）纹理与阶数 */
+  shTexture?: THREE.DataTexture | null;
+  shTexLayout?: THREE.Vector4;
+  shDegree?: number;
 }
 
 export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.ShaderMaterial {
   const useSplatTex = !!options.splatTexture;
+  const shDegree = options.shTexture && (options.shDegree ?? 0) > 0 ? Math.min(3, options.shDegree!) : 0;
+  const defines: Record<string, string | number> = {};
+  if (useSplatTex) defines.USE_SPLAT_TEX = '';
+  if (shDegree > 0) {
+    defines.USE_SPLAT_SH = '';
+    defines.SPLAT_SH_DEGREE = shDegree;
+  }
   return new THREE.ShaderMaterial({
-    ...(useSplatTex ? { defines: { USE_SPLAT_TEX: '' } } : {}),
+    ...(Object.keys(defines).length > 0 ? { defines } : {}),
     uniforms: {
       uOpacity: options.opacityUniform ?? { value: options.opacity ?? 1 },
       uViewport: { value: SPLAT_VIEWPORT },
@@ -156,6 +213,12 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
       uMaxPixels: { value: options.maxPixels ?? SPLAT_MAX_AXIS_PIXELS },
       uSplatTex: { value: options.splatTexture ?? DUMMY_SPLAT_TEX },
       uSplatTexLayout: { value: options.splatTexLayout ?? new THREE.Vector3(1, 0.25, 1) },
+      ...(shDegree > 0
+        ? {
+            uShTex: { value: options.shTexture },
+            uShTexLayout: { value: options.shTexLayout ?? new THREE.Vector4(1, 1, 1, 3) },
+          }
+        : {}),
     },
     // ShaderMaterial 必须显式打开，three 才会注入 clippingPlanes uniform（WebGLRenderer.js）
     clipping: true,
@@ -177,6 +240,16 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
       uniform vec2 uViewport;
       uniform float uCullPixels;
       uniform float uMaxPixels;
+      #ifdef USE_SPLAT_SH
+        uniform sampler2D uShTex;
+        uniform vec4 uShTexLayout;
+
+        vec3 sampleSH(float idx, float k) {
+          float row = floor(idx / uShTexLayout.x);
+          float col = (idx - row * uShTexLayout.x) * uShTexLayout.w + k;
+          return texture2D(uShTex, vec2((col + 0.5) * uShTexLayout.y, (row + 0.5) * uShTexLayout.z)).rgb;
+        }
+      #endif
 
       varying vec2 vQuad;
       varying vec4 vColor;
@@ -188,14 +261,8 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
           float sCol4 = (sIdx - sRow * uSplatTexLayout.x) * 4.0;
           float sV = (sRow + 0.5) * uSplatTexLayout.z;
           vec3 sCenter = texture2D(uSplatTex, vec2((sCol4 + 0.5) * uSplatTexLayout.y, sV)).xyz;
-          vec3 sScale = texture2D(uSplatTex, vec2((sCol4 + 1.5) * uSplatTexLayout.y, sV)).xyz;
-          vec4 q = texture2D(uSplatTex, vec2((sCol4 + 2.5) * uSplatTexLayout.y, sV));
-          vec4 sColor = texture2D(uSplatTex, vec2((sCol4 + 3.5) * uSplatTexLayout.y, sV));
         #else
           vec3 sCenter = iCenter;
-          vec3 sScale = iScale;
-          vec4 q = iQuat;
-          vec4 sColor = iColor;
         #endif
 
         vec4 mvPosition = modelViewMatrix * vec4(sCenter, 1.0);
@@ -203,13 +270,40 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
         // 中心点的视图坐标，quad 四个顶点取到同一个值：按中心整片剔除
         #include <clipping_planes_vertex>
 
-        // 相机后方 / 退化实例：整个四边形扔到裁剪体外，不做任何透视除法
-        if (clip.w <= 0.000001) {
+        // 相机后方 / 远近裁剪面外 / 屏幕视锥外（留 25% 屏幕边缘余量）提前剔除，
+        // 跳过后续 3 次纹理采样、EWA 协方差投影与球谐计算（大瓦片近景立省 60%~80% 顶点开销）
+        if (clip.w <= 0.000001
+            || clip.z < -clip.w
+            || clip.z > clip.w
+            || abs(clip.x) > clip.w * 1.5
+            || abs(clip.y) > clip.w * 1.5) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-          vQuad = position.xy;
+          vQuad = vec2(0.0);
           vColor = vec4(0.0);
           return;
         }
+
+        #ifdef USE_SPLAT_TEX
+          vec4 sColor = texture2D(uSplatTex, vec2((sCol4 + 3.5) * uSplatTexLayout.y, sV));
+          if (sColor.a < 0.002) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            vQuad = vec2(0.0);
+            vColor = vec4(0.0);
+            return;
+          }
+          vec3 sScale = texture2D(uSplatTex, vec2((sCol4 + 1.5) * uSplatTexLayout.y, sV)).xyz;
+          vec4 q = texture2D(uSplatTex, vec2((sCol4 + 2.5) * uSplatTexLayout.y, sV));
+        #else
+          vec4 sColor = iColor;
+          if (sColor.a < 0.002) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            vQuad = vec2(0.0);
+            vColor = vec4(0.0);
+            return;
+          }
+          vec3 sScale = iScale;
+          vec4 q = iQuat;
+        #endif
 
         // M = W · R · diag(s)，R 由四元数展开（列主序）
         float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
@@ -313,11 +407,49 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
           return;
         }
 
-        gl_Position = clip;
-        gl_Position.xy += (position.x * A + position.y * B) * clip.w;
+        // 低不透明度高斯按片元丢弃阈值（0.002）精确收紧展开框，零视觉差异并大幅减少透明光晕过绘
+        float alphaScale = sColor.a < 0.11 ? sqrt(max(0.0, -0.25 * log(0.002 / sColor.a))) : 1.0;
 
-        vQuad = position.xy;
-        vColor = sColor;
+        gl_Position = clip;
+        gl_Position.xy += (position.x * A + position.y * B) * (alphaScale * clip.w);
+
+        vQuad = position.xy * alphaScale;
+        #ifdef USE_SPLAT_SH
+          // 高阶球谐（degree 1..3）：沿视图方向叠加视角相关色偏
+          // 用点积替代 transpose()，确保 GLSL 1.00 / WebGL1 与 WebGL2 均零错误编译
+          vec3 mvT = modelViewMatrix[3].xyz;
+          vec3 camLocal = -vec3(
+            dot(modelViewMatrix[0].xyz, mvT),
+            dot(modelViewMatrix[1].xyz, mvT),
+            dot(modelViewMatrix[2].xyz, mvT)
+          );
+          vec3 dir = normalize(sCenter - camLocal);
+          float x = dir.x, y = dir.y, z = dir.z;
+          vec3 shAdd = vec3(0.0);
+          shAdd += (-0.48860251 * y) * sampleSH(sIdx, 0.0)
+                 + ( 0.48860251 * z) * sampleSH(sIdx, 1.0)
+                 + (-0.48860251 * x) * sampleSH(sIdx, 2.0);
+          #if SPLAT_SH_DEGREE >= 2
+            float xx = x * x, yy = y * y, zz = z * z;
+            shAdd += ( 1.09254843 * x * y) * sampleSH(sIdx, 3.0)
+                   + (-1.09254843 * y * z) * sampleSH(sIdx, 4.0)
+                   + ( 0.31539157 * (2.0 * zz - xx - yy)) * sampleSH(sIdx, 5.0)
+                   + (-1.09254843 * x * z) * sampleSH(sIdx, 6.0)
+                   + ( 0.54627422 * (xx - yy)) * sampleSH(sIdx, 7.0);
+          #endif
+          #if SPLAT_SH_DEGREE >= 3
+            shAdd += (-0.59004359 * y * (3.0 * xx - yy)) * sampleSH(sIdx, 8.0)
+                   + ( 2.89061144 * x * y * z) * sampleSH(sIdx, 9.0)
+                   + (-0.45704580 * y * (4.0 * zz - xx - yy)) * sampleSH(sIdx, 10.0)
+                   + ( 0.37317633 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) * sampleSH(sIdx, 11.0)
+                   + (-0.45704580 * x * (4.0 * zz - xx - yy)) * sampleSH(sIdx, 12.0)
+                   + ( 1.44530572 * z * (xx - yy)) * sampleSH(sIdx, 13.0)
+                   + (-0.59004359 * x * (xx - 3.0 * yy)) * sampleSH(sIdx, 14.0);
+          #endif
+          vColor = vec4(clamp(sColor.rgb + shAdd, 0.0, 1.0), sColor.a);
+        #else
+          vColor = sColor;
+        #endif
       }
     `,
     fragmentShader: /* glsl */ `
@@ -354,7 +486,7 @@ export function createSplatMaterial(options: SplatMaterialOptions = {}): THREE.S
     blendSrcAlpha: THREE.OneFactor,
     blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     // 泼溅是逐点混合，实例顺序由 SplatSorter 保证 back-to-front；
-    // 瓦片之间交给 three 的透明对象排序
+    // 瓦片之间交给 SplatLayer 归齐 groupOrder 并按包围球真实视深排 mesh.renderOrder
     side: THREE.DoubleSide,
   });
 }

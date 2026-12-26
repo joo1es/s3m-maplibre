@@ -15,14 +15,16 @@ import * as THREE from 'three';
 import { createTexture } from './TextureFactory.js';
 import type { TextureCreateOptions } from './TextureFactory.js';
 import { createSharedUniforms, createStyledMaterial } from './StyleMaterial.js';
-import { isTransparentMaterial, minVertexAlpha } from './materialAlpha.js';
+import { createAnimatedWaterMaterial } from './WaterMaterial.js';
+import { S3MAnimationPlayer } from './S3MAnimationPlayer.js';
+import { isTransparentMaterial, minVertexAlpha, resolveAlphaMode } from './materialAlpha.js';
 import { markSharedMaterial } from './viewer/materialHelpers.js';
 import type { StyledMaterial } from './StyleMaterial.js';
 import { assembleTileGeometry, LINE_PRIMITIVE, POINT_PRIMITIVE } from '../core/TileGeometry.js';
 import { bakeMercatorOffsets } from '../core/BakeMercator.js';
 import { mercatorFromLngLat } from './GeoAdapter.js';
 import type { TileGeometryData, PrimitiveData } from '../core/TileGeometry.js';
-import type { WaterEffect } from '../tileset/water.js';
+import { DEFAULT_WATER_EFFECT, type WaterEffect } from '../tileset/water.js';
 import type {
   GeoPackageEntry,
   ParsedTile,
@@ -129,15 +131,50 @@ const MAX_MATERIAL_RENDER_ORDER = 999;
 interface RawMaterialUnit {
   name?: string;
   id?: string;
+  textureName?: string;
   textureunitstate?: RawMaterialUnit;
+  textureUnitState?: RawMaterialUnit;
   texmodmatrix?: number[];
   matrix?: number[];
   addressmode?: { u?: number; v?: number; w?: number };
+  uAddressMode?: number;
+  vAddressMode?: number;
+}
+
+interface RawPbrMetallicRoughness {
+  baseColor?: { x?: number; y?: number; z?: number; w?: number } | number[];
+  baseColorFactor?: { r?: number; g?: number; b?: number; a?: number } | number[];
+  baseColorTexture?: { index?: number };
+  baseColorTextureIndex?: number;
+  metallicFactor?: number;
+  roughnessFactor?: number;
+  metallicRoughnessTexture?: { index?: number };
+  metallicRoughnessTextureIndex?: number;
+  normalTexture?: { index?: number; scale?: number };
+  normalTextureIndex?: number;
+  normalTextureScale?: number;
+  occlusionTexture?: { index?: number; strength?: number };
+  occlusionTextureIndex?: number;
+  occlusionTextureStrength?: number;
+  occlusionTextureCoordIndex?: number;
+  emissiveFactor?: { x?: number; y?: number; z?: number; r?: number; g?: number; b?: number } | number[];
+  emissiveTexture?: { index?: number };
+  emissiveTextureIndex?: number;
+}
+
+interface RawPbrSpecularGlossiness {
+  diffuseFactor?: { r?: number; g?: number; b?: number; a?: number } | number[];
+  specularFactor?: { r?: number; g?: number; b?: number } | number[];
+  glossinessFactor?: number;
+  diffuseTexture?: { index?: number };
+  specularGlossinessTexture?: { index?: number };
 }
 
 interface RawMaterialDef {
   name?: string;
   id?: string;
+  type?: string;
+  pass?: RawMaterialDef;
   diffuse?: { r?: number; g?: number; b?: number; a?: number };
   shininess?: number;
   alphaMode?: string;
@@ -146,6 +183,25 @@ interface RawMaterialDef {
   transparentsorting?: boolean;
   textureStates?: RawMaterialUnit[];
   textureunitstates?: RawMaterialUnit[];
+  // S3M 3.0 PBRPass 扁平字段（Specification/S3MB/Material.md）
+  baseColor?: { x?: number; y?: number; z?: number; w?: number } | number[];
+  baseColorFactor?: { r?: number; g?: number; b?: number; a?: number } | number[];
+  baseColorTextureIndex?: number;
+  metallicFactor?: number;
+  roughnessFactor?: number;
+  metallicRoughnessTextureIndex?: number;
+  normalTextureIndex?: number;
+  normalTexture?: { index?: number; scale?: number };
+  normalTextureScale?: number;
+  occlusionTextureIndex?: number;
+  occlusionTexture?: { index?: number; strength?: number };
+  occlusionTextureStrength?: number;
+  occlusionTextureCoordIndex?: number;
+  emissiveFactor?: { x?: number; y?: number; z?: number; r?: number; g?: number; b?: number } | number[];
+  emissiveTextureIndex?: number;
+  emissiveTexture?: { index?: number };
+  pbrMetallicRoughness?: RawPbrMetallicRoughness;
+  pbrSpecularGlossiness?: RawPbrSpecularGlossiness;
 }
 
 type RawMaterialEntry = RawMaterialDef & { material?: RawMaterialDef };
@@ -160,16 +216,52 @@ function resolveMaterialList(doc: unknown): RawMaterialEntry[] {
 }
 
 function unwrapMaterial(entry: RawMaterialEntry | undefined): RawMaterialDef | undefined {
-  return entry?.material ?? entry;
+  if (!entry) return undefined;
+  const inner = entry.material ?? entry;
+  // S3M 3.0 规范形态：{ name, type: 'PBR' | 'common', pass: { ... } }
+  if (inner.pass && typeof inner.pass === 'object') {
+    return {
+      ...inner.pass,
+      name: inner.name ?? inner.pass.name,
+      id: inner.id ?? inner.pass.id,
+      type: inner.type ?? inner.pass.type,
+    };
+  }
+  return inner;
 }
 
 function materialName(m: RawMaterialDef | RawMaterialUnit | undefined): string | undefined {
-  return m?.name ?? m?.id;
+  return m?.name ?? m?.id ?? (m as RawMaterialUnit | undefined)?.textureName;
 }
 
 function materialUnits(m: RawMaterialDef | undefined): RawMaterialUnit[] {
   const raw = m?.textureStates ?? m?.textureunitstates ?? [];
-  return raw.map((u) => u?.textureunitstate ?? u).filter((u): u is RawMaterialUnit => !!u);
+  return raw.map((u) => u?.textureunitstate ?? u?.textureUnitState ?? u).filter((u): u is RawMaterialUnit => !!u);
+}
+
+function readRgba(v: unknown, fallback: { r: number; g: number; b: number; a: number }): { r: number; g: number; b: number; a: number } {
+  if (Array.isArray(v) && v.length >= 3) {
+    return { r: Number(v[0]) ?? 1, g: Number(v[1]) ?? 1, b: Number(v[2]) ?? 1, a: v.length >= 4 ? (Number(v[3]) ?? 1) : 1 };
+  }
+  if (v && typeof v === 'object') {
+    const o = v as { r?: number; g?: number; b?: number; a?: number; x?: number; y?: number; z?: number; w?: number };
+    const r = o.r ?? o.x;
+    const g = o.g ?? o.y;
+    const b = o.b ?? o.z;
+    const a = o.a ?? o.w;
+    return {
+      r: typeof r === 'number' && Number.isFinite(r) ? r : fallback.r,
+      g: typeof g === 'number' && Number.isFinite(g) ? g : fallback.g,
+      b: typeof b === 'number' && Number.isFinite(b) ? b : fallback.b,
+      a: typeof a === 'number' && Number.isFinite(a) ? a : fallback.a,
+    };
+  }
+  return fallback;
+}
+
+function resolveAddressWrap(mode: number | undefined): THREE.Wrapping {
+  // 对齐官方 S3MContentParser.js：0 = REPEAT，其余（含 1/2/3）= CLAMP_TO_EDGE
+  return mode === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
 }
 
 /** 判断 4x4 矩阵是否为标准单位矩阵 */
@@ -283,6 +375,8 @@ export interface BuildTileOptions {
    * 不传 = 用内置常量色（旧行为）。有贴图的水面不受影响（贴图本身已经是「真实参数」）。
    */
   water?: WaterEffect | null;
+  /** 开启内置程序化动态波纹水面着色器（默认 false，守卫不变式 ①） */
+  waterAnimation?: boolean;
   /** 是否启用硬件归一化顶点属性压缩（默认 false，透传给 assembleTileGeometry） */
   compressAttributes?: boolean;
   /** 内部钩子：异步切片构建期间预占共享纹理引用，防 `breathe()` 间隙被预算淘汰误 dispose */
@@ -439,20 +533,56 @@ export async function buildTileObjects(
     hasAtlasRect = false,
     hasTexCoordZ = false,
     vertexAlphaMin = 1,
-    hasMercator = false
+    hasMercator = false,
+    hasSecUv = false
   ): StyledMaterial => {
     // 本材质独占的 clone 纹理（texmodmatrix / addressmode 用）。three 不会自动
     // 释放 material.map 指向的纹理，必须挂 dispose 监听器自己回收。
     const ownedClones: THREE.Texture[] = [];
     const m = code !== undefined ? materialByCode.get(code)?.def : undefined;
     const units = materialUnits(m);
-    const unit0 = units[0];
+    const texAt = (idx: number | undefined): THREE.Texture | null => {
+      if (typeof idx !== 'number' || idx < 0 || idx >= units.length) return null;
+      const u = units[idx];
+      if (!u) return null;
+      return textureByCode.get(texKeyOf(materialName(u) ?? u.id ?? '')) ?? null;
+    };
+
+    const pbrMR = m?.pbrMetallicRoughness;
+    const pbrSG = m?.pbrSpecularGlossiness;
+    const isPbrMaterial =
+      String(m?.type ?? '').toUpperCase() === 'PBR' ||
+      !!pbrMR ||
+      !!pbrSG ||
+      m?.metallicFactor !== undefined ||
+      m?.roughnessFactor !== undefined ||
+      m?.baseColor !== undefined ||
+      m?.baseColorFactor !== undefined ||
+      m?.normalTextureIndex !== undefined ||
+      m?.normalTexture !== undefined ||
+      m?.emissiveTextureIndex !== undefined ||
+      m?.emissiveTexture !== undefined ||
+      m?.occlusionTextureIndex !== undefined ||
+      m?.occlusionTexture !== undefined;
+
+    const explicitBaseIdx =
+      m?.baseColorTextureIndex ??
+      pbrMR?.baseColorTextureIndex ??
+      pbrMR?.baseColorTexture?.index ??
+      pbrSG?.diffuseTexture?.index;
+    // PBR 材质显式声明 baseColorTextureIndex: -1 表示纯色无底色贴图，绝不能回退绑 units[0]（那可能是法线/粗糙度贴图）
+    const unit0 =
+      explicitBaseIdx !== undefined
+        ? (explicitBaseIdx >= 0 ? units[explicitBaseIdx] : undefined)
+        : units[0];
     let map = unit0 ? (textureByCode.get(texKeyOf(materialName(unit0) ?? unit0.id ?? '')) ?? null) : null;
-    // S3MBLOCK 的烘焙图（unit1 / BakeTex）是光照烘焙，官方与 base 相乘；缺它建筑就是一片平白
-    const unit1 = units[1];
+    // S3MBLOCK 的烘焙图（unit1 / BakeTex）是光照烘焙，官方与 base 相乘；缺它建筑就是一片平白；
+    // 非 PBR 普通 S3MB 仅在几何体真实携带第二套 UV（uv1 / aSecUv）时才绑定 unit1 作为烘焙图，
+    // 绝不能拿第一套平铺 UV0（vMapUv）去采样烘焙图
+    const unit1 = !isPbrMaterial ? units[1] : undefined;
     const noBake = (globalThis as { __S3M_NO_BAKE?: boolean }).__S3M_NO_BAKE === true;
     const secMap =
-      hasAtlasRect && unit1 && !noBake
+      (hasAtlasRect || hasSecUv) && unit1 && !noBake
         ? (textureByCode.get(texKeyOf(materialName(unit1) ?? unit1.id ?? '')) ?? null)
         : null;
 
@@ -473,21 +603,30 @@ export async function buildTileObjects(
       );
     }
 
-    // 纹理寻址模式（addressmode）
-    if (map && unit0?.addressmode) {
-      const u = unit0.addressmode.u;
-      const v = unit0.addressmode.v;
-      if (u !== undefined || v !== undefined) {
-        if (map.matrixAutoUpdate) {
-          map = map.clone();
-          ownedClones.push(map);
-        }
-        if (u !== undefined) map.wrapS = u === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-        if (v !== undefined) map.wrapT = v === 0 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+    // 纹理寻址模式（addressmode / uAddressMode / vAddressMode）
+    const addrU = unit0?.addressmode?.u ?? unit0?.uAddressMode;
+    const addrV = unit0?.addressmode?.v ?? unit0?.vAddressMode;
+    if (map && (addrU !== undefined || addrV !== undefined)) {
+      if (map.matrixAutoUpdate) {
+        map = map.clone();
+        ownedClones.push(map);
       }
+      if (addrU !== undefined) map.wrapS = resolveAddressWrap(addrU);
+      if (addrV !== undefined) map.wrapT = resolveAddressWrap(addrV);
     }
 
-    const diffuse = m?.diffuse ?? { r: 1, g: 1, b: 1, a: 1 };
+    const defaultDiffuse = { r: 1, g: 1, b: 1, a: 1 };
+    const diffuse = isPbrMaterial
+      ? readRgba(
+          m?.baseColor ?? m?.baseColorFactor ?? pbrMR?.baseColor ?? pbrMR?.baseColorFactor ?? pbrSG?.diffuseFactor ?? m?.diffuse,
+          defaultDiffuse
+        )
+      : readRgba(m?.diffuse, defaultDiffuse);
+    // 实测 SuperMap PBR（如 3D-PowerPlant-2）在 alphaMode="opaque" 下常写出 baseColor.w = 0.996078 (254/255)，
+    // 按 glTF/S3M 规范 opaque 模式必须忽略 alpha 因子，否则整栋不透明模型被关掉 depthWrite 产生穿透错误
+    if (isPbrMaterial && resolveAlphaMode(m?.alphaMode) === 'opaque') {
+      diffuse.a = 1;
+    }
     // SuperMap 的内置水面：纹理单元 id 是 `103.water`，块里**根本没有像素**
     // （实测 Waters 的 s3mb 只有 1081 字节，textures = 0，材质 diffuse 还是纯白）。
     // 以前当白色漫反射渲染，整片湖就是一块白板。这里按内置水面材质上色。
@@ -495,6 +634,18 @@ export async function buildTileObjects(
     // 数据集级水面参数（config 的 `*.water` 附件，见 tileset/water.ts）优先于内置常量色：
     // 常量色是「不知道真实参数时的兜底」，有一份写了基色 / 亮度 / alpha 的配置就没理由不用。
     const water = isWater && !map ? (options.water ?? null) : null;
+    if (isWater && !map && options.waterAnimation === true) {
+      const animWater = createAnimatedWaterMaterial(
+        water ?? { ...DEFAULT_WATER_EFFECT, averageHeight: 0, samplers: [] },
+        uniforms
+      );
+      if (options.polygonOffset) {
+        animWater.polygonOffset = true;
+        animWater.polygonOffsetFactor = options.polygonOffset.factor;
+        animWater.polygonOffsetUnits = options.polygonOffset.units;
+      }
+      return animWater as unknown as StyledMaterial;
+    }
     const waterColor = water
       ? // 与 diffuse 同口径：S3M 的颜色就是工作色彩空间里的值，不走 sRGB 解码
         new THREE.Color(water.waterColour[0], water.waterColour[1], water.waterColour[2]).multiplyScalar(
@@ -515,9 +666,89 @@ export async function buildTileObjects(
       isWaterWithoutMap: isWater && !map && waterOpacity < 0.999,
     });
 
-    // S3M 的 shininess 是旧式 0~128 高光指数，粗略映射到粗糙度
-    const roughness =
+    // PBR 金属度 / 粗糙度 / 法线 / 自发光 / 遮挡参数（仅当材质携带对应字段时覆盖默认值）
+    let roughness =
       typeof m?.shininess === 'number' && m.shininess > 0 ? Math.max(0.15, 1 - m.shininess / 128) : 0.95;
+    let metalness = 0;
+    let metalnessMap: THREE.Texture | null = null;
+    let roughnessMap: THREE.Texture | null = null;
+    let normalMap: THREE.Texture | null = null;
+    let normalScale: THREE.Vector2 | undefined;
+    let aoMap: THREE.Texture | null = null;
+    let aoMapIntensity: number | undefined;
+    let emissive: THREE.Color | undefined;
+    let emissiveMap: THREE.Texture | null = null;
+
+    if (isPbrMaterial) {
+      const mf = m?.metallicFactor ?? pbrMR?.metallicFactor;
+      const rf = m?.roughnessFactor ?? pbrMR?.roughnessFactor;
+      if (typeof mf === 'number' && Number.isFinite(mf)) metalness = Math.max(0, Math.min(1, mf));
+      if (typeof rf === 'number' && Number.isFinite(rf)) roughness = Math.max(0.04, Math.min(1, rf));
+
+      // pbrSpecularGlossiness → 等效 Standard Metallic-Roughness 近似映射
+      if (pbrSG && mf === undefined && rf === undefined) {
+        const gloss = typeof pbrSG.glossinessFactor === 'number' && Number.isFinite(pbrSG.glossinessFactor)
+          ? Math.max(0, Math.min(1, pbrSG.glossinessFactor))
+          : 0.5;
+        roughness = Math.max(0.04, 1 - gloss);
+        if (pbrSG.specularFactor) {
+          const spec = readRgba(pbrSG.specularFactor, { r: 0.04, g: 0.04, b: 0.04, a: 1 });
+          const maxSpec = Math.max(spec.r, spec.g, spec.b);
+          metalness = maxSpec > 0.2 ? Math.min(1, (maxSpec - 0.04) / 0.96) : 0;
+        }
+      }
+
+      /** PBR 数据纹理（法线 / 金属粗糙度 / 遮挡）必须以线性空间采样，绝不能走 sRGB 解码 */
+      const asLinearDataTex = (src: THREE.Texture | null, channel?: number): THREE.Texture | null => {
+        if (!src) return null;
+        const c = src.clone();
+        c.colorSpace = THREE.NoColorSpace;
+        (c.userData as { s3mLinearData?: boolean }).s3mLinearData = true;
+        if (channel !== undefined) (c as THREE.Texture & { channel?: number }).channel = channel;
+        c.needsUpdate = true;
+        ownedClones.push(c);
+        return c;
+      };
+
+      const mrIdx = m?.metallicRoughnessTextureIndex ?? pbrMR?.metallicRoughnessTextureIndex ?? pbrMR?.metallicRoughnessTexture?.index;
+      const mrTex = asLinearDataTex(texAt(mrIdx));
+      if (mrTex) {
+        metalnessMap = mrTex;
+        roughnessMap = mrTex;
+      }
+
+      const nIdx = m?.normalTextureIndex ?? m?.normalTexture?.index ?? pbrMR?.normalTextureIndex ?? pbrMR?.normalTexture?.index;
+      normalMap = asLinearDataTex(texAt(nIdx));
+      const nScale = m?.normalTextureScale ?? m?.normalTexture?.scale ?? pbrMR?.normalTextureScale ?? pbrMR?.normalTexture?.scale;
+      if (normalMap && typeof nScale === 'number' && Number.isFinite(nScale)) {
+        normalScale = new THREE.Vector2(nScale, nScale);
+      }
+
+      const aoIdx = m?.occlusionTextureIndex ?? m?.occlusionTexture?.index ?? pbrMR?.occlusionTextureIndex ?? pbrMR?.occlusionTexture?.index;
+      const aoRawTex = texAt(aoIdx);
+      if (aoRawTex) {
+        // Three.js aoMap 默认采样 uv1（channel=1）；当 S3M 声明 occlusionTextureCoordIndex=0 或几何无 uv1 时必须切回 channel=0
+        const aoCoord = m?.occlusionTextureCoordIndex ?? pbrMR?.occlusionTextureCoordIndex;
+        const aoChannel = aoCoord === 1 && hasSecUv ? 1 : 0;
+        aoMap = asLinearDataTex(aoRawTex, aoChannel);
+      }
+      const aoStr = m?.occlusionTextureStrength ?? m?.occlusionTexture?.strength ?? pbrMR?.occlusionTextureStrength ?? pbrMR?.occlusionTexture?.strength;
+      if (aoMap && typeof aoStr === 'number' && Number.isFinite(aoStr)) {
+        aoMapIntensity = Math.max(0, Math.min(1, aoStr));
+      }
+
+      const emIdx = m?.emissiveTextureIndex ?? m?.emissiveTexture?.index ?? pbrMR?.emissiveTextureIndex ?? pbrMR?.emissiveTexture?.index;
+      emissiveMap = texAt(emIdx);
+      const emFactor = m?.emissiveFactor ?? pbrMR?.emissiveFactor;
+      if (emFactor) {
+        const ef = readRgba(emFactor, { r: 0, g: 0, b: 0, a: 1 });
+        if (ef.r > 0 || ef.g > 0 || ef.b > 0 || emissiveMap) {
+          emissive = new THREE.Color(ef.r, ef.g, ef.b);
+        }
+      } else if (emissiveMap) {
+        emissive = new THREE.Color(1, 1, 1);
+      }
+    }
 
     // 镂空图集（S3MBLOCK）：建筑照片是异形 alpha 抠图，轮廓顶点会采到 alpha=0 的像素，
     // 不丢弃的话就是成片的黑面。cutoff 取材质自带的 alphaCutoff（实测 0.01）。
@@ -535,6 +766,13 @@ export async function buildTileObjects(
       transparent,
       opacity: isWater && !map ? waterOpacity : (diffuse.a ?? 1),
       roughness: isWater && !map ? 0.12 : roughness,
+      metalness: isWater && !map ? 0 : metalness,
+      ...(metalnessMap ? { metalnessMap } : {}),
+      ...(roughnessMap ? { roughnessMap } : {}),
+      ...(normalMap ? { normalMap, ...(normalScale ? { normalScale } : {}) } : {}),
+      ...(aoMap ? { aoMap, ...(aoMapIntensity !== undefined ? { aoMapIntensity } : {}) } : {}),
+      ...(emissive ? { emissive } : {}),
+      ...(emissiveMap ? { emissiveMap } : {}),
       alphaTest,
       atlas: hasAtlasRect && !!map,
       texCoordZ: hasTexCoordZ && !!map,
@@ -657,6 +895,7 @@ export async function buildTileObjects(
     // 用 decompose 写回 position/quaternion/scale（matrix.copy + matrixAutoUpdate=false 会被 updateMatrixWorld 覆盖）
     if (matrix && !matrix.equals(IDENTITY)) matrix.decompose(obj.position, obj.quaternion, obj.scale);
     obj.userData.skeletonName = prim.skeletonName;
+    if (prim.patchIndex !== undefined) obj.userData.patchIndex = prim.patchIndex;
     if (countMesh) {
       obj.userData.geoRef = geoRef;
       obj.userData.primitiveType = prim.primitiveType;
@@ -712,7 +951,20 @@ export async function buildTileObjects(
       if (hasSplatAttributes(vp) && vp) {
         const splatMod = loadedSplatBuilder ?? (loadedSplatBuilder = await import('./SplatBuilder.js'));
         splatMod.syncSplatViewport(splatViewportW, splatViewportH);
-        const splat = splatMod.buildSplatMesh(prim, vp, options.uniforms?.uOpacity, POINT_SPLAT_RENDER_ORDER);
+        const gsExt = (tile.extensions as { GaussianSplatting?: { isSPZCompress?: boolean; version?: number; spzVersion?: number; shDegree?: number } } | undefined)?.GaussianSplatting;
+        const splat = splatMod.buildSplatMesh(
+          prim,
+          vp,
+          options.uniforms?.uOpacity,
+          POINT_SPLAT_RENDER_ORDER,
+          gsExt
+            ? {
+                isSPZCompress: gsExt.isSPZCompress,
+                spzVersion: gsExt.spzVersion ?? gsExt.version,
+                shDegree: gsExt.shDegree,
+              }
+            : undefined
+        );
         if (splat) {
           if (splat.sigma > 0) stats.splatSigma = Math.max(stats.splatSigma ?? 0, splat.sigma);
           stats.splatCount = (stats.splatCount ?? 0) + splat.count;
@@ -732,8 +984,19 @@ export async function buildTileObjects(
       !!prim.attributes.aAtlasRect,
       !!prim.attributes.aTexCoordZ,
       minVertexAlpha(prim.attributes.aColor),
-      !!prim.attributes.aMercatorOffset
+      !!prim.attributes.aMercatorOffset,
+      !!(prim.attributes.aSecUv || prim.attributes.uv1)
     );
+    // 非图集双纹理（S3M_PLAIN_SEC）：将几何的 uv1 复用为 aSecUv（零拷贝共享 BufferAttribute），
+    // 既避免与 three 内置 uv1 声明冲突，又保证烘焙图严格按第二套 UV 采样
+    if (
+      material.defines &&
+      'S3M_PLAIN_SEC' in (material.defines as Record<string, unknown>) &&
+      !geometry.getAttribute('aSecUv') &&
+      geometry.getAttribute('uv1')
+    ) {
+      geometry.setAttribute('aSecUv', geometry.getAttribute('uv1')!);
+    }
 
     let object: THREE.Mesh | THREE.InstancedMesh;
     const instanced =
@@ -782,6 +1045,8 @@ export async function buildTileObjects(
       if (instancedMesh.instanceColor) instancedMesh.instanceColor.needsUpdate = true;
       instancedMesh.frustumCulled = false;
       object = instancedMesh;
+    } else if (geometry.getAttribute('skinIndex') && geometry.getAttribute('skinWeight')) {
+      object = new THREE.SkinnedMesh(geometry, material);
     } else {
       object = new THREE.Mesh(geometry, material);
     }
@@ -841,6 +1106,13 @@ export async function buildTileObjects(
     if ((obj as THREE.Mesh).isMesh && !(obj as THREE.InstancedMesh).isInstancedMesh && !obj.userData?.isGaussianSplat) {
       (obj.userData as Record<string, unknown>).sphereTrusted = true;
     }
+  }
+
+  const animData = (tile.groupNode?.pageLods ?? []).find(
+    (p) => !!p.animations && (p.animations.animationContents?.length ?? 0) > 0
+  )?.animations;
+  if (animData) {
+    group.userData.animationPlayer = new S3MAnimationPlayer(animData, objects, group);
   }
 
   const usedTextureKeys = [...usedTextureKeySet];

@@ -32,6 +32,7 @@
  * `version === 3` 的判定对 3.01 瓦片不成立），实际解析不了这个服务，所以以实测为准。
  */
 import { type BinaryReader, pushVertexAttr, safeJson } from './BinaryReader.js';
+import { POINT_CLOUD_CLASS_COLORS as CLASS_COLORS } from './CustomAttributes.js';
 import type { IndexPackage, VertexPackage } from './types.js';
 import type { DracoMesh, DracoModule, DracoPointAttribute, DracoPointCloud } from '../vendor/draco_decoder.module.js';
 
@@ -41,12 +42,17 @@ import type { DracoMesh, DracoModule, DracoPointAttribute, DracoPointCloud } fro
 const ATTR_POSITION = 0;
 const ATTR_NORMAL = 1;
 const ATTR_COLOR = 2;
+const ATTR_TEX_COORD = 3;
 
 /** draco::DataType（DT_INVALID = 0 占位） */
+const DT_INT8 = 1;
 const DT_UINT8 = 2;
+const DT_INT16 = 3;
 const DT_UINT16 = 4;
+const DT_INT32 = 5;
 const DT_UINT32 = 6;
 const DT_FLOAT32 = 9;
+const DT_FLOAT64 = 10;
 
 /** draco::EncodedGeometryType */
 const GEOM_POINT_CLOUD = 0;
@@ -120,7 +126,7 @@ function readAttribute(
   decoder: InstanceType<DracoModule['Decoder']>,
   geometry: DracoPointCloud,
   attr: DracoPointAttribute
-): Float32Array | Uint8Array | Uint16Array | Uint32Array | null {
+): Float32Array | Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Uint32Array | null {
   const comps = Math.max(1, attr.num_components());
   const n = geometry.num_points() * comps;
   // `n` 是乘出来的：num_points 有 MAX_POINTS 兜底，但 comps 没有上限（畸形头可以是 1000）。
@@ -129,24 +135,62 @@ function readAttribute(
 
   let src: DracoScalarArray | null = null;
   try {
-    let out: Float32Array | Uint8Array | Uint16Array | Uint32Array;
+    let out: Float32Array | Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Uint32Array;
     let ok: boolean;
+
+    const dMod = draco as DracoModule & {
+      DracoInt8Array?: new () => DracoScalarArray;
+      DracoInt16Array?: new () => DracoScalarArray;
+    };
+    const dec = decoder as InstanceType<DracoModule['Decoder']> & {
+      GetAttributeInt8ForAllPoints?: (g: DracoPointCloud, a: DracoPointAttribute, s: never) => boolean;
+      GetAttributeInt16ForAllPoints?: (g: DracoPointCloud, a: DracoPointAttribute, s: never) => boolean;
+      GetAttributeInt32ForAllPoints?: (g: DracoPointCloud, a: DracoPointAttribute, s: never) => boolean;
+    };
 
     switch (attr.data_type()) {
       case DT_FLOAT32:
+      case DT_FLOAT64:
         src = new draco.DracoFloat32Array();
         ok = decoder.GetAttributeFloatForAllPoints(geometry, attr, src as never);
         out = new Float32Array(n);
+        break;
+      case DT_INT8:
+        if (dMod.DracoInt8Array && dec.GetAttributeInt8ForAllPoints) {
+          src = new dMod.DracoInt8Array();
+          ok = dec.GetAttributeInt8ForAllPoints(geometry, attr, src as never);
+          out = new Int8Array(n);
+        } else {
+          src = new draco.DracoInt32Array();
+          ok = dec.GetAttributeInt32ForAllPoints?.(geometry, attr, src as never) ?? false;
+          out = new Int8Array(n);
+        }
         break;
       case DT_UINT8:
         src = new draco.DracoUInt8Array();
         ok = decoder.GetAttributeUInt8ForAllPoints(geometry, attr, src as never);
         out = new Uint8Array(n);
         break;
+      case DT_INT16:
+        if (dMod.DracoInt16Array && dec.GetAttributeInt16ForAllPoints) {
+          src = new dMod.DracoInt16Array();
+          ok = dec.GetAttributeInt16ForAllPoints(geometry, attr, src as never);
+          out = new Int16Array(n);
+        } else {
+          src = new draco.DracoInt32Array();
+          ok = dec.GetAttributeInt32ForAllPoints?.(geometry, attr, src as never) ?? false;
+          out = new Int16Array(n);
+        }
+        break;
       case DT_UINT16:
         src = new draco.DracoUInt16Array();
         ok = decoder.GetAttributeUInt16ForAllPoints(geometry, attr, src as never);
         out = new Uint16Array(n);
+        break;
+      case DT_INT32:
+        src = new draco.DracoInt32Array();
+        ok = dec.GetAttributeInt32ForAllPoints?.(geometry, attr, src as never) ?? false;
+        out = new Int32Array(n);
         break;
       case DT_UINT32:
         src = new draco.DracoUInt32Array();
@@ -154,7 +198,6 @@ function readAttribute(
         out = new Uint32Array(n);
         break;
       default:
-        // int8/int16/int32/float64：真实点云里没见过，对应取值接口也存在，需要时按上补一行即可
         return null;
     }
 
@@ -185,7 +228,7 @@ function copyVec3(raw: Float32Array, numPoints: number, comps: number): Float32A
 
 /** @internal 仅供单测：颜色归一化（u8/u16/u32/f32 × RGB/RGBA） */
 export function decodeColorRgba8(
-  raw: Float32Array | Uint8Array | Uint16Array | Uint32Array,
+  raw: Float32Array | Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Uint32Array,
   numPoints: number,
   comps: number
 ): Uint8Array {
@@ -209,35 +252,7 @@ export function decodeColorRgba8(
 }
 
 /* ------------------------------------------------------------ 分类着色 */
-
-/**
- * LAS / ASPRS 标准分类色带（1~18，其余走兜底灰）。
- *
- * 点云分类服务（3D-PointCloudClassific 这类）本身不带顶点色，颜色全靠分类码。
- * 渲染层的点云路径只认 `color` 属性，所以这里直接把分类码烘成 RGBA8 顶点色，
- * 下游零改动。实测该服务的分类分布是 {5: 高植被, 14: 导线, 15: 输电塔, 18: 高噪声}。
- */
-const CLASS_COLORS: Array<[number, number, number]> = [
-  [190, 190, 190], // 0 未分类
-  [166, 166, 166], // 1 未分类（旧）
-  [139, 119, 101], // 2 地面
-  [35, 190, 35], // 3 低植被
-  [60, 179, 60], // 4 中植被
-  [30, 160, 30], // 5 高植被
-  [255, 170, 60], // 6 建筑
-  [255, 110, 190], // 7 低噪点
-  [190, 190, 190], // 8 关键点
-  [60, 120, 255], // 9 水面
-  [255, 235, 80], // 10 铁轨
-  [255, 200, 120], // 11 路面
-  [200, 120, 255], // 12 保留
-  [255, 120, 255], // 13 线缆
-  [255, 235, 60], // 14 导线
-  [255, 200, 40], // 15 输电塔
-  [120, 200, 255], // 16 桥面
-  [200, 160, 255], // 17 桥墩
-  [255, 60, 60], // 18 高噪声
-];
+// 分类色带统一维护在 CustomAttributes.ts（POINT_CLOUD_CLASS_COLORS），Draco 与 MeshOpt 共用。
 
 /* ------------------------------------------------------------ 骨架 */
 
@@ -262,7 +277,7 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
   const posUniqueId = r.i32();
   const normalUniqueId = r.i32();
   const colorUniqueId = r.i32();
-  r.i32(); // secondColorUniqueId
+  const secondColorUniqueId = r.i32();
 
   const texCoordCount = r.u32();
   if (texCoordCount > 16) {
@@ -271,7 +286,52 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
   const texCoordUniqueIds: number[] = [];
   for (let i = 0; i < texCoordCount; i++) texCoordUniqueIds.push(r.i32());
 
-  r.u32(); // vertexAttrCount，实测恒 0
+  const vertexAttrCount = r.u32();
+  if (vertexAttrCount > 16) {
+    throw new Error(`[s3m] Draco 扩展属性个数异常：vertexAttrCount=${vertexAttrCount}`);
+  }
+  const vertexAttrUniqueIds: number[] = [];
+  for (let i = 0; i < vertexAttrCount; i++) vertexAttrUniqueIds.push(r.i32());
+
+  // 兼容两种 Draco 容器头布局：
+  //   A) v3.01 点云/3DGS 实测布局：紧接 dracoSize + "DRACO" magic（无 materialCount）
+  //   B) 官方 ParseDraco.js 网格布局：先读 materialCount + passNames[] + align4，再读 dracoSize + "DRACO" magic
+  // 用 "DRACO" magic 精确判别，两条路零歧义。
+  const checkMagicAt = (off: number): boolean =>
+    off + 5 <= r.view.byteLength &&
+    r.view.getUint8(off) === 0x44 && // D
+    r.view.getUint8(off + 1) === 0x52 && // R
+    r.view.getUint8(off + 2) === 0x41 && // A
+    r.view.getUint8(off + 3) === 0x43 && // C
+    r.view.getUint8(off + 4) === 0x4f; // O
+
+  const passNames: string[] = [];
+  if (!checkMagicAt(r.offset + 4)) {
+    const saved = r.offset;
+    const matCount = r.u32();
+    if (matCount > 0 && matCount <= 16) {
+      let ok = true;
+      const names: string[] = [];
+      for (let i = 0; i < matCount; i++) {
+        if (r.remaining < 4) { ok = false; break; }
+        const sLen = r.view.getUint32(r.offset, true);
+        if (sLen > 1024 || sLen + 4 > r.remaining) { ok = false; break; }
+        names.push(r.string());
+      }
+      if (ok) {
+        r.align4();
+        if (checkMagicAt(r.offset + 4)) {
+          passNames.push(...names);
+        } else {
+          r.offset = saved;
+        }
+      } else {
+        r.offset = saved;
+      }
+    } else {
+      r.offset = saved;
+    }
+  }
 
   const dracoSize = r.u32();
   if (dracoSize < 16 || dracoSize > r.remaining) {
@@ -288,12 +348,13 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
   const descript = r.string();
   r.align4();
 
-  // 自定义属性 uid → 语义名：{"PointCloudClassCode":2,...} 的 value 是 texCoordUniqueIds 下标
+  // 自定义属性 uid → 语义名：{"PointCloudClassCode":2,...} 的 value 可能是
+  // texCoordUniqueIds 下标（点云/3DGS）或 vertexAttrUniqueIds 下标（网格）
   const customNames = new Map<number, string>();
   try {
     const map = JSON.parse(descript) as Record<string, number>;
     for (const [name, idx] of Object.entries(map)) {
-      const uid = texCoordUniqueIds[idx];
+      const uid = vertexAttrUniqueIds.length > 0 ? vertexAttrUniqueIds[idx] : texCoordUniqueIds[idx];
       if (uid !== undefined) customNames.set(uid, name);
     }
   } catch {
@@ -320,7 +381,20 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
       // 官方 S3ModelParser 对 Draco 分支的索引包解析阶段是空操作（see Issue #5）
       const mesh = new draco.Mesh();
       try {
-        return decodeDracoMesh(draco, decoder, mesh, data, vp, posUniqueId, normalUniqueId, colorUniqueId);
+        return decodeDracoMesh(
+          draco,
+          decoder,
+          mesh,
+          data,
+          vp,
+          posUniqueId,
+          normalUniqueId,
+          colorUniqueId,
+          secondColorUniqueId,
+          texCoordUniqueIds,
+          customNames,
+          passNames
+        );
       } finally {
         try { draco.destroy(mesh); } catch { /* ignore */ }
       }
@@ -381,9 +455,14 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
       const name = customNames.get(uid);
       if (name === 'PointCloudClassCode' && comps === 1) {
         const raw = readAttribute(draco, decoder, geometry, attr);
-        if (raw && !(raw instanceof Float32Array)) {
+        if (raw) {
+          // 实测部分 Draco 点云（如 3D-DianYunFenLei/LAS_3_4）将 PointCloudClassCode 存为 Float32Array，
+          // 必须兼容浮点与整型两种编码。
           classCode = new Uint8Array(numPoints);
-          for (let p = 0; p < numPoints; p++) classCode[p] = raw[p] ?? 0;
+          for (let p = 0; p < numPoints; p++) {
+            const v = raw[p] ?? 0;
+            classCode[p] = Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v))) : 0;
+          }
         }
       } else if (name === 'GS_Scale' || name === 'GS_Rotation') {
         const raw = readAttribute(draco, decoder, geometry, attr);
@@ -410,17 +489,36 @@ export async function parseDracoGeometry(r: BinaryReader, vp: VertexPackage): Pr
       throw new Error('[s3m] Draco 点云缺少 position 属性');
     }
 
-    // 数据自带顶点色优先；没有色但有分类码时，用分类色带烘一份 RGBA8
-    if (vp.attrLocation.color === undefined && classCode) {
-      const out = new Uint8Array(numPoints * 4);
-      for (let p = 0; p < numPoints; p++) {
-        const c = CLASS_COLORS[classCode[p]] ?? CLASS_COLORS[0];
-        out[p * 4] = c[0];
-        out[p * 4 + 1] = c[1];
-        out[p * 4 + 2] = c[2];
-        out[p * 4 + 3] = 255;
+    // 数据自带有效 RGB 顶点色优先；缺失或全黑占位色 (0,0,0,255) 且带分类码时，用分类色带烘一份 RGBA8
+    if (classCode) {
+      const existingColorIdx = vp.attrLocation.color;
+      const existingColor = existingColorIdx !== undefined ? vp.vertexAttributes[existingColorIdx] : undefined;
+      let isAllBlack = !existingColor?.data;
+      if (!isAllBlack && existingColor?.data) {
+        const d = existingColor.data;
+        isAllBlack = true;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i]! > 0 || d[i + 1]! > 0 || d[i + 2]! > 0) {
+            isAllBlack = false;
+            break;
+          }
+        }
       }
-      pushVertexAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
+      if (isAllBlack) {
+        const out = new Uint8Array(numPoints * 4);
+        for (let p = 0; p < numPoints; p++) {
+          const c = CLASS_COLORS[classCode[p]!] ?? CLASS_COLORS[0]!;
+          out[p * 4] = c[0];
+          out[p * 4 + 1] = c[1];
+          out[p * 4 + 2] = c[2];
+          out[p * 4 + 3] = 255;
+        }
+        if (existingColor) {
+          existingColor.data = out;
+        } else {
+          pushVertexAttr(vp, 'color', out, 4, 4, 0, undefined, 'u8');
+        }
+      }
     }
 
     vp.verticesCount = numPoints;
@@ -448,7 +546,8 @@ function makePack(
   primitiveType: number,
   indicesBytes: Uint8Array | null = null,
   indexCount = 0,
-  indexType = 0
+  indexType = 0,
+  passNames: string[] = []
 ): IndexPackage {
   return {
     indexCount,
@@ -456,7 +555,7 @@ function makePack(
     useIndex: primitiveType === TRIANGLE_PRIMITIVE ? 1 : 0,
     primitiveType,
     indices: indexCount > 0 ? indicesBytes : null,
-    passNames: [],
+    passNames,
   };
 }
 
@@ -473,6 +572,10 @@ function decodeDracoMesh(
   posUniqueId: number,
   normalUniqueId: number,
   colorUniqueId: number,
+  secondColorUniqueId: number,
+  texCoordUniqueIds: readonly number[],
+  customNames: ReadonlyMap<number, string>,
+  passNames: string[]
 ): IndexPackage[] {
   const status = decoder.DecodeArrayToMesh(data, data.length, mesh);
   if (!status.ok()) throw new Error(`[s3m] Draco mesh 解码失败：${status.error_msg()}`);
@@ -490,9 +593,10 @@ function decodeDracoMesh(
 
   if (numPoints === 0 || numFaces === 0) {
     vp.verticesCount = 0;
-    return [makePack(TRIANGLE_PRIMITIVE)];
+    return [makePack(TRIANGLE_PRIMITIVE, null, 0, 0, passNames)];
   }
 
+  let uvSlotFallback = 0;
   for (let i = 0; i < mesh.num_attributes(); i++) {
     const attr = decoder.GetAttribute(mesh, i);
     const uid = attr.unique_id();
@@ -513,6 +617,29 @@ function decodeDracoMesh(
     } else if (uid === colorUniqueId || attr.attribute_type() === ATTR_COLOR) {
       const raw = readAttribute(draco, decoder, mesh, attr);
       if (raw) pushVertexAttr(vp, 'color', decodeColorRgba8(raw, numPoints, comps), 4, 4, 0, undefined, 'u8');
+    } else if (secondColorUniqueId >= 0 && uid === secondColorUniqueId) {
+      const raw = readAttribute(draco, decoder, mesh, attr);
+      if (raw) pushVertexAttr(vp, 'secondColor', decodeColorRgba8(raw, numPoints, comps), 4, 4, 0, undefined, 'u8');
+    } else {
+      const texSlot = texCoordUniqueIds.indexOf(uid);
+      if (texSlot >= 0 || attr.attribute_type() === ATTR_TEX_COORD) {
+        const raw = readAttribute(draco, decoder, mesh, attr);
+        if (raw) {
+          const slot = texSlot >= 0 ? texSlot : uvSlotFallback++;
+          const sem = slot === 0 ? 'uv' : `uv${slot + 1}`;
+          const f32 = raw instanceof Float32Array ? raw : Float32Array.from(raw);
+          pushVertexAttr(vp, sem, new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength), comps, comps * 4, 0, undefined, 'f32');
+        }
+      } else {
+        const customName = customNames.get(uid);
+        if (customName) {
+          const raw = readAttribute(draco, decoder, mesh, attr);
+          if (raw) {
+            const f32 = raw instanceof Float32Array ? raw : Float32Array.from(raw);
+            pushVertexAttr(vp, customName, new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength), comps, comps * 4, 0, undefined, 'f32');
+          }
+        }
+      }
     }
   }
 
@@ -538,7 +665,7 @@ function decodeDracoMesh(
     draco.destroy(face);
   }
 
-  return [makePack(TRIANGLE_PRIMITIVE, new Uint8Array(indices.buffer), numFaces * 3, useU16 ? 0 : 1)];
+  return [makePack(TRIANGLE_PRIMITIVE, new Uint8Array(indices.buffer), numFaces * 3, useU16 ? 0 : 1, passNames)];
 }
 
 function clamp255(v: number): number {

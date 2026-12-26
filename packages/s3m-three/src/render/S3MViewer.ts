@@ -27,7 +27,7 @@ import { createDatasetUniforms } from './DatasetStyle.js';
 import type { TileNode, TileVisibilityTest } from '../tileset/S3MTileset.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
 import { setSplatViewport } from './GeometryBuilder.js';
-import { setMaxAnisotropy, setCompressedTexturesSupported, setTextureOffThreadDecode, setMaxTextureSize as setTextureSizeCap } from './TextureFactory.js';
+import { setMaxAnisotropy, setCompressedTexturesSupported, setAstcTexturesSupported, setTextureOffThreadDecode, setMaxTextureSize as setTextureSizeCap } from './TextureFactory.js';
 import { flushBandedUploads, hasPendingBandedUploads, pumpBandedUploads } from './AtlasUpload.js';
 import { IdleWaiter } from './viewer/IdleWaiter.js';
 import type {
@@ -793,6 +793,7 @@ export class S3MViewer {
     const s3tcSrgb = !!gl.getExtension('WEBGL_compressed_texture_s3tc_srgb');
     this._s3tcSupported = s3tc && s3tcSrgb;
     setCompressedTexturesSupported(this._s3tcSupported);
+    setAstcTexturesSupported(!!gl.getExtension('WEBGL_compressed_texture_astc'));
     // GPU 路径纹理是 FloatType + LinearFilter：缺 OES_texture_float_linear 时采样不完整，
     // 路径动画会整条消失 —— 探测到就退回最近邻（轨迹变折线，但画得出来）
     this.gpuPathManager.setLinearFilterSupported(!!gl.getExtension('OES_texture_float_linear'));
@@ -2968,7 +2969,27 @@ export class S3MViewer {
       }
     }
 
-    if (this.style.mode === STYLE.DYNAMIC) {
+    let hasTileAnimations = false;
+    let hasAnimatedWater = false;
+    for (const entry of this.datasets.values()) {
+      if (!entry.visible || !entry.tileset) continue;
+      for (const node of entry.tileset.nodes.values()) {
+        if (!node.group?.visible) continue;
+        const player = (node.group.userData as { animationPlayer?: { update(dt: number): boolean } })?.animationPlayer;
+        if (player && player.update(0.016)) hasTileAnimations = true;
+        if (!hasAnimatedWater) {
+          for (const child of node.group.children) {
+            const mat = (child as THREE.Mesh).material as THREE.Material | undefined;
+            if (mat?.userData?.isAnimatedWater) {
+              hasAnimatedWater = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (this.style.mode === STYLE.DYNAMIC || hasAnimatedWater) {
       this.uniforms.uTime.value += 0.016 * (this.style.speed ?? 1);
     }
 
@@ -2977,7 +2998,7 @@ export class S3MViewer {
     if (gpuPathActive && !this._customPathTime && this.uniforms.uPathTime) {
       this.uniforms.uPathTime.value += 0.016;
     }
-    if (tilesetChanged || animating || gpuPathActive) {
+    if (tilesetChanged || animating || gpuPathActive || hasTileAnimations) {
       this.picker?.invalidateCache();
     }
 
@@ -3045,6 +3066,8 @@ export class S3MViewer {
     // 动画结束那一帧必须精确回到 false，否则 MapLibre 会永远重绘（耗电、发热）。
     const needsNextFrame =
       animating ||
+      hasTileAnimations ||
+      hasAnimatedWater ||
       this.style.mode === STYLE.DYNAMIC ||
       gpuPathActive ||
       // 有动态覆盖物就必须继续驱动：它的 update 钩子还等着下一帧。

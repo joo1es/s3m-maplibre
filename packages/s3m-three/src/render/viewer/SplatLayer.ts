@@ -14,12 +14,13 @@ import {
   getSharedS3MWorkerPool,
   type S3MWorkerClient,
 } from '../../worker/S3MWorkerClient.js';
+import { DATASET_ORDER_STRIDE } from '../../tileset/TileVisibility.js';
 
 const IDENTITY_MAT4 = new THREE.Matrix4();
 const _localView = new THREE.Matrix4();
 
-/** 相机旋转触发重排的余弦阈值（约 3.1°）：微幅抖动与纯平移/缩放零开销跳过，角度明显变化才重排 */
-const ROTATE_COS_THRESHOLD = 0.9985;
+/** 相机旋转触发重排的余弦阈值（约 5.7°）：减少连续拖拽期间的大瓦片重复重排与 GPU 缓冲上传抖动 */
+const ROTATE_COS_THRESHOLD = 0.995;
 /** 新瓦片首次显露时允许在当前帧同步排好的总点数上限（2×16bit 基数排序约 2ms，保证首帧即无乱序闪烁） */
 const FIRST_REVEAL_SYNC_SPLATS = 150_000;
 /** 无 Worker 降级环境（如 file:// 直引 IIFE）下的单帧主线程排序时间预算（毫秒） */
@@ -87,6 +88,13 @@ export class SplatLayer {
   private readonly _disposed = new WeakSet<THREE.Object3D>();
   private readonly _meshIds = new WeakMap<THREE.Object3D, number>();
   private readonly _workerCached = new WeakMap<THREE.Object3D, S3MWorkerClient>();
+  /** 跨瓦片 back-to-front 绘制顺序复用缓冲，避免每帧分配 */
+  private readonly _tileOrderScratch: Array<{
+    mesh: THREE.Object3D;
+    groupOrder: number;
+    viewZ: number;
+    baseOrder: number;
+  }> = [];
   private _workerDisabled = false;
 
   constructor(requestRepaint?: () => void) {
@@ -145,6 +153,8 @@ export class SplatLayer {
     let firstRevealSplats = 0;
     let hasHidden = false;
     let deferred = false;
+    const tileOrder = this._tileOrderScratch;
+    tileOrder.length = 0;
     let fallbacks: Array<{
       mesh: THREE.Mesh;
       dot: number;
@@ -166,6 +176,26 @@ export class SplatLayer {
         _localView.multiplyMatrices(view, pc.matrixWorld);
         const e = _localView.elements;
         const r0 = e[2]!, r1 = e[6]!, r2 = e[10]!;
+
+        // 跨瓦片 back-to-front 绘制序：Three.js 透明队列先比较父组 groupOrder，再比较 mesh.renderOrder。
+        // 将同数据集内不同 LOD 深度的瓦片父组 renderOrder 归齐到数据集档位（1000 步长），
+        // 再按瓦片包围球中心世界视深（更负 = 更远）回写 mesh.renderOrder，彻底杜绝深层远景地面画到浅层前景红柱上。
+        let groupOrder = 0;
+        const parent = pc.parent as THREE.Group | null;
+        if (parent && parent.isGroup) {
+          const dsOrder = Math.floor(parent.renderOrder / DATASET_ORDER_STRIDE) * DATASET_ORDER_STRIDE;
+          if (parent.renderOrder !== dsOrder) parent.renderOrder = dsOrder;
+          groupOrder = dsOrder;
+        }
+        const ud = pc.userData as { _splatBaseOrder?: number };
+        const baseOrder = ud._splatBaseOrder ?? (ud._splatBaseOrder = pc.renderOrder);
+        const bs = (pc as THREE.Mesh).geometry?.boundingSphere;
+        const bsCenter = bs?.center;
+        const viewZ = bsCenter
+          ? r0 * bsCenter.x + r1 * bsCenter.y + r2 * bsCenter.z + e[14]!
+          : e[14]!;
+        tileOrder.push({ mesh: pc, groupOrder, viewZ, baseOrder });
+
         const len = Math.hypot(r0, r1, r2);
         if (len <= 1e-12) {
           sortSplatMesh(pc as unknown as THREE.Mesh, view);
@@ -268,6 +298,27 @@ export class SplatLayer {
       }
       if (deferred) this._requestRepaint?.();
     }
+
+    // 按「数据集档位 → 基础档位 → 视深由远到近（viewZ 升序）」回写 mesh.renderOrder，保证透明泼溅严格从后往前合成
+    if (tileOrder.length > 1) {
+      tileOrder.sort((a, b) => a.groupOrder - b.groupOrder || a.baseOrder - b.baseOrder || a.viewZ - b.viewZ);
+      let rank = 0;
+      let prevGroup = tileOrder[0]!.groupOrder;
+      let prevBase = tileOrder[0]!.baseOrder;
+      for (let i = 0; i < tileOrder.length; i++) {
+        const item = tileOrder[i]!;
+        if (item.groupOrder !== prevGroup || item.baseOrder !== prevBase) {
+          prevGroup = item.groupOrder;
+          prevBase = item.baseOrder;
+          rank = 0;
+        }
+        item.mesh.renderOrder = item.baseOrder + rank;
+        rank++;
+      }
+    } else if (tileOrder.length === 1) {
+      tileOrder[0]!.mesh.renderOrder = tileOrder[0]!.baseOrder;
+    }
+    tileOrder.length = 0;
 
     this._lastView.copy(view);
     this._sorted = !hasHidden && !deferred;

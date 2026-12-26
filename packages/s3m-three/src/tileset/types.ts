@@ -60,6 +60,8 @@ export type BuildTileFn = (
     tileCenter?: { x: number; y: number; z?: number };
     /** 数据集级水面特效参数（见 S3MTilesetOptions.waterEffect）；null/undefined = 用内置水面材质 */
     water?: WaterEffect | null;
+    /** 是否启用内置程序化动态波纹水面着色器（默认 false，守卫不变式 ①） */
+    waterAnimation?: boolean;
     /** 硬件归一化顶点属性压缩（默认 false，透传给 buildTileObjects） */
     compressAttributes?: boolean;
   }
@@ -305,6 +307,17 @@ export interface S3MTilesetOptions {
    * 不传 = 不发请求、渲染路径与旧版逐字一致（不变式 ①）。
    */
   waterEffect?: boolean;
+  /**
+   * 开启内置程序化动态波纹水面着色器（默认 `false`，需配合 `waterEffect: true` 使用）。
+   * 不传时水面保持纯色 PBR 材质，与旧版逐字一致（不变式 ①）。
+   */
+  waterAnimation?: boolean;
+  /**
+   * 自动将受支持的投影坐标系（CGCS2000 3°/6°带、UTM、Web Mercator 或通过
+   * `registerCrsConverter` 注册的 EPSG）反算为经纬度（默认 `false`，守卫不变式 ①）。
+   * 当同时传入 `anchorOverride` 时以 `anchorOverride` 优先。
+   */
+  autoProjectCrs?: boolean;
   /**
    * 鉴权适配函数（默认不传 = 行为与旧版一致）。每个请求（配置 scp / 瓦片 /
    * 子图集）发出前过一遍，可改写 URL（加 `?token=`）或附加请求头。见 `AuthenticateFn`。

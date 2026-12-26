@@ -226,3 +226,56 @@ describe('拉远回收：只退子瓦，根层保留', () => {
     expect(removed).toContain(grand.url);
   });
 });
+
+describe('大规模多根城市调度优化（中心优先 + 视锥外根回收 + 手势静默）', () => {
+  test('多根瓦片按画面中心与相机距离降序优先入队，绝不按 .scp 文件序从边缘开始下', () => {
+    const roots = [
+      { url: 'http://example.com/corner_sw.s3mb', center: { x: -20000, y: -15000, z: 0 }, radius: 1200, rangeValue: 20 },
+      { url: 'http://example.com/suburb.s3mb', center: { x: 8000, y: 6000, z: 0 }, radius: 1200, rangeValue: 20 },
+      { url: 'http://example.com/downtown.s3mb', center: { x: 100, y: 100, z: 0 }, radius: 1200, rangeValue: 20 },
+    ];
+    const { ts, enqueued } = makeTileset(roots);
+    ts.update([0, 0, 3000], Math.PI / 4, 800, () => true, {
+      screenCenterWeight: (c) => (Math.hypot(c.x, c.y) < 1000 ? 1.0 : 0.2),
+    });
+    expect(enqueued[0]).toBe('http://example.com/downtown.s3mb');
+    expect(enqueued[2]).toBe('http://example.com/corner_sw.s3mb');
+  });
+
+  test('镜头拉近后，已出视锥的排队根瓦片与在途根瓦片当帧回收回候选池，不饿死视野内子瓦细化', () => {
+    const ts = new S3MTileset({ configUrl: 'http://example.com/config.json', lazyRoots: true });
+    const visRoot = { url: 'http://example.com/downtown.s3mb', center: { x: 0, y: 0, z: 0 }, radius: 500, rangeValue: 20 };
+    const offQueued = { url: 'http://example.com/off_queued.s3mb', center: { x: -20000, y: 0, z: 0 }, radius: 500, rangeValue: 20 };
+    const offInFlight = { url: 'http://example.com/off_inflight.s3mb', center: { x: 20000, y: 0, z: 0 }, radius: 500, rangeValue: 20 };
+
+    for (const r of [visRoot, offQueued, offInFlight]) {
+      (ts as any)._rootUrlSet.add(r.url);
+      (ts as any)._rootVolumeMap.set(r.url, r);
+    }
+    // 模拟全景时已排队与在途的视锥外根瓦片
+    (ts as any)._queue.push(visRoot.url, offQueued.url);
+    (ts as any)._queueSet.add(visRoot.url);
+    (ts as any)._queueSet.add(offQueued.url);
+    const abortCtrl = new AbortController();
+    (ts as any)._tileAborts.set(offInFlight.url, abortCtrl);
+
+    // 拉近到市中心：仅 |x| < 2000 在视锥内
+    ts.update([0, 0, 1000], Math.PI / 4, 800, (center) => Math.abs(center.x) < 2000);
+
+    // 1. 视锥外排队根被移出队列并回收到 _rootCandidates（根守恒）
+    expect((ts as any)._queue).toEqual([visRoot.url]);
+    expect((ts as any)._queueSet.has(offQueued.url)).toBe(false);
+    expect((ts as any)._rootCandidates.some((c: { url: string }) => c.url === offQueued.url)).toBe(true);
+
+    // 2. 视锥外在途根被中止并回收到 _rootCandidates
+    expect(abortCtrl.signal.aborted).toBe(true);
+    expect((ts as any)._rootCandidates.some((c: { url: string }) => c.url === offInFlight.url)).toBe(true);
+  });
+
+  test('手势静默（pauseRefine: true）期间不向队列灌入新根瓦片', () => {
+    const { ts, enqueued } = makeTileset();
+    ts.update([0, 0, 500], Math.PI / 4, 800, () => true, { pauseRefine: true });
+    expect(enqueued.length).toBe(0);
+    expect((ts as any)._rootCandidates.length).toBe(3);
+  });
+});

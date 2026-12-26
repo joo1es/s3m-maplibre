@@ -474,7 +474,9 @@ export class TileBudget {
     // 被淘汰而兄弟子瓦仍驻留时，`_pumpRoots` 会因 activeRoots 拒绝重下根瓦片，导致
     // 再次移回视锥出现永久缺块。只有等所有子孙都卸载（refined === false）且根瓦片自身
     // 不可见时，才允许作为普通叶子淘汰并回收到候选池。
-    if (refined && this.host.rootUrls?.has(node.url)) return false;
+    // 同时，正在显示的根瓦片即使触达 hardCap（allowUncovered）也绝不能淘汰：`_enqueue`
+    // 对根瓦片放行，淘汰在显根只会经 `_recycleRoot` 回池并在下一帧立刻重下，造成无限闪烁死循环。
+    if (this.host.rootUrls?.has(node.url) && (refined || node.group.visible)) return false;
     if (!allowUncovered && refined) {
       // 阻止无限拍平：如果把当前中间父瓦的子瓦合并给其父节点会使父节点子列表膨胀超过 16 个，
       // 拒绝淘汰该中间父瓦，保持 LOD 四叉树层级完整（防止根瓦片攒出几百个扁平子瓦后任意一块缺失就整片退化）。

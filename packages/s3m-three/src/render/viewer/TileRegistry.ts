@@ -326,6 +326,10 @@ export class TileRegistry {
         (obj.userData.splatTexture as THREE.Texture).dispose?.();
         obj.userData.splatTexture = undefined;
       }
+      if (obj.userData.splatShTexture) {
+        (obj.userData.splatShTexture as THREE.Texture).dispose?.();
+        obj.userData.splatShTexture = undefined;
+      }
     }
     // 淡入还没结束就被淘汰：把通道收掉，否则会对着已释放的材质继续写
     if (obj.userData?.tileFadeKey) {
@@ -395,6 +399,10 @@ export class TileRegistry {
       } else {
         obj.material.dispose?.();
       }
+    }
+    // 释放骨骼蒙皮 GPU 骨骼纹理（Three.js SkinnedMesh 渲染期间会分配 skeleton.boneTexture）
+    if (obj.isSkinnedMesh && obj.skeleton) {
+      obj.skeleton.dispose?.();
     }
     // 释放几何体显存缓冲
     obj.geometry?.dispose?.();

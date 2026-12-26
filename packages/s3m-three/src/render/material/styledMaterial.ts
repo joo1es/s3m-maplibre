@@ -33,12 +33,14 @@ const VERT_PARS = /* glsl */ `
   attribute float aBatchId;
   // vec4：alpha 是「材质不透明、顶点半透明」这类数据的唯一透明度来源（官方 baseColorWithAlpha = vColor）
   attribute vec4 aColor;
+  #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
+    attribute vec2 aSecUv;
+    varying vec2 vSecUv;
+  #endif
   #ifdef S3M_ATLAS
     attribute vec4 aAtlasRect;
     #ifdef S3M_ATLAS_SEC
       attribute vec4 aAtlasRect1;
-      attribute vec2 aSecUv;
-      varying vec2 vSecUv;
       varying vec4 vSecRect;
     #endif
     varying vec4 vAtlasRect;
@@ -158,10 +160,12 @@ const VERT_WORLD = /* glsl */ `
     vTexMatrix.w = vTexMatrix.z > 0.0 ? log2( uAtlasDim.x * vTexMatrix.z ) : 0.0;
   #endif
 
+  #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
+    vSecUv = aSecUv;
+  #endif
   #ifdef S3M_ATLAS
     vAtlasRect = aAtlasRect;
     #ifdef S3M_ATLAS_SEC
-      vSecUv = aSecUv;
       vSecRect = aAtlasRect1;
     #endif
   #endif
@@ -252,12 +256,14 @@ const FRAG_PARS = /* glsl */ `
       return s3mResult;
     }
   #endif
+  #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
+    uniform sampler2D uSecMap;
+    varying vec2 vSecUv;
+  #endif
   #ifdef S3M_ATLAS
     varying vec4 vAtlasRect;
     #ifdef S3M_ATLAS_SEC
-      uniform sampler2D uSecMap;
       uniform vec2 uAtlasDim1;
-      varying vec2 vSecUv;
       varying vec4 vSecRect;
     #endif
 
@@ -563,6 +569,10 @@ const FRAG_BAKE = /* glsl */ `
     // 官方 getTextureColorForS3M = firstColor(base) * secColor(bake)，
     // 两套独立的 rect / 尺寸（实测 base 11 条、bake 1 条，条数并不相同）
     diffuseColor *= s3mAtlasUnit( vSecUv, vSecRect, uAtlasDim1, uSecMap );
+  #elif defined(S3M_PLAIN_SEC)
+    #ifdef USE_MAP
+      diffuseColor *= texture2D( uSecMap, vSecUv );
+    #endif
   #endif
 `;
 
@@ -618,6 +628,28 @@ const FRAG_NORMAL = /* glsl */ `
 const FRAG_SURFACE = /* glsl */ `
   if ( uMetalness >= 0.0 ) metalnessFactor = clamp( uMetalness, 0.0, 1.0 );
   if ( uRoughness >= 0.0 ) roughnessFactor = clamp( uRoughness, 0.04, 1.0 );
+`;
+
+/**
+ * 无环境贴图时的 PBR 金属程序化半球 IBL 兜底。
+ *
+ * S3M PBR 金属材质（如 3D-PowerPlant-2 储罐、3D-BianDianZhan3 拉丝铝，metallicFactor=1）
+ * 在默认无 envMap 时漫反射被 (1-metalness) 清零、又无 IBL 补能，会整片死黑；
+ * 仅在 #if defined(STANDARD) && !defined(USE_ENVMAP) 且 metalnessFactor > 0.01 时生效，
+ * 非金属模型零影响，用户调用 setEnvironment() 后自动退场。
+ */
+const FRAG_METAL_IBL = /* glsl */ `
+  #if defined( STANDARD ) && !defined( USE_ENVMAP )
+    if ( metalnessFactor > 0.01 ) {
+      vec3 s3mRefl = reflect( -geometryViewDir, geometryNormal );
+      float s3mSkyMix = clamp( s3mRefl.y * 0.5 + 0.5, 0.0, 1.0 );
+      vec3 s3mHemiEnv = mix( vec3( 0.42, 0.44, 0.48 ), vec3( 0.92, 0.96, 1.0 ), s3mSkyMix );
+      s3mHemiEnv = mix( s3mHemiEnv, vec3( 0.68 ), material.roughness * 0.65 );
+      float s3mNdotV = clamp( dot( geometryNormal, geometryViewDir ), 0.0, 1.0 );
+      vec3 s3mFresnel = material.specularColor + ( vec3( 1.0 ) - material.specularColor ) * pow( 1.0 - s3mNdotV, 5.0 ) * ( 1.0 - material.roughness * 0.7 );
+      reflectedLight.indirectSpecular += s3mHemiEnv * s3mFresnel * metalnessFactor;
+    }
+  #endif
 `;
 
 /** 根据材质宏开关构造主材质的声明式着色器补丁列表 */
@@ -689,6 +721,15 @@ export function buildStyledShaderPatches(opts: {
     optional: true,
   });
 
+  // 无 envMap 时给高金属度 PBR 补程序化半球间接反射（仅 STANDARD 且 !USE_ENVMAP 生效）
+  patches.push({
+    stage: 'fragment',
+    hook: '#include <lights_fragment_end>',
+    mode: 'after',
+    code: FRAG_METAL_IBL,
+    optional: true,
+  });
+
   return patches;
 }
 
@@ -716,11 +757,22 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   };
   const mat = (
     quality === 'lambert'
-      ? new THREE.MeshLambertMaterial(baseParams)
+      ? new THREE.MeshLambertMaterial({
+          ...baseParams,
+          ...(opts.emissive ? { emissive: opts.emissive } : {}),
+          ...(opts.emissiveMap ? { emissiveMap: opts.emissiveMap } : {}),
+          ...(opts.aoMap ? { aoMap: opts.aoMap, aoMapIntensity: opts.aoMapIntensity ?? 1 } : {}),
+        })
       : new THREE.MeshStandardMaterial({
           ...baseParams,
           roughness: opts.roughness ?? 0.95,
-          metalness: 0,
+          metalness: opts.metalness ?? 0,
+          ...(opts.metalnessMap ? { metalnessMap: opts.metalnessMap } : {}),
+          ...(opts.roughnessMap ? { roughnessMap: opts.roughnessMap } : {}),
+          ...(opts.normalMap ? { normalMap: opts.normalMap, normalScale: opts.normalScale ?? new THREE.Vector2(1, 1) } : {}),
+          ...(opts.aoMap ? { aoMap: opts.aoMap, aoMapIntensity: opts.aoMapIntensity ?? 1 } : {}),
+          ...(opts.emissive ? { emissive: opts.emissive } : {}),
+          ...(opts.emissiveMap ? { emissiveMap: opts.emissiveMap } : {}),
         })
   ) as StyledMaterial;
 
@@ -742,13 +794,14 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // uv 第三分量：同样要求几何真的带 aTexCoordZ，且没有贴图时没有意义。
   // atlas 优先——S3MBLOCK 图集的 aAtlasRect 已经表达了子区域，两者不会同时出现。
   const texCoordZ = !atlas && !!opts.texCoordZ && !!opts.map;
-  const secMap = atlas ? (opts.secMap ?? null) : null;
+  const secMap = opts.secMap ?? null;
   const direct = (opts.colorPipeline ?? getColorPipeline()) === 'direct';
   const bakeMercator = !!opts.bakeMercator;
   const defs: Record<string, string> = {};
   if (atlas) defs.S3M_ATLAS = '';
   if (texCoordZ) defs.S3M_TEXCOORD_Z = '';
-  if (secMap) defs.S3M_ATLAS_SEC = '';
+  if (secMap && atlas) defs.S3M_ATLAS_SEC = '';
+  if (secMap && !atlas) defs.S3M_PLAIN_SEC = '';
   if (direct) defs.S3M_DIRECT_COLOR = '';
   if (bakeMercator) defs.S3M_BAKED_MERCATOR = '';
   if (Object.keys(defs).length > 0) mat.defines = { ...(mat.defines as Record<string, string>), ...defs };
@@ -785,7 +838,7 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // 不同材质共用同一段注入代码，必须让 three 认为它们的 program 可复用；
   // 但图集 / 烘焙两套宏会改注入结果，必须进 cacheKey，否则会复用错 program。
   mat.customProgramCacheKey = () =>
-    `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? '-bake' : ''}${direct ? '-direct' : ''}`;
+    `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? (atlas ? '-bake' : '-sec') : ''}${direct ? '-direct' : ''}`;
 
   Object.assign(mat.userData, {
     uSelBatch,

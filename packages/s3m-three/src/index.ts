@@ -18,9 +18,26 @@ export {
   VertexTagV3,
   setDracoDecoderLoader,
   setCrunchDecoderLoader,
+  setZstdDecompressor,
 } from './core/S3MBParser.js';
 export { parseS3M1, isS3M1Buffer } from './core/S3M1Parser.js';
-export type { ParseOptions, InflateFn } from './core/S3MBParser.js';
+export { parseSPZ, isSPZBuffer } from './core/SPZParser.js';
+export { decompressLZ4Frame } from './core/Decompress.js';
+export { decodeETC1, decodeETC2RGB, decodeETC2RGBA } from './core/ETCTextureDecode.js';
+export { decodePVRTC4bpp, decodePVRTC2bpp } from './core/PVRTCTextureDecode.js';
+export { parseKTX2Container, decodeKTX2, setKTX2TranscoderLoader, isKTX2Bytes } from './core/KTX2Decode.js';
+export type { KTX2Container, KTX2LevelEntry, KTX2DecodedResult, KTX2TranscoderFn } from './core/KTX2Decode.js';
+export { setASTCDecoder } from './core/TextureDecode.js';
+export type { ASTCDecoderFn } from './core/TextureDecode.js';
+export { evaluateSHColor, shCoeffCountForDegree } from './core/GaussianSplat.js';
+export { triangulatePrimitive } from './core/TileGeometry.js';
+export {
+  projectToLonLat,
+  isSupportedProjectedEpsg,
+  registerCrsConverter,
+} from './core/CrsProjection.js';
+export type { CrsConverterFn } from './core/CrsProjection.js';
+export type { ParseOptions, InflateFn, DecompressFn } from './core/S3MBParser.js';
 export { BinaryReader } from './core/BinaryReader.js';
 export { planDegradations } from './core/degradations.js';
 export type { DegradationKind, UnsupportedPolicy, DegradationPlan } from './core/degradations.js';
@@ -88,7 +105,9 @@ export {
 } from './tileset/S3MTileset.js';
 export { parseWaterEffect, DEFAULT_WATER_EFFECT } from './tileset/water.js';
 export type { WaterEffect } from './tileset/water.js';
-export { readWaterAttachFile } from './tileset/config.js';
+export { readWaterAttachFile, reprojectConfigToGeographic } from './tileset/config.js';
+export { createAnimatedWaterMaterial } from './render/WaterMaterial.js';
+export { S3MAnimationPlayer } from './render/S3MAnimationPlayer.js';
 export type {
   TileNode,
   BuildTileFn,
@@ -183,7 +202,7 @@ export { normalizeDepthMode } from './render/S3MViewer.js';
 export { LIGHT_PRESETS, DEFAULT_LIGHT_PRESET, SUPERMAP_LIGHT_PRESET, resolveLightingPreset } from './render/lightingPreset.js';
 export type { LightingPreset, PresetLightIntensities } from './render/lightingPreset.js';
 
-export { buildTileObjects } from './render/GeometryBuilder.js';
+export { buildTileObjects, setSplatViewport } from './render/GeometryBuilder.js';
 export type { BuildTileOptions, BuildTileResult, TileBuildStats } from './render/GeometryBuilder.js';
 
 export { createTexture, PixelFormat, setMaxAnisotropy, setMaxTextureSize, setSrgbTextureDecode } from './render/TextureFactory.js';

@@ -117,7 +117,8 @@ export class TileSource {
     url: string,
     signal?: AbortSignal,
     cacheTier: TileCacheTier = 0,
-    authContext?: AuthRequestContext
+    authContext?: AuthRequestContext,
+    hooks?: { onActivity?: () => void; onBytesReady?: () => void }
   ): Promise<LoadedTileSource> {
     // URL 里的 `#N` 表示「同一个 .s3mblock 文件里的第 N 个 LOD 组」。
     // 一个块文件打包的是一整棵 LOD 子树（6_01 → 6_0100 → 6_010000 → …），
@@ -132,6 +133,7 @@ export class TileSource {
       // 刷新 LRU 热度，避免热点块文件因 FIFO 被最早逐出
       this.host.groupCache.delete(baseUrl);
       this.host.groupCache.set(baseUrl, cachedSet);
+      hooks?.onBytesReady?.();
       return {
         tile: cachedSet.tiles[groupIndex] ?? cachedSet.tiles[0]!,
         groupNames: cachedSet.names,
@@ -150,6 +152,7 @@ export class TileSource {
         undefined,
         authContext
       );
+      hooks?.onActivity?.();
       if (!res.ok) {
         const message = `HTTP ${res.status} 加载瓦片失败: ${baseUrl}`;
         // 404 / 410 = 服务器明确说「没有这块」，退避重试不会把它变成 200。
@@ -163,6 +166,47 @@ export class TileSource {
       const ctype = (res.headers.get('content-type') || '').toLowerCase();
       if (ctype.includes('text/html')) {
         throw new Error(`瓦片请求返回了 HTML 页面（通常为 404/500 服务端拦截）: ${baseUrl}`);
+      }
+      // 活跃流式保活：大瓦片（如寿宁阁 40MB 3DGS / 城市白膜）在慢速网络下持续传输可达 20~30s，
+      // 每收到分块即重置静默超时定时器，只中止真正半开卡死的连接，不误杀健康大文件下载。
+      if (hooks?.onActivity && res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        const onAbort = (): void => {
+          void reader.cancel().catch(() => {});
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        try {
+          while (true) {
+            if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              hooks.onActivity();
+              chunks.push(value);
+              total += value.byteLength;
+            }
+          }
+        } finally {
+          signal?.removeEventListener('abort', onAbort);
+        }
+        if (
+          chunks.length === 1 &&
+          chunks[0]!.buffer instanceof ArrayBuffer &&
+          chunks[0]!.byteOffset === 0 &&
+          chunks[0]!.byteLength === chunks[0]!.buffer.byteLength
+        ) {
+          return chunks[0]!.buffer;
+        }
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          const c = chunks[i]!;
+          merged.set(c, off);
+          off += c.byteLength;
+        }
+        return merged.buffer as ArrayBuffer;
       }
       return res.arrayBuffer();
     };
@@ -184,6 +228,9 @@ export class TileSource {
       // 只有本次新取回的独占缓冲才允许零拷贝 transfer；tileCache.get() 命中的外部缓冲绝不 detach
       this._freshBuffers.add(buffer);
     }
+
+    // 网络字节已完整落地，立即通知宿主清掉网络静默超时定时器（后续 Worker 解压/组装属本地 CPU 工作）
+    hooks?.onBytesReady?.();
 
     const reloadForFallback = async (): Promise<ArrayBuffer> => {
       if (tileCache) {

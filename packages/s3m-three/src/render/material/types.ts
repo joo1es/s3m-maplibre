@@ -357,6 +357,16 @@ export interface StyledMaterialOptions {
   transparent?: boolean;
   opacity?: number;
   roughness?: number;
+  /** S3M 3.0 PBR 金属度（默认 0，保持旧行为不变） */
+  metalness?: number;
+  metalnessMap?: THREE.Texture | null;
+  roughnessMap?: THREE.Texture | null;
+  normalMap?: THREE.Texture | null;
+  normalScale?: THREE.Vector2;
+  aoMap?: THREE.Texture | null;
+  aoMapIntensity?: number;
+  emissive?: THREE.Color;
+  emissiveMap?: THREE.Texture | null;
   /**
    * @deprecated 旧版用 three 的 `flatShading` define 表达，切换必重编译；现在
    * shading 走共享 uniform `uFlatShading`（见 `createSharedUniforms`），运行期

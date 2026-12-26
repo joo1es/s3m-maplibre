@@ -331,10 +331,35 @@ export async function parseMeshOptGeometry(
       const data = r.bytes(compressedSize);
       r.align4();
 
-      // 切线流我们不用（渲染里没有法线贴图通道），解不出来也不该拖垮整个瓦片：
-      // 真实服务里带 PBR 的数据（如 SubwayStationCombined）都带这条流，之前直接抛错导致整套数据不可见
+      // 切线流：尝试解码（通常为 4 字节八面体/量化或 16 字节 f32），解码失败安全跳过不拖垮瓦片
       if (semantic === MeshOptSemantic.TANGENT) {
-        info.streams.push({ semantic: 'tangent', bytes: compressedSize, stride: 0 });
+        let decodedTan: Uint8Array | null = null;
+        for (const tryStride of [4, 8, 16]) {
+          try {
+            decodedTan = decode(decoder, vertexCount, tryStride, data);
+            break;
+          } catch {
+            // 尝试下一个 stride
+          }
+        }
+        if (decodedTan && decodedTan.byteLength === vertexCount * 16) {
+          const tanF32 = new Float32Array(decodedTan.buffer, decodedTan.byteOffset, vertexCount * 4);
+          pushSink(sinks, 'tangent', 'f32', 4, tanF32, baseVertex);
+        } else if (decodedTan && decodedTan.byteLength === vertexCount * 4) {
+          // 4B 量化切线（int16×2 八面体方向，w=+1）
+          const i16 = new Int16Array(decodedTan.buffer, decodedTan.byteOffset, vertexCount * 2);
+          const tan = new Float32Array(vertexCount * 4);
+          const tmp = new Float32Array(3);
+          for (let i = 0; i < vertexCount; i++) {
+            octDecode(i16[i * 2]! / 32767, i16[i * 2 + 1]! / 32767, tmp, 0);
+            tan[i * 4] = tmp[0]!;
+            tan[i * 4 + 1] = tmp[1]!;
+            tan[i * 4 + 2] = tmp[2]!;
+            tan[i * 4 + 3] = 1;
+          }
+          pushSink(sinks, 'tangent', 'f32', 4, tan, baseVertex);
+        }
+        info.streams.push({ semantic: 'tangent', bytes: compressedSize, stride: decodedTan ? decodedTan.byteLength / Math.max(1, vertexCount) : 0 });
         continue;
       }
 

@@ -10,13 +10,17 @@ import type { VertexPackage } from '../core/types.js';
 import {
   decodeScale,
   decodeRotation,
+  decodeRotationSmallestThree,
+  lastRotationResidual,
   decodeScaleF32,
   decodeRotationF32,
+  shCoeffCountForDegree,
 } from '../core/GaussianSplat.js';
 import {
   createSplatMaterial,
   createQuadGeometry,
   packSplatDataTexture,
+  packSplatSHTexture,
   splatRaycast,
   SPLAT_VIEWPORT,
 } from './SplatMaterial.js';
@@ -42,6 +46,12 @@ function medianLongAxis(scales: Float32Array, count: number): number {
   return xs[xs.length >> 1]!;
 }
 
+export interface SplatBuildHint {
+  isSPZCompress?: boolean;
+  spzVersion?: number;
+  shDegree?: number;
+}
+
 /**
  * 点云包 → 实例化四边形（每个高斯一片）。
  *
@@ -51,7 +61,8 @@ export function buildSplatMesh(
   prim: PrimitiveData,
   vp: VertexPackage,
   opacityUniform: THREE.IUniform<number> | undefined,
-  renderOrder: number
+  renderOrder: number,
+  hint?: SplatBuildHint
 ): { mesh: THREE.Mesh; sigma: number; count: number } | null {
   const scaleAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsScale');
   const rotAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsRotation');
@@ -68,9 +79,18 @@ export function buildSplatMesh(
   const scales = f32
     ? decodeScaleF32(scaleAttr.data, scaleAttr.stride, scaleAttr.offsetInBytes, count)
     : decodeScale(scaleAttr.data, scaleAttr.stride, scaleAttr.offsetInBytes, count);
-  const quats = f32
-    ? decodeRotationF32(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count)
-    : decodeRotation(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count);
+  let quats: Float32Array;
+  if (f32) {
+    quats = decodeRotationF32(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count);
+  } else if (hint?.isSPZCompress && (hint.spzVersion === 1.1 || (hint.spzVersion ?? 0) >= 3)) {
+    quats = decodeRotationSmallestThree(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count);
+  } else {
+    quats = decodeRotation(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count);
+    // 残差自检兜底：若按 3-u8 解出的 |q|² 严重偏离 1，说明流是 smallest-three 10-10-10-2 打包
+    if (lastRotationResidual() > 0.08 && rotAttr.stride >= 4) {
+      quats = decodeRotationSmallestThree(rotAttr.data, rotAttr.stride, rotAttr.offsetInBytes, count);
+    }
+  }
 
   const sigma = medianLongAxis(scales, count);
 
@@ -119,6 +139,20 @@ export function buildSplatMesh(
   geo.setAttribute('iOrder', orderAttr);
   const packed = packSplatDataTexture(centerF32, scaleF32, quatF32, rgba, count);
 
+  // 高阶球谐（SH degree 1..3）：从 gsSh 属性打包成可选 SH 数据纹理
+  const shAttr = vp.vertexAttributes.find((a) => a.semantic === 'gsSh' || a.semantic === 'GS_SH');
+  let shPacked: { texture: THREE.DataTexture; layout: THREE.Vector4; degree: number } | null = null;
+  if (shAttr && shAttr.dtype === 'f32' && shAttr.components >= 9) {
+    const inferredDeg = shAttr.components >= 45 ? 3 : shAttr.components >= 24 ? 2 : 1;
+    const deg = Math.min(inferredDeg, hint?.shDegree && hint.shDegree > 0 ? hint.shDegree : inferredDeg);
+    const shCoeffs = shCoeffCountForDegree(deg);
+    if (shCoeffs > 0) {
+      const shF32 = new Float32Array(shAttr.data.buffer, shAttr.data.byteOffset, Math.min(count * shAttr.components, shAttr.data.byteLength >> 2));
+      const pSh = packSplatSHTexture(shF32, count, shCoeffs);
+      shPacked = { ...pSh, degree: deg };
+    }
+  }
+
   const pos = posAttr.array;
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -154,6 +188,7 @@ export function buildSplatMesh(
     opacityUniform,
     splatTexture: packed.texture,
     splatTexLayout: packed.layout,
+    ...(shPacked ? { shTexture: shPacked.texture, shTexLayout: shPacked.layout, shDegree: shPacked.degree } : {}),
   });
   // geo 已是 InstancedBufferGeometry（instanceCount = count），着色器完全不读 instanceMatrix；
   // 用 THREE.Mesh 而非 THREE.InstancedMesh 可避免每点白分配 64 B 的 instanceMatrix 死显存（50 万点省 32 MB）。
@@ -164,6 +199,7 @@ export function buildSplatMesh(
   mesh.userData.isPointCloud = true;
   mesh.userData.isGaussianSplat = true;
   mesh.userData.splatTexture = packed.texture;
+  if (shPacked) mesh.userData.splatShTexture = shPacked.texture;
 
   return { mesh, sigma, count };
 }

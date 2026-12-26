@@ -25,27 +25,61 @@
  * TextureFactory 保留同名 re-export，对外 API 不变。
  */
 export const PixelFormat = {
+  LUMINANCE_8: 1,
+  LUMINANCE_16: 2,
+  ALPHA: 3,
+  ALPHA_4_LUMINANCE_4: 4,
+  LUMINANCE_ALPHA: 5,
+  RGB_565: 6,
+  BGR565: 7,
   RGB: 10,
   BGR: 11,
   ARGB: 12,
   ABGR: 13,
   BGRA: 14,
-  RGBA: 28,
   WEBP: 25,
+  RGBA: 28,
   DXT1: 17,
+  DXT2: 18,
   DXT3: 19,
   DXT4: 20,
   DXT5: 21,
   CRN_DXT5: 26,
   STANDARD_CRN: 27,
+  KTX2: 31,
+  /** S3M 3.01 行标 GL 像素格式 */
+  PF_RGB8: 32849,
+  PF_RGBA8: 32856,
+  PF_RGB32F: 34837,
+  PF_RGBA32F: 34836,
 } as const;
 
-/** S3M 3.01（行标）compressType 取值 */export const TextureCompress = {
+/** S3M 3.01（行标）compressType 取值 */
+export const TextureCompress = {
   NONE: 0,
+  /** 旧版 S3M ETC1 压缩类型标记 */
+  ETC1_LEGACY: 22,
   DXT1_RGB: 33776,
   DXT1_RGBA: 33777,
   DXT3: 33778,
   DXT5: 33779,
+  PVR: 35843,
+  ETC1: 36196,
+  ETC2: 37496,
+  ASTC_4x4: 37808,
+  ASTC_5x4: 37809,
+  ASTC_5x5: 37810,
+  ASTC_6x5: 37811,
+  ASTC_6x6: 37812,
+  ASTC_8x5: 37813,
+  ASTC_8x6: 37814,
+  ASTC_8x8: 37815,
+  ASTC_10x5: 37816,
+  ASTC_10x6: 37817,
+  ASTC_10x8: 37818,
+  ASTC_10x10: 37819,
+  ASTC_12x10: 37820,
+  ASTC_12x12: 37821,
   WEBP: 38000,
   CRN: 38001,
   KTX2: 38002,
@@ -53,8 +87,21 @@ export const PixelFormat = {
   CRN_DXT5: 50000,
 } as const;
 
-/** 判定结果：`dxt*` 走块解码，`crn` 先转码成 DXT，`raw` 走逐像素拷贝 */
-export type TextureKind = 'dxt1' | 'dxt3' | 'dxt4' | 'dxt5' | 'crn' | 'webp' | 'ktx2' | 'raw' | 'unknown';
+/** 判定结果：`dxt*` 走块解码，`crn` 先转码成 DXT，`etc1/etc2/pvrtc/astc/ktx2` 走各自解码或直传，`raw` 走逐像素拷贝 */
+export type TextureKind =
+  | 'dxt1'
+  | 'dxt3'
+  | 'dxt4'
+  | 'dxt5'
+  | 'crn'
+  | 'webp'
+  | 'ktx2'
+  | 'etc1'
+  | 'etc2'
+  | 'pvrtc'
+  | 'astc'
+  | 'raw'
+  | 'unknown';
 
 /** GL 压缩枚举与 TC_* 之外的 CRN 标记（v3.00 借用 PixelFormat 的 26 / 27） */
 const CRN_COMPRESS = new Set([26, 27]);
@@ -72,12 +119,25 @@ function kindOfPixelFormat(pf: number): TextureKind | null {
       return 'dxt5';
     case 25:
       return 'webp';
+    case 31:
+      return 'ktx2';
+    case 1: // LUMINANCE_8
+    case 2: // LUMINANCE_16
+    case 3: // ALPHA
+    case 4: // ALPHA_4_LUMINANCE_4
+    case 5: // LUMINANCE_ALPHA
+    case 6: // RGB_565
+    case 7: // BGR565
     case 12: // ARGB
     case 13: // ABGR
     case 10: // RGB
     case 11: // BGR
     case 14: // BGRA
     case 28: // RGBA
+    case 32849: // PF_RGB8
+    case 32856: // PF_RGBA8
+    case 34837: // PF_RGB32F
+    case 34836: // PF_RGBA32F
       return 'raw';
     default:
       return null;
@@ -85,6 +145,9 @@ function kindOfPixelFormat(pf: number): TextureKind | null {
 }
 
 function kindOfCompress(ct: number): TextureKind | null {
+  if (ct >= TextureCompress.ASTC_4x4 && ct <= TextureCompress.ASTC_12x12) {
+    return 'astc';
+  }
   switch (ct) {
     // 实测 iClient3D 数据里 compressType = 14 恒为 DXT5：
     //   · 块内嵌图集   ct=14 pf=21（DXT5），512×512 恰好 0.5 B/px 对应 DXT1、1 B/px 对应 DXT5
@@ -92,6 +155,13 @@ function kindOfCompress(ct: number): TextureKind | null {
     // 后者 pf=13 会被 kindOfPixelFormat 判成 raw（ABGR 4 B/px）→ 按 1/4 长度读，整图碎掉。
     case 14:
       return 'dxt5';
+    case TextureCompress.ETC1_LEGACY:
+    case TextureCompress.ETC1:
+      return 'etc1';
+    case TextureCompress.ETC2:
+      return 'etc2';
+    case TextureCompress.PVR:
+      return 'pvrtc';
     case TextureCompress.DXT1_RGB:
     case TextureCompress.DXT1_RGBA:
       return 'dxt1';

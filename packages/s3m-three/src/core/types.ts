@@ -129,6 +129,42 @@ export interface Geode {
   skeletonNames: string[];
 }
 
+export interface S3MAnimationNode {
+  nodeName?: string;
+  skinIndex?: number;
+  patchIndex?: number;
+  childNodeIndexes?: number[];
+}
+
+export interface S3MAnimationSkin {
+  skinName?: string;
+  jointNodeIndexes: number[];
+  inverseBindMatrices?: number[][];
+}
+
+export interface S3MKeyframeAnimation {
+  patchIndex?: number;
+  nodeIndex?: number;
+  path: 'scale' | 'rotation' | 'translation' | 'weights';
+  framePositions: number[];
+  transformations: Array<{ x?: number; y?: number; z?: number; w?: number } | number[] | number>;
+}
+
+export interface S3MAnimationContent {
+  animationName?: string;
+  timePosition?: number;
+  timeLength: number;
+  startTime?: number;
+  endTime?: number;
+  keyframeAnimations: S3MKeyframeAnimation[];
+}
+
+export interface S3MAnimationData {
+  nodes?: S3MAnimationNode[];
+  skins?: S3MAnimationSkin[];
+  animationContents?: S3MAnimationContent[];
+}
+
 export interface PageLOD {
   rangeValue: number;
   /** 0 = 视点距离，1 = 屏幕像素，2 = 几何误差 */
@@ -137,6 +173,8 @@ export interface PageLOD {
   obb?: BoundingBox;
   childTile: string;
   geodes: Geode[];
+  /** S3M 3.0 节点/骨骼关键帧动画定义（无动画时为 undefined） */
+  animations?: S3MAnimationData;
 }
 
 export interface GroupNode {

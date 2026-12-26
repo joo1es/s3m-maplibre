@@ -149,6 +149,8 @@ new S3MLayer(options?: S3MLayerOptions)
 | `configUrl` | `string` | — | 单数据集简写 |
 | `datasets` | `S3MDatasetOptions[]` | `[]` | 多数据集叠加 |
 | `anchorOverride` | `{ lon: number; lat: number; height?: number }` | 不传 = 关闭 | **单数据集简写专用**：给没有地理参考的局部米数据指定经纬度锚点（度 / 米）。用 `datasets` 时请在每个数据集上单独指定，详见[坐标系与锚点覆盖](#坐标系与锚点覆盖) |
+| `autoProjectCrs` | `boolean` | `false` | **单数据集简写专用**（默认关闭，不变式 ①）：当 `.scp` 为受支持的投影 EPSG（CGCS2000 3°/6° 带、西安 80、北京 54、UTM、Web Mercator 3857）且单位为 `Meter` 时，自动反算 `position` 与 `geoBounds` 为经纬度，详见[坐标系与锚点覆盖](#坐标系与锚点覆盖) |
+| `waterAnimation` | `boolean` | `false` | **单数据集简写专用**（默认关闭，不变式 ①）：为 `*.water` 水面几何启用内置动态波纹着色器（双层程序法线 + 菲涅尔高光）；默认 `false` 保持原有纯色水面 |
 | `style` | `Partial<S3MStyle>` | 见[s3m-three 样式章节](../s3m-three/docs/API.md#样式s3mstyle) | 初始样式 |
 | `ground` | `GroundOptions` | — | 3D 物理地表面 / 基坑开挖配置 |
 | `pickable` | `boolean` | `true` | 是否响应点击 |
@@ -224,12 +226,14 @@ interface S3MDatasetOptions {
   heightOffset?: number;                // 初始应用层附加垂直偏移（米，叠加在 align 基准之上）
   align?: DatasetAlignment;             // 垂直对齐基准（'origin' | 'bottom' | 'top' | 'center'）
   anchorOverride?: AnchorOverride;      // 局部平面工程数据显式经纬度锚点覆盖
+  autoProjectCrs?: boolean;             // 自动反算受支持的投影 EPSG（默认 false）
   nonBlockingInit?: boolean;            // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
   style?: Partial<S3MStyle>;            // 数据集级外观覆盖（patch 合并）
   renderOrder?: number;                 // 数据集之间的绘制顺序，默认 0
   polygonOffset?: { factor: number; units: number }; // 覆盖图层级材质深度偏移
   enableEdges?: boolean;                // 是否允许对该数据集自动构建 CPU 棱线（默认 true）
   waterEffect?: boolean;                // 是否自动解析数据集级 *.water 附件（默认 true）
+  waterAnimation?: boolean;             // 为 *.water 水面启用内置动态波纹着色器（默认 false）
   useWorker?: boolean;                  // 覆盖图层级 Worker 开关
   compressAttributes?: boolean;         // 覆盖图层级硬件归一化顶点属性压缩开关
   unsupported?: UnsupportedPolicy;      // 覆盖图层级降级处置策略
@@ -243,7 +247,7 @@ interface S3MDatasetOptions {
 https://host/iserver/services/3D-xxx/rest/realspace/datas/<数据源名>/config
 ```
 
-三个容易踩的点（详见 [s3m-three 的 S3MTileset 一节](../../s3m-three/docs/API.md#s3mtileset)）：后缀只能写 `config`，写成 `config.xml` 会 406；`<数据源名>` 可以是中文，直接给到 `…/datas` 拿到的是资源清单而不是配置；OSGB 倾斜摄影那类服务的 `config` 返回 XML 且瓦片是 S3M 1.x，位置能定准但几何不支持，会明确报错。混合服务（模型 + 地形 + 影像共存）里的地形/影像数据集（如 `3D-OlympicGreen_Plan` 的 `beijingdem`）会在 `init` 阶段被 `classifyDatasetKind` 识别并明确报「是地形/影像缓存，本层仅支持模型类 S3M 数据集」，不再伪装成「配置中缺少 root tile」；自建数据集列表时可用导出的 `parseConfigText` + `classifyDatasetKind` 提前标注类型。
+三个容易踩的点（详见 [s3m-three 的 S3MTileset 一节](../../s3m-three/docs/API.md#s3mtileset)）：后缀只能写 `config`，写成 `config.xml` 会 406；`<数据源名>` 可以是中文，直接给到 `…/datas` 拿到的是资源清单而不是配置；OSGB 倾斜摄影那类服务的 `config` 返回 XML 且瓦片是 S3M 1.x（`.s3m`），已通过 `S3M1Parser` 接通几何、纹理与 LOD 树解码。混合服务（模型 + 地形 + 影像共存）里的地形/影像数据集（如 `3D-OlympicGreen_Plan` 的 `beijingdem`）会在 `init` 阶段被 `classifyDatasetKind` 识别并明确报「是地形/影像缓存，本层仅支持模型类 S3M 数据集」，不再伪装成「配置中缺少 root tile」；自建数据集列表时可用导出的 `parseConfigText` + `classifyDatasetKind` 提前标注类型。
 
 `addDataset` 在图层 `onAdd` 之前调用会抛错（此时还没有 WebGL 上下文）。
 
@@ -724,40 +728,45 @@ layer.setPresenter(null);
 ## 坐标系与锚点覆盖
 
 S3M 规范的 `.scp` 带 `crs`（`epsg:` / `wkt:`，见 `Specification/scp.json.md`）和
-`position.unit`（`Degree` / `Meter`）。超图生产端负责把成果投到目标坐标系，
-运行时不做 EPSG 反算；本库同样不引 proj4，只按锚点把局部 ENU 米挂到宿主世界坐标上。
+`position.unit`（`Degree` / `Meter`）。当数据采用投影平面坐标或纯工程局部坐标时，
+本层提供两套 opt-in 方案（均默认关闭，不变式 ①）：
 
-**问题**：官方 `gaussianSplatting/sculpture.scp`（3DGS 雕塑）是纯平面工程坐标 ——
-`crs=epsg:0`、`position.unit=Meter`、`extensions.crs` 写着
-`Planar Coordinate System---m`，整份数据没有经纬度。旧实现会把
-`(-2.49, 5.57, 678.92)` 当成度，模型画得出来却静默落在大西洋并抬高 678 米，
-`getBounds()` 也会把镜头一起带过去。
+1. **`anchorOverride`（纯工程平面坐标 `epsg:0`）**：如官方 `gaussianSplatting/sculpture.scp`（3DGS 雕塑，`crs=epsg:0`、`position.unit=Meter`），整份数据没有地理参考，旧实现会把 `(-2.49, 5.57, 678.92)` 静默当成度摆在大西洋并抬高 678 米；显式指定 `anchorOverride` 可将 `position` 与 `geoBounds` 一起挂到目标经纬度。
+2. **`autoProjectCrs: true`（已知投影 EPSG）**：当 `.scp` 声明了受支持的投影 EPSG（CGCS2000 3°/6° 带、西安 80、北京 54、UTM 南北带、Web Mercator 3857）且单位为 `Meter` 时，由内核内置零依赖高斯-克吕格 / 墨卡托反算器自动将 `position` 与 `geoBounds` 换算为经纬度；其他地方坐标系可通过 `registerCrsConverter(epsg, fn)` 注册自定义反算器。
 
 **用法**（默认关闭，不变式 ①）：
 
 ```ts
+// 方案 A：无地理参考的局部工程坐标
 const layer = new S3MLayer({
   configUrl: './data/sculpture/sculpture.scp',
   anchorOverride: { lon: 116.4581, lat: 39.9123, height: 0 },
 });
 map.addLayer(layer);
 
-// 多数据集时逐个指定（图层级锚点只给 configUrl 单数据集简写用）
+// 方案 B：带投影 EPSG（如 CGCS2000 EPSG:4547）的米制 S3M 数据
+const projectedLayer = new S3MLayer({
+  configUrl: './data/cgcs2000/city.scp',
+  autoProjectCrs: true,
+});
+
+// 多数据集时逐个指定（图层级参数只给 configUrl 单数据集简写用）
 layer.addDataset({ id: 'a', configUrl: '...', anchorOverride: { lon: 116.4, lat: 39.9 } });
+layer.addDataset({ id: 'b', configUrl: '...', autoProjectCrs: true });
 ```
 
-传了以后 `position` 与 `geoBounds` 会**一起**搬：地理数据的框按度平移，平面数据的框
-按等距圆柱近似从米换算成度（与 OSGB XML 的 `BoundingBox` 反算同一套系数），
-所以 `getBounds()` / `fitBounds()` 不会再跑到几内亚湾。顶点不动 —— 它们本来就是
-相对原点的局部 ENU 米，换了原点照常使用。
+传了以后 `position` 与 `geoBounds` 会**一起**更新：手动锚点按度/等距圆柱平移，
+自动投影反算逐角点反解为经纬度，所以 `getBounds()` / `fitBounds()` 都能精准落位。
+顶点不动 —— 它们本来就是相对原点的局部 ENU 米，换了原点照常使用。
 
 不传时**数值口径不变**（含「米当度」这个旧行为），但 `S3MTileset.init()` 会明确
-`console.warn` 指出这份数据不是经纬度、需要 `anchorOverride`。这是把已知错误从
+`console.warn` 指出这份数据不是经纬度、需要 `anchorOverride` 或 `autoProjectCrs`。这是把已知错误从
 「静默」改成「可见」，不是给旧调用路径加新行为。
 
 `tileset.spatialRef`（getter）返回 `{ crs, epsg, unit, wkt, isGeographic }`；
-纯函数 `readSpatialReference(config)` / `applyAnchorOverride(config, override)`
-从 `s3m-three` 导出，便于加载前自行判别或预处理。
+纯函数 `readSpatialReference(config)` / `applyAnchorOverride(config, override)` /
+`reprojectConfigToGeographic(config)` / `projectToLonLat(epsg, x, y)` /
+`registerCrsConverter(epsg, fn)` 均从 `s3m-three`（及 `s3m-maplibre`）导出，便于加载前自行判别或预处理。
 
 **边界**：`lon ∈ [-180, 180]`、`lat ∈ [-90, 90]`、`height` 必须有限，否则抛
 `RangeError`；`height` 省略按 0。约 1 米大的局部数据别用 `fitBounds`

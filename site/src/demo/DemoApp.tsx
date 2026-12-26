@@ -41,7 +41,7 @@ export default function DemoApp() {
       <div id="map" ref={host} />
       <ControlPanel />
       <div id="feature" class="card" />
-      <div id="hint">左键旋转 · 右键平移 · 滚轮缩放 · 点击建筑查看属性</div>
+      <div id="hint">左键平移 · 右键旋转俯仰 · 滚轮缩放 · 点击建筑查看属性</div>
     </>
   );
 }

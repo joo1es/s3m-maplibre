@@ -34,6 +34,7 @@ import {
   parseConfigText,
   readSpatialReference,
   readWaterAttachFile,
+  reprojectConfigToGeographic,
   resolveAnchor,
 } from './config.js';
 import { parseWaterEffect } from './water.js';
@@ -120,10 +121,14 @@ function rootVolumeOf(
       (v): v is { x: number; y: number; z: number } => !!v
     );
     if (ex.length) {
-      const sx = ex.reduce((s, v) => s + v.x, 0);
-      const sy = ex.reduce((s, v) => s + v.y, 0);
-      const sz = ex.reduce((s, v) => s + v.z, 0);
-      const radius = 0.5 * Math.hypot(sx, sy, sz);
+      // S3M 的 xExtent / yExtent / zExtent 为 OBB 半轴向量（与 Cesium OrientedBoundingBox.halfAxes、
+      // GroundManager 及实测 .s3mb pageLod.boundingSphere.radius 一致）。外接球半径应为三根半轴
+      // 长度的欧氏范数 hypot(|u|, |v|, |w|)，不能先按分量求和（旋转 OBB 反向分量会抵消）再乘 0.5（缩水一半）。
+      let sumSq = 0;
+      for (const v of ex) {
+        sumSq += v.x * v.x + v.y * v.y + v.z * v.z;
+      }
+      const radius = Math.sqrt(sumSq);
       if (Number.isFinite(radius) && radius > 0) {
         const c = bb.center;
         if (Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) {
@@ -672,14 +677,20 @@ export class S3MTileset {
   private readonly _anchorOverride: AnchorOverride | null;
   /** 原始 .scp 的空间参考；下划线开头，不进公共字段快照 */
   private _spatialRef: SpatialReference | null = null;
+  /** 是否对受支持的投影 EPSG 自动反算为经纬度（默认关，不变式①） */
+  private readonly _autoProjectCrs: boolean;
   /** 是否请求数据集级水面特效（`waterEffect` 选项，默认关） */
   private readonly _loadWaterEffect: boolean;
+  /** 是否启用内置动态水面波纹着色器（默认关，不变式①） */
+  private readonly _waterAnimation: boolean;
   /** 解析后的水面特效；null = 没开 / 没附件 / 读失败，全部回落旧行为 */
   private _waterEffect: WaterEffect | null = null;
 
   constructor(options: S3MTilesetOptions) {
     this.configUrl = options.configUrl;
     this._anchorOverride = options.anchorOverride ?? null;
+    this._autoProjectCrs = options.autoProjectCrs === true;
+    this._waterAnimation = options.waterAnimation === true;
     this.lodRangeScale = options.lodRangeScale ?? 3.0;
     this.lodTransition = options.lodTransition ?? 'binary';
     // 数据集级绘制顺序：默认 0，非法值（NaN / Infinity）归 0，不改变旧口径
@@ -847,17 +858,27 @@ export class S3MTileset {
     const parsed = parseConfigText(text);
     this._spatialRef = readSpatialReference(parsed);
 
-    // 非地理坐标系（unit=Meter / 平面 crs）的数据只有局部米，没有经纬度。
-    // 旧实现会静默把米当度，模型画得出来却整块落在错误位置，比报错更难查；
-    // 这里不改旧数值（不变式 ①），但必须把病因说出来。
-    if (!this._spatialRef.isGeographic && !this._anchorOverride) {
+    let config = parsed;
+    if (this._anchorOverride) {
+      config = applyAnchorOverride(parsed, this._anchorOverride);
+    } else if (this._autoProjectCrs && !this._spatialRef.isGeographic) {
+      const reprojected = reprojectConfigToGeographic(parsed);
+      if (reprojected) {
+        config = reprojected;
+      } else {
+        console.warn('[s3m] 该数据集不是经纬度坐标系，且未支持自动反算或未提供 anchorOverride', {
+          configUrl: this.configUrl,
+          crs: this._spatialRef.crs,
+          unit: this._spatialRef.unit,
+        });
+      }
+    } else if (!this._spatialRef.isGeographic) {
       console.warn('[s3m] 该数据集不是经纬度坐标系，且未提供 anchorOverride：位置会被当成经纬度解释', {
         configUrl: this.configUrl,
         crs: this._spatialRef.crs,
         unit: this._spatialRef.unit,
       });
     }
-    const config = this._anchorOverride ? applyAnchorOverride(parsed, this._anchorOverride) : parsed;
     this.config = config;
 
     // 地形/影像缓存（金字塔栅格，无瓦片清单）不能当模型加载：走到下面「缺少 root tile」
@@ -1444,14 +1465,28 @@ export class S3MTileset {
     if (this._abortController.signal.aborted) tileCtrl.abort();
     else this._abortController.signal.addEventListener('abort', onMasterAbort, { once: true });
     this._tileAborts.set(url, tileCtrl);
-    // 防半开连接/代理静默卡死占满并发槽位：单块瓦片取源超过 tileTimeoutMs（默认 15s）自动中止并走退避重试，立即释放 _active
-    const loadTimeout = setTimeout(() => {
-      if (!this._disposed && !tileCtrl.signal.aborted) {
-        timedOut = true;
-        this._timedOutCount++;
-        tileCtrl.abort();
+    // 防半开连接/代理静默卡死占满并发槽位：按「无响应/无分块到达静默时长」计时，
+    // 收到响应头或流式分块时重置定时器（不误杀 30~40MB 健康大瓦片），字节完整落地即清除。
+    let loadTimeout: ReturnType<typeof setTimeout> | null = null;
+    const clearLoadTimeout = (): void => {
+      if (loadTimeout !== null) {
+        clearTimeout(loadTimeout);
+        loadTimeout = null;
       }
-    }, this._tileTimeoutMs);
+    };
+    const resetLoadTimeout = (): void => {
+      clearLoadTimeout();
+      if (this._disposed || tileCtrl.signal.aborted) return;
+      loadTimeout = setTimeout(() => {
+        loadTimeout = null;
+        if (!this._disposed && !tileCtrl.signal.aborted) {
+          timedOut = true;
+          this._timedOutCount++;
+          tileCtrl.abort();
+        }
+      }, this._tileTimeoutMs);
+    };
+    resetLoadTimeout();
     try {
       // 队列里连着的几块瓦片不要拼成一大段同步工作：上一块已经把预算用完就让一次。
       // 放在 pending 记账之后 —— 否则「刚入队还给不出在途状态」会被统计和单测看到成 0。
@@ -1472,10 +1507,11 @@ export class S3MTileset {
         url,
         tileCtrl.signal,
         cacheTier,
-        authCtx
+        authCtx,
+        { onActivity: resetLoadTimeout, onBytesReady: clearLoadTimeout }
       );
-      // 取源已完成，立即清掉网络超时定时器，避免后续大瓦片图集拼装/构建误触发网络超时
-      clearTimeout(loadTimeout);
+      // 兜底清掉网络超时定时器，避免后续大瓦片图集拼装/构建误触发网络超时
+      clearLoadTimeout();
       if (this._disposed) return;
       if (tileCtrl.signal.aborted) {
         if (timedOut) throw new Error(`加载瓦片超时 (${this._tileTimeoutMs}ms): ${url}`);
@@ -1539,6 +1575,7 @@ export class S3MTileset {
         tileAnchor: this.anchor,
         tileCenter: lod?.boundingSphere?.center,
         water: this._waterEffect,
+        waterAnimation: this._waterAnimation,
         compressAttributes: this._compressAttributes,
         pinTexture: (tex: Texture) => this._budget.pinTexture(tex),
         unpinTexture: (tex: Texture) => this._budget.unpinTexture(tex),
@@ -1710,7 +1747,7 @@ export class S3MTileset {
         this._onError(e);
       }
     } finally {
-      clearTimeout(loadTimeout);
+      clearLoadTimeout();
       this._abortController.signal.removeEventListener('abort', onMasterAbort);
       this._tileAborts.delete(url);
       this.pending.delete(url);
@@ -1766,14 +1803,14 @@ export class S3MTileset {
     //
     // 条件不能只看候选池：池子空了（根都加载完了）之后仍要每帧检查「该不该回收」，
     // 否则拉远之后再也没有人管这些瓦片，材质就永远留在显存里。
-    if (this._rootCandidates.length > 0 && this._rootUrlSet.size) {
-      this._pumpRoots(isVisible);
+    if (this._rootCandidates.length > 0 && this._rootUrlSet.size && options?.pauseRefine !== true) {
+      this._pumpRoots(isVisible, camEnu, options?.screenCenterWeight);
     }
     const changed = this._visibility.update(camEnu, fovRad, screenHeight, isVisible, options);
-    // 立即清理父节点本帧已置 needRefine === false（如拉近后被视锥剔除或拉远后退级）的过期排队与在途请求：
-    // 1. 防止 _queue 残留上个视角的远距/视锥外瓦片污染进度条分母（stats.required）；
-    // 2. 立即中止视锥外在途请求，把并发网络槽位立刻让给当前画面中心的新细化请求。
-    if (this._pruneStaleRequests()) {
+    // 立即清理父节点本帧已置 needRefine === false（如拉近后被视锥剔除或拉远后退级）的过期排队与在途请求，
+    // 以及多根大城市场景下移出视锥的排队/在途根瓦片（同步回收到 _rootCandidates 保持根守恒，
+    // 防止上百块视锥外郊区根瓦片以 1e6 优先级饿死视野内市中心子瓦细化）。
+    if (this._pruneStaleRequests(isVisible, camEnu, options?.screenCenterWeight)) {
       this._onProgress(this.stats);
     }
     // 清理已过退避期且本帧未被可见性调度重新入队的废弃重试记录，避免 pendingWork 永久 > 0 导致 waitForIdle 挂起
@@ -1827,12 +1864,57 @@ export class S3MTileset {
    * `TileVisibility.update()` 后其父节点已置 `needRefine = false`，必须当帧踢出队列并
    * 中止在途下载，否则它们会继续占据并发槽位并把进度条分母拉得极大。
    */
-  private _pruneStaleRequests(): boolean {
+  /** 计算根瓦片优先级：始终 >= 1e6 保证可见根优先于深层子瓦，同时按画面中心 + 距离近 + 半径大排序 */
+  private _rootPriority(
+    vol: { center: { x: number; y: number; z: number }; radius: number },
+    camEnu: [number, number, number],
+    screenCenterWeight?: (center: { x: number; y: number; z: number }) => number
+  ): number {
+    const dx = vol.center.x - camEnu[0];
+    const dy = vol.center.y - camEnu[1];
+    const dz = vol.center.z - camEnu[2];
+    const rawDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const dist = Number.isFinite(rawDist) && rawDist > 1 ? rawDist : 1;
+    const rad = Number.isFinite(vol.radius) && vol.radius > 1 ? vol.radius : 1;
+    const cw = screenCenterWeight ? screenCenterWeight(vol.center) : 1;
+    return 1e6 + (rad / dist) * cw * 1e4;
+  }
+
+  /** 把被视锥剪枝/中止的根瓦片同步放回候选池（去重），保持根守恒不变式 */
+  private _returnRootCandidate(vol: RootCandidate): void {
+    if (this._rootCandidates.some((c) => c.url === vol.url)) return;
+    this._rootCandidates.push({
+      url: vol.url,
+      center: { ...vol.center },
+      radius: vol.radius,
+      rangeValue: vol.rangeValue,
+    });
+  }
+
+  private _pruneStaleRequests(
+    isVisible?: TileVisibilityTest,
+    camEnu?: [number, number, number],
+    screenCenterWeight?: (center: { x: number; y: number; z: number }) => number
+  ): boolean {
     let pruned = false;
     let write = 0;
     for (let i = 0; i < this._queue.length; i++) {
       const u = this._queue[i]!;
-      if (!this._rootUrlSet.has(u)) {
+      if (this._rootUrlSet.has(u)) {
+        const vol = this._rootVolumeMap.get(u);
+        if (this._lazyRoots && isVisible && vol && Number.isFinite(vol.radius) && !isVisible(vol.center, vol.radius)) {
+          this._queueSet.delete(u);
+          this._queuePriority.delete(u);
+          this._returnRootCandidate(vol);
+          this._prunedStaleCount++;
+          pruned = true;
+          continue;
+        }
+        // 仍在视锥内的排队根：每帧按最新相机位置刷新中心优先级，推拉平移立刻从画面中心辐射加载
+        if (vol && camEnu) {
+          this._queuePriority.set(u, this._rootPriority(vol, camEnu, screenCenterWeight));
+        }
+      } else {
         const pUrl = this._parentOf.get(u);
         if (pUrl) {
           const pNode = this.nodes.get(pUrl);
@@ -1850,7 +1932,18 @@ export class S3MTileset {
     }
     if (write !== this._queue.length) this._queue.length = write;
     for (const [inUrl, ctrl] of this._tileAborts) {
-      if (this._rootUrlSet.has(inUrl)) continue;
+      if (this._rootUrlSet.has(inUrl)) {
+        if (this._lazyRoots && isVisible) {
+          const vol = this._rootVolumeMap.get(inUrl);
+          if (vol && Number.isFinite(vol.radius) && !isVisible(vol.center, vol.radius)) {
+            ctrl.abort();
+            this._returnRootCandidate(vol);
+            this._prunedStaleCount++;
+            pruned = true;
+          }
+        }
+        continue;
+      }
       const pUrl = this._parentOf.get(inUrl);
       if (!pUrl) continue;
       const pNode = this.nodes.get(pUrl);
@@ -1863,7 +1956,11 @@ export class S3MTileset {
     return pruned;
   }
 
-  private _pumpRoots(isVisible?: TileVisibilityTest): void {
+  private _pumpRoots(
+    isVisible?: TileVisibilityTest,
+    camEnu: [number, number, number] = [0, 0, 0],
+    screenCenterWeight?: (center: { x: number; y: number; z: number }) => number
+  ): void {
     const cands = this._rootCandidates;
     if (cands.length === 0) return;
 
@@ -1886,23 +1983,29 @@ export class S3MTileset {
       activeRoots = this._activeRootsCache;
     }
 
-    let write = 0;
+    const ready: Array<{ cand: RootCandidate; prio: number }> = [];
+    const keep: RootCandidate[] = [];
     for (let i = 0; i < cands.length; i++) {
       const c = cands[i]!;
       // 该根的后代仍在 nodes 中驻留时，不要重新下载根瓦片，避免与预算淘汰形成无限抖动
       if (activeRoots?.has(c.url)) {
-        if (write !== i) cands[write] = c;
-        write++;
+        keep.push(c);
         continue;
       }
       // 视锥外的留到池里：转身之前不请求，这是唯一该省的部分
       if (Number.isFinite(c.radius) && isVisible && !isVisible(c.center, c.radius)) {
-        if (write !== i) cands[write] = c;
-        write++;
+        keep.push(c);
         continue;
       }
+      ready.push({ cand: c, prio: this._rootPriority(c, camEnu, screenCenterWeight) });
+    }
 
-      this._enqueue(c.url);
+    // 按画面中心 + 距离降序排序后再入队，确保首批 6 条并发连接立刻分配给视野中心而非 .scp 文件角落
+    if (ready.length > 1) ready.sort((a, b) => b.prio - a.prio);
+
+    for (let i = 0; i < ready.length; i++) {
+      const { cand: c, prio } = ready[i]!;
+      this._enqueue(c.url, undefined, prio);
       // `_enqueue` 可能被硬上限 / 退避挡住。挡住了就留在池里下一帧再试，
       // 不能因为「调过一次」就把候选丢掉 —— 否则被 hardCap 挡一次就永久空洞。
       if (
@@ -1914,11 +2017,11 @@ export class S3MTileset {
       ) {
         continue;
       }
-      if (write !== i) cands[write] = c;
-      write++;
+      keep.push(c);
     }
 
-    if (write !== cands.length) cands.length = write;
+    cands.length = 0;
+    for (let i = 0; i < keep.length; i++) cands.push(keep[i]!);
   }
 
   /**
@@ -1968,7 +2071,25 @@ export class S3MTileset {
         const dz = c.z - camZ;
         dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6;
       }
-      if (isLodTooFar(node, dist, k, scale, RECLAIM_SLACK)) far.add(url);
+      if (isLodTooFar(node, dist, k, scale, RECLAIM_SLACK)) {
+        far.add(url);
+      } else if (
+        pUrl &&
+        node.rangeValue <= 0 &&
+        !(typeof node.childRangeValue === 'number' && node.childRangeValue > 0)
+      ) {
+        // S3M 叶子瓦片通常声明 rangeValue = 0、childTile = ""，按自身判据在 rangeMode=1 下永不为真；
+        // 当它已隐藏且其父瓦片也已远超回收阈值时，跟随父级远端判据一起回收，避免拉远后叶子常驻显存。
+        const pNode = this.nodes.get(pUrl);
+        if (pNode?.sphere && pNode.needRefine === false) {
+          let pDist = pNode.distance;
+          if (!(typeof pDist === 'number' && Number.isFinite(pDist) && pDist > 0)) {
+            const pc = pNode.sphere.center;
+            pDist = Math.sqrt((pc.x - camX) ** 2 + (pc.y - camY) ** 2 + (pc.z - camZ) ** 2) || 1e-6;
+          }
+          if (isLodTooFar(pNode, pDist, k, scale, RECLAIM_SLACK)) far.add(url);
+        }
+      }
     }
 
     if (!far.size) return;
