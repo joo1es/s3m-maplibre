@@ -243,6 +243,87 @@ describe('GroundManager', () => {
     const code = src('GroundManager.ts');
     expect(code).toMatch(/max\(\s*fwidth\(c\),\s*vec2\(1e-6\)\s*\)/);
   });
+
+  test('autoFitExcavation 计入 OBB 的 zExtent 水平投影（地铁站长轴在 zExtent.x 时不截断）并兼容小写 boundingbox', () => {
+    const gm = new GroundManager({ mode: 'translucent' });
+    // 复现 SubwayStationCombined：主站厅 OBB 的 110m 水平长轴存在 zExtent.x 里，xExtent.x ≈ 0
+    gm.autoFitExcavation([
+      {
+        offset: [0, 0, 0],
+        tileset: {
+          config: {
+            rootTiles: [
+              {
+                boundingBox: {
+                  center: { x: 98, y: 13, z: 10 },
+                  xExtent: { x: 0, y: 37, z: 0 },
+                  yExtent: { x: 0, y: 0, z: 14 },
+                  zExtent: { x: -110, y: 0, z: 0 },
+                },
+              },
+            ],
+          },
+        },
+      },
+    ]);
+    const b = gm.excavationBounds!;
+    expect(b).not.toBeNull();
+    // 98 ± 110 再外扩 5m → [-17, 213]（旧实现漏掉 zExtent.x，X 方向只剩 [93, 103]！）
+    expect(b[0]).toBeCloseTo(-17, 6);
+    expect(b[2]).toBeCloseTo(213, 6);
+
+    // 兼容 Building@CBD 的小写 boundingbox（min / max AABB）
+    gm.autoFitExcavation([
+      {
+        offset: [0, 0, 0],
+        tileset: {
+          config: {
+            tiles: [{ boundingbox: { min: { x: -40, y: -30, z: 0 }, max: { x: 60, y: 50, z: 100 } } }],
+          },
+        },
+      },
+    ]);
+    expect(gm.excavationBounds).toEqual([-45, -35, 65, 55]);
+    gm.dispose();
+  });
+
+  test('切换数据集时自动拟合基坑随新数据集重算（不残留上一数据集的白方块），显式设置则保留', () => {
+    const gm = new GroundManager({ mode: 'translucent' });
+    gm.syncAutoExcavation([
+      {
+        offset: [0, 0, 0],
+        tileset: { config: { tiles: [{ boundingbox: { min: { x: -50, y: -50 }, max: { x: 50, y: 50 } } }] } },
+      },
+    ]);
+    expect(gm.excavationBounds).toEqual([-55, -55, 55, 55]);
+
+    // 切到新数据集：自动基坑必须跟随更新到新范围，不能留在旧的 [-55, -55, 55, 55]
+    gm.resetAutoExcavation();
+    expect(gm.excavationBounds).toBeNull();
+    gm.syncAutoExcavation([
+      {
+        offset: [0, 0, 0],
+        tileset: { config: { tiles: [{ boundingbox: { min: { x: 100, y: 200 }, max: { x: 300, y: 260 } } }] } },
+      },
+    ]);
+    expect(gm.excavationBounds).toEqual([95, 195, 305, 265]);
+
+    // 用户显式指定后，切换数据集不得覆盖
+    gm.setExcavationBounds([1, 2, 3, 4]);
+    gm.resetAutoExcavation();
+    expect(gm.excavationBounds).toEqual([1, 2, 3, 4]);
+    gm.dispose();
+  });
+
+  test('地表平面覆盖远景地平线（>= 20km）、外缘平滑淡出，且网格线按 fwidth 衰减避免远景亮蓝混叠', () => {
+    const gm = new GroundManager({ mode: 'translucent' });
+    expect(gm.size).toBeGreaterThanOrEqual(20000);
+    const code = src('GroundManager.ts');
+    expect(code).toContain('smoothstep');
+    // gridLine 内必须按像素步长 w 衰减（Nyquist 抗混叠），防止远景 grazing angle 全部饱和成 1.0 亮蓝带
+    expect(code).toMatch(/smoothstep\(\s*0\.25\s*,\s*0\.75\s*,\s*w\s*\)/);
+    gm.dispose();
+  });
 });
 
 /* ------------------------------------------------------------------ 4. SplatMaterial */

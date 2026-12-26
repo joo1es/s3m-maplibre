@@ -32,7 +32,7 @@ export interface GroundOptions {
   gridSize?: number;
   /** 基坑开挖范围 [minX, minY, maxX, maxY]（ENU 米坐标），留空自动根据模型范围推算 */
   excavationBounds?: [number, number, number, number] | null;
-  /** 地表范围大小（米，默认 6000） */
+  /** 地表范围大小（米，默认 40000，覆盖高俯仰远景地平线并配外缘淡出） */
   size?: number;
   /**
    * 地表高度是否跟随主数据集的抬升量（`setDatasetHeight`），默认 `true`。
@@ -82,6 +82,8 @@ export class GroundManager {
   private _geom: THREE.PlaneGeometry | null = null;
   /** 用户显式指定过 occlude 后，setMode 不再自动改写它 */
   private _occludeExplicit: boolean;
+  /** 用户显式指定过 excavationBounds 后，切换数据集或 onReady 不再自动改写它 */
+  private _excavationExplicit: boolean;
 
   constructor(options: GroundOptions = {}) {
     this.mode = options.mode ?? 'none';
@@ -90,7 +92,8 @@ export class GroundManager {
     this.gridColor = new THREE.Color(options.gridColor ?? '#38bdf8');
     this.gridSize = options.gridSize ?? 10.0;
     this.excavationBounds = options.excavationBounds ?? null;
-    this.size = options.size ?? 6000;
+    this._excavationExplicit = options.excavationBounds !== undefined && options.excavationBounds !== null;
+    this.size = options.size ?? 40000;
     this._occludeExplicit = options.occlude !== undefined;
     this.occlude = options.occlude ?? this.mode === 'excavate';
     this.trackHeight = options.trackHeight ?? true;
@@ -116,9 +119,11 @@ export class GroundManager {
     // ENU 坐标系下，Z 为天（Up），PlaneGeometry 默认在 XY 平面上，正常法线正是 (0, 0, 1)！
     const groundVert = /* glsl */ `
       varying vec2 vEnuPos;
+      varying vec2 vLocalPos;
       void main() {
         vec4 worldPos = modelMatrix * vec4(position, 1.0);
         vEnuPos = worldPos.xy;
+        vLocalPos = position.xy;
         gl_Position = projectionMatrix * viewMatrix * worldPos;
       }
     `;
@@ -132,6 +137,7 @@ export class GroundManager {
         uGridColor: { value: this.gridColor },
         uOpacity: { value: this.opacity },
         uGridSize: { value: this.gridSize },
+        uHalfSize: { value: this.size * 0.5 },
         uMode: { value: 0 },
         uHasExcavation: { value: 0 },
         uExcavationMin: { value: new THREE.Vector2(-9999, -9999) },
@@ -143,18 +149,23 @@ export class GroundManager {
         uniform vec3 uGridColor;
         uniform float uOpacity;
         uniform float uGridSize;
+        uniform float uHalfSize;
         uniform int uMode; // 0: none, 1: translucent, 2: excavate
         uniform int uHasExcavation;
         uniform vec2 uExcavationMin;
         uniform vec2 uExcavationMax;
         varying vec2 vEnuPos;
+        varying vec2 vLocalPos;
 
         float gridLine(vec2 c) {
           // fwidth 可能为 0（坐标在该片元上恒定 / 网格退化成一条线）：直接除会得到
           // Inf / NaN，整片网格线闪烁成白块。给个下限把它当成「线宽远大于像素」。
           vec2 w = max(fwidth(c), vec2(1e-6));
           vec2 g = abs(fract(c - 0.5) - 0.5) / w;
-          return 1.0 - min(min(g.x, g.y), 1.0);
+          // 单像素跨度接近/超过半格时按 Nyquist 平滑衰减，避免高俯仰远景网格线混叠成整片亮蓝带
+          vec2 fade = 1.0 - smoothstep(0.25, 0.75, w);
+          vec2 line = (1.0 - min(g, 1.0)) * fade;
+          return max(line.x, line.y);
         }
 
         void main() {
@@ -167,10 +178,17 @@ export class GroundManager {
           vec2 coord = vEnuPos / uGridSize;
           float gridFactor = clamp(gridLine(coord) * 0.4 + gridLine(coord / 5.0) * 0.7, 0.0, 1.0);
           vec3 finalColor = mix(uColor, uGridColor, gridFactor);
-          float finalAlpha = (uMode == 1 && insidePit)
-            ? mix(0.12, 0.35, gridFactor)
-            : mix(uOpacity * 0.82, min(1.0, uOpacity + 0.3), gridFactor);
-          gl_FragColor = vec4(finalColor, finalAlpha);
+          float outerAlpha = mix(uOpacity * 0.82, min(1.0, uOpacity + 0.3), gridFactor);
+          float finalAlpha = outerAlpha;
+          if (uMode == 1 && uHasExcavation == 1) {
+            vec2 pitDist = max(max(uExcavationMin - vEnuPos, vEnuPos - uExcavationMax), vec2(0.0));
+            float pitBlend = smoothstep(0.0, 8.0, length(pitDist));
+            float pitAlpha = mix(0.18, 0.38, gridFactor);
+            finalAlpha = mix(pitAlpha, outerAlpha, pitBlend);
+          }
+          // 远景外缘径向平滑淡出，避免高俯仰视角在平面边界出现硬切白边
+          float edgeFade = 1.0 - smoothstep(uHalfSize * 0.65, uHalfSize, length(vLocalPos));
+          gl_FragColor = vec4(finalColor, finalAlpha * edgeFade);
         }
       `,
     });
@@ -325,19 +343,35 @@ export class GroundManager {
     }
   }
 
-  setExcavationBounds(bounds: [number, number, number, number] | null): void {
+  private _applyExcavationBounds(bounds: [number, number, number, number] | null): void {
     this._ensureMesh();
     this.excavationBounds = bounds;
     this._syncUniforms();
   }
 
+  setExcavationBounds(bounds: [number, number, number, number] | null): void {
+    this._excavationExplicit = bounds !== null;
+    this._applyExcavationBounds(bounds);
+  }
+
+  /** 清空自动拟合的基坑范围（切换/移除数据集时调用；用户显式指定过的范围保持不动） */
+  resetAutoExcavation(): void {
+    if (this._excavationExplicit) return;
+    this._applyExcavationBounds(null);
+  }
+
+  /** 仅在用户未显式指定基坑范围时，按当前数据集自动重算基坑边界 */
+  syncAutoExcavation(datasets: Iterable<{ offset: [number, number, number]; tileset: any }>): void {
+    if (this._excavationExplicit) return;
+    this.autoFitExcavation(datasets);
+  }
+
   /**
    * 自动根据各数据集的三维包围盒范围计算基坑开挖范围
    *
-   * 包围盒是 **OBB**：`xExtent` / `yExtent` 是两根半轴**向量**（含旋转），不是标量。
-   * 只取 `xExtent.x` 当半宽的话，数据集绕竖轴转 90° 时 x 向量在 X 上的分量是 0，
-   * 会掉进 `?: 50` 的兜底里，基坑退化成 100m 的小方块、把整片模型切在外面。
-   * 正确做法是把两根半轴在 XY 上的投影绝对值加起来。
+   * 包围盒可能是 **OBB**（`boundingBox`：`xExtent` / `yExtent` / `zExtent` 三根半轴向量，
+   * 如地铁站主站厅 110m 水平长轴落在 `zExtent.x` 里）或 **AABB**（小写 `boundingbox`：`min`/`max`）。
+   * 必须把三根半轴在 XY 上的投影绝对值全部相加，避免只看 x/y 两轴时把整条地下站厅截断。
    */
   autoFitExcavation(datasets: Iterable<{ offset: [number, number, number]; tileset: any }>): void {
     let minX = Infinity;
@@ -354,32 +388,59 @@ export class GroundManager {
       const offY = Number.isFinite(d.offset?.[1]) ? d.offset[1] : 0;
       for (const r of roots) {
         const box = r.boundingBox;
-        if (!box) continue;
-        const c = box.center ?? { x: 0, y: 0 };
-        const cx = Number.isFinite(c.x) ? c.x : 0;
-        const cy = Number.isFinite(c.y) ? c.y : 0;
-        const xe = box.xExtent;
-        const ye = box.yExtent;
-        const hasAxes = !!xe && !!ye && Number.isFinite(xe.x) && Number.isFinite(ye.x);
-        const xExt = hasAxes ? Math.abs(xe.x) + Math.abs(ye.x) : 50;
-        const yExt = hasAxes ? Math.abs(xe.y) + Math.abs(ye.y) : 50;
-        if (!Number.isFinite(xExt) || !Number.isFinite(yExt)) continue;
-        const bMinX = cx + offX - xExt;
-        const bMaxX = cx + offX + xExt;
-        const bMinY = cy + offY - yExt;
-        const bMaxY = cy + offY + yExt;
-        if (bMinX < minX) minX = bMinX;
-        if (bMaxX > maxX) maxX = bMaxX;
-        if (bMinY < minY) minY = bMinY;
-        if (bMaxY > maxY) maxY = bMaxY;
-        found = true;
+        if (box) {
+          const c = box.center ?? { x: 0, y: 0 };
+          const cx = Number.isFinite(c.x) ? c.x : 0;
+          const cy = Number.isFinite(c.y) ? c.y : 0;
+          const xe = box.xExtent;
+          const ye = box.yExtent;
+          const ze = box.zExtent;
+          const hasAxes = !!xe && !!ye && Number.isFinite(xe.x) && Number.isFinite(ye.x);
+          const zAbsX = ze && Number.isFinite(ze.x) ? Math.abs(ze.x) : 0;
+          const zAbsY = ze && Number.isFinite(ze.y) ? Math.abs(ze.y) : 0;
+          const xExt = hasAxes ? Math.abs(xe.x) + Math.abs(ye.x) + zAbsX : 50;
+          const yExt = hasAxes ? Math.abs(xe.y) + Math.abs(ye.y) + zAbsY : 50;
+          if (!Number.isFinite(xExt) || !Number.isFinite(yExt)) continue;
+          const bMinX = cx + offX - xExt;
+          const bMaxX = cx + offX + xExt;
+          const bMinY = cy + offY - yExt;
+          const bMaxY = cy + offY + yExt;
+          if (bMinX < minX) minX = bMinX;
+          if (bMaxX > maxX) maxX = bMaxX;
+          if (bMinY < minY) minY = bMinY;
+          if (bMaxY > maxY) maxY = bMaxY;
+          found = true;
+          continue;
+        }
+        const aabb = r.boundingbox;
+        if (aabb?.min && aabb?.max) {
+          const aMinX = aabb.min.x;
+          const aMinY = aabb.min.y;
+          const aMaxX = aabb.max.x;
+          const aMaxY = aabb.max.y;
+          if (
+            !Number.isFinite(aMinX) ||
+            !Number.isFinite(aMinY) ||
+            !Number.isFinite(aMaxX) ||
+            !Number.isFinite(aMaxY)
+          ) {
+            continue;
+          }
+          if (aMinX + offX < minX) minX = aMinX + offX;
+          if (aMaxX + offX > maxX) maxX = aMaxX + offX;
+          if (aMinY + offY < minY) minY = aMinY + offY;
+          if (aMaxY + offY > maxY) maxY = aMaxY + offY;
+          found = true;
+        }
       }
     }
 
     if (found && Number.isFinite(minX) && Number.isFinite(maxX) && Number.isFinite(minY) && Number.isFinite(maxY)) {
       // 外扩 5 米形成基坑施工边界
       const pad = 5.0;
-      this.setExcavationBounds([minX - pad, minY - pad, maxX + pad, maxY + pad]);
+      this._applyExcavationBounds([minX - pad, minY - pad, maxX + pad, maxY + pad]);
+    } else if (!this._excavationExplicit) {
+      this._applyExcavationBounds(null);
     }
   }
 
