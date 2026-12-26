@@ -252,10 +252,12 @@ const FRAG_PARS = /* glsl */ `
       return s3mResult;
     }
   #endif
+  #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
+    uniform sampler2D uSecMap;
+  #endif
   #ifdef S3M_ATLAS
     varying vec4 vAtlasRect;
     #ifdef S3M_ATLAS_SEC
-      uniform sampler2D uSecMap;
       uniform vec2 uAtlasDim1;
       varying vec2 vSecUv;
       varying vec4 vSecRect;
@@ -563,6 +565,10 @@ const FRAG_BAKE = /* glsl */ `
     // 官方 getTextureColorForS3M = firstColor(base) * secColor(bake)，
     // 两套独立的 rect / 尺寸（实测 base 11 条、bake 1 条，条数并不相同）
     diffuseColor *= s3mAtlasUnit( vSecUv, vSecRect, uAtlasDim1, uSecMap );
+  #elif defined(S3M_PLAIN_SEC)
+    #ifdef USE_MAP
+      diffuseColor *= texture2D( uSecMap, vMapUv );
+    #endif
   #endif
 `;
 
@@ -716,11 +722,22 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   };
   const mat = (
     quality === 'lambert'
-      ? new THREE.MeshLambertMaterial(baseParams)
+      ? new THREE.MeshLambertMaterial({
+          ...baseParams,
+          ...(opts.emissive ? { emissive: opts.emissive } : {}),
+          ...(opts.emissiveMap ? { emissiveMap: opts.emissiveMap } : {}),
+          ...(opts.aoMap ? { aoMap: opts.aoMap, aoMapIntensity: opts.aoMapIntensity ?? 1 } : {}),
+        })
       : new THREE.MeshStandardMaterial({
           ...baseParams,
           roughness: opts.roughness ?? 0.95,
-          metalness: 0,
+          metalness: opts.metalness ?? 0,
+          ...(opts.metalnessMap ? { metalnessMap: opts.metalnessMap } : {}),
+          ...(opts.roughnessMap ? { roughnessMap: opts.roughnessMap } : {}),
+          ...(opts.normalMap ? { normalMap: opts.normalMap, normalScale: opts.normalScale ?? new THREE.Vector2(1, 1) } : {}),
+          ...(opts.aoMap ? { aoMap: opts.aoMap, aoMapIntensity: opts.aoMapIntensity ?? 1 } : {}),
+          ...(opts.emissive ? { emissive: opts.emissive } : {}),
+          ...(opts.emissiveMap ? { emissiveMap: opts.emissiveMap } : {}),
         })
   ) as StyledMaterial;
 
@@ -742,13 +759,14 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // uv 第三分量：同样要求几何真的带 aTexCoordZ，且没有贴图时没有意义。
   // atlas 优先——S3MBLOCK 图集的 aAtlasRect 已经表达了子区域，两者不会同时出现。
   const texCoordZ = !atlas && !!opts.texCoordZ && !!opts.map;
-  const secMap = atlas ? (opts.secMap ?? null) : null;
+  const secMap = opts.secMap ?? null;
   const direct = (opts.colorPipeline ?? getColorPipeline()) === 'direct';
   const bakeMercator = !!opts.bakeMercator;
   const defs: Record<string, string> = {};
   if (atlas) defs.S3M_ATLAS = '';
   if (texCoordZ) defs.S3M_TEXCOORD_Z = '';
-  if (secMap) defs.S3M_ATLAS_SEC = '';
+  if (secMap && atlas) defs.S3M_ATLAS_SEC = '';
+  if (secMap && !atlas) defs.S3M_PLAIN_SEC = '';
   if (direct) defs.S3M_DIRECT_COLOR = '';
   if (bakeMercator) defs.S3M_BAKED_MERCATOR = '';
   if (Object.keys(defs).length > 0) mat.defines = { ...(mat.defines as Record<string, string>), ...defs };
@@ -785,7 +803,7 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // 不同材质共用同一段注入代码，必须让 three 认为它们的 program 可复用；
   // 但图集 / 烘焙两套宏会改注入结果，必须进 cacheKey，否则会复用错 program。
   mat.customProgramCacheKey = () =>
-    `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? '-bake' : ''}${direct ? '-direct' : ''}`;
+    `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? (atlas ? '-bake' : '-sec') : ''}${direct ? '-direct' : ''}`;
 
   Object.assign(mat.userData, {
     uSelBatch,

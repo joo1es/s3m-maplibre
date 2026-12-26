@@ -229,6 +229,8 @@ interface MeshRecord {
   vertexCount: number;
   position: Float32Array;
   uv: Float32Array;
+  normal?: Float32Array;
+  color?: Uint8Array;
   indexPackages: MeshIndexRecord[];
   /** 实例矩阵（每实例 16 float：3×4 行主序 + RGBA），没有实例化时为 undefined */
   instances?: Float32Array;
@@ -466,6 +468,48 @@ function findV1UV(view: DataView, from: number, to: number, V: number): Float32A
   return null;
 }
 
+/** 从版本 1 属性块启发式提取单位法线块：`[V, 3]` + V×12B 且每条向量近似为单位向量 */
+function findV1Normal(view: DataView, from: number, to: number, V: number): Float32Array | null {
+  const byteLen = V * 12;
+  for (let p = from; p + 8 + byteLen <= to; p += 4) {
+    if (view.getUint32(p, true) !== V || view.getUint32(p + 4, true) !== 3) continue;
+    const out = new Float32Array(V * 3);
+    let ok = true;
+    for (let i = 0; i < V; i++) {
+      const o = p + 8 + i * 12;
+      const x = view.getFloat32(o, true);
+      const y = view.getFloat32(o + 4, true);
+      const z = view.getFloat32(o + 8, true);
+      const lenSq = x * x + y * y + z * z;
+      if (!Number.isFinite(lenSq) || lenSq < 0.85 || lenSq > 1.15) {
+        ok = false;
+        break;
+      }
+      out[i * 3] = x;
+      out[i * 3 + 1] = y;
+      out[i * 3 + 2] = z;
+    }
+    if (ok) return out;
+  }
+  return null;
+}
+
+/** 从版本 1 属性块启发式提取 RGBA8 顶点色块：`[V, 4]` + V×4B（紧接另一合法头或段尾） */
+function findV1Color(view: DataView, from: number, to: number, V: number): Uint8Array | null {
+  const byteLen = V * 4;
+  for (let p = from; p + 8 + byteLen <= to; p += 4) {
+    if (view.getUint32(p, true) !== V || view.getUint32(p + 4, true) !== 4) continue;
+    const end = p + 8 + byteLen;
+    // 安全锚定：块尾要么正好落在索引头 `to`，要么紧跟下一个 `[V, dim]` 块头
+    const atBoundary =
+      end === to ||
+      (end + 8 <= to && view.getUint32(end, true) === V && view.getUint32(end + 4, true) <= 4);
+    if (!atBoundary) continue;
+    return new Uint8Array(view.buffer, view.byteOffset + p + 8, byteLen).slice();
+  }
+  return null;
+}
+
 function readGeometry(
   br: BinaryReader,
   geoSize: number
@@ -515,6 +559,8 @@ function readGeometry(
     }
 
     let uv = new Float32Array(V * 2);
+    let normal: Float32Array | undefined;
+    let color: Uint8Array | undefined;
     let instances: Float32Array | undefined;
     if (v0UvAt16) {
       // 版本 0：UV 数组头 [0,0,0,kind=1,count=V,flag=2]
@@ -530,8 +576,7 @@ function readGeometry(
         uv[i * 2 + 1] = br.f32();
       }
     } else {
-      // 版本 1：顶点块之后是若干属性块（UV / 法线 / 颜色混排，行宽逐网格不同），
-      // 整段跳过，靠索引头的固定标记落位。这两类数据没有纹理，跳过不影响画面。
+      // 版本 1：顶点块之后是若干属性块，依次尝试安全提取 UV / 单位法线 / RGBA8 顶点色 / 实例矩阵 / 量化盒
       const at = findIndexHeader(br.view, br.offset);
       if (at < 0) {
         throw new Error(`[s3m] S3M 1.x 属性段无法定位索引头：网格 ${geoName}（偏移 ${br.offset}/${geoSize}）`);
@@ -543,6 +588,10 @@ function readGeometry(
         } else {
           skippedAttrs++;
         }
+        const foundNrm = findV1Normal(br.view, br.offset, at, V);
+        if (foundNrm) normal = foundNrm;
+        const foundCol = findV1Color(br.view, br.offset, at, V);
+        if (foundCol) color = foundCol;
         // 优先认实例化：柱状图是真·实例化的（一份模板 + N 个变换矩阵），
         // 顶点本来就该保持单位盒，靠矩阵摆位/缩放/上色。
         const inst = readInstances(br.view, br.offset, at);
@@ -599,6 +648,8 @@ function readGeometry(
       vertexCount: V,
       position,
       uv,
+      ...(normal ? { normal } : {}),
+      ...(color ? { color } : {}),
       indexPackages,
       ...(instances ? { instances } : {}),
     });
@@ -798,10 +849,34 @@ export async function parseS3M1(arrayBuffer: ArrayBuffer, options: ParseS3M1Opti
       offsetInBytes: 0,
       dtype: 'f32',
     };
+    const vertexAttributes: VertexAttribute[] = [positionAttr, uvAttr];
+    const attrLocation: Record<string, number> = { aposition: 0, auv: 1 };
+    if (mesh.normal) {
+      attrLocation.anormal = vertexAttributes.length;
+      vertexAttributes.push({
+        semantic: 'normal',
+        data: new Uint8Array(mesh.normal.buffer, mesh.normal.byteOffset, mesh.normal.byteLength),
+        components: 3,
+        stride: 12,
+        offsetInBytes: 0,
+        dtype: 'f32',
+      });
+    }
+    if (mesh.color) {
+      attrLocation.acolor = vertexAttributes.length;
+      vertexAttributes.push({
+        semantic: 'color',
+        data: mesh.color,
+        components: 4,
+        stride: 4,
+        offsetInBytes: 0,
+        dtype: 'u8',
+      });
+    }
     const vp: VertexPackage = {
       verticesCount: mesh.vertexCount,
-      vertexAttributes: [positionAttr, uvAttr],
-      attrLocation: { aposition: 0, auv: 1 },
+      vertexAttributes,
+      attrLocation,
       instanceCount: 0,
       instanceMode: 0,
       instanceIndex: -1,

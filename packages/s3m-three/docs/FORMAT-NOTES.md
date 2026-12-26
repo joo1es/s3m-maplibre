@@ -4,7 +4,7 @@
 
 S3M 没有一份能直接照着实现的完整公开规范。`Specification/S3MB/S3MBBinary.md` 覆盖了 v1/v2 的骨架，但 v3 起（MeshOpt、Draco、S3MBLOCK、CRN、高斯泼溅）大量布局只能从真实瓦片逐字节标定，再拿官方 SDK 的混淆产物交叉对账。这类知识原本散落在七个解析器的头部注释里，改一次代码就得翻七个文件——集中在这里，是为了让下一个人（或者半年后的自己）能在半小时内接手。
 
-**最后核对**：0.4.18 / 2026-10-28。读到与代码不一致时，以代码为准并回来改这份文档。
+**最后核对**：0.4.68 / 2026-12-26（已补全 S3M 全格式分支并通过实机 WebGL2 验证）。读到与代码不一致时，以代码为准并回来改这份文档。
 
 ---
 
@@ -248,9 +248,12 @@ DXT 块走 `CompressedTexture` 直传，GPU 硬件解压（需要 `WEBGL_compres
 
 压缩纹理不能 `generateMipmaps`，得用数据自带的 mip 或用 2/3 采样公式。S3M 1.x 的 UV 需要注意 8.3 之外的那次 Y 翻转（见第四节）。
 
-### 8.4 KTX2 / Basis —— 不是「不支持」，是基本不会出现
+### 8.4 KTX2 / ETC / PVRTC / ASTC 与扩展原始格式（已实现）
 
-官方 `S3MPixelFormat` 枚举里没有 KTX2 / Basis 条目，iServer 也不会发。真要支持得引入 `basis_transcoder.wasm`，但没有数据样本可测。
+- **ETC1 / ETC2（RGB8 / RGBA8 EAC / Punchthrough）**与 **PVRTC 4bpp / 2bpp**：纯 TS 软解实现位于 `core/ETCTextureDecode.ts` 与 `core/PVRTCTextureDecode.ts`，不依赖硬件扩展。
+- **ASTC**：`S3MViewer` 挂载时检测 `WEBGL_compressed_texture_astc` 扩展，支持时走 `CompressedTexture` 硬件直传；缺失扩展时调用 `setASTCDecoder` 钩子软解。
+- **KTX2**：`core/KTX2Decode.ts` 实现完整 KTX2 头部 / DFD / Level Index 解析，支持 None / ZLIB / ZSTD（经 `setZstdDecompressor`）超压缩，以及 Raw RGBA/RGB、BC1–BC3、ETC2 载荷直接解码；内嵌 BasisU（ETC1S / UASTC）可通过 `setKTX2TranscoderLoader` 接入外部转码器。
+- **扩展原始像素格式**：`TextureDecode.ts` 补齐 `LUMINANCE_8/16`、`ALPHA`、`ALPHA_4_LUMINANCE_4`、`LUMINANCE_ALPHA`、`RGB_565/BGR565`、`PF_RGB8/RGBA8/RGB32F/RGBA32F` 的完整 RGBA8 归一输出。
 
 ---
 
@@ -418,3 +421,24 @@ node tools/trace-one.mjs <tile.s3mb>
 | `PageLod.calcPixFromCam` | —— | **这条是官方对的，我们照抄** | 见下 |
 
 > `calcPixFromCam` 的公式里有两个容易漏的细节：视场角是**写死的 45°**（`tan(22.5°)`），不取渲染器实际 fov；末尾那个 `*2`（用直径量屏幕尺寸）不能少。少这个 `*2` 会让 metric 只有官方的一半，`needRefine` 门槛永远差一级——表现是「贴着看也一直在渲染最粗的根图集，一张整楼雪碧被 uv 平铺几十遍」。实测瓦片 `6_01`：radius 293.4、rangeValue 586.8、distance ≈ 824 m、H = 854 → 官方算 734 > 586.8 该细化，旧公式只有 326。
+
+---
+
+## 十三、全格式分支补全记录（2026-12）
+
+本轮基于官方 `SuperMap/s3m-spec` 规范源码（`S3ModelParser.js` / `S3MBBinary.md` / `Material.md` / `Skeleton.md` / `Texture.md` / `S3MTilesVS.js` / `S3MB.md`）与真实 GPU WebGL2 验证，补齐其余全部格式分支：
+
+1. **S3MB v2 量化压缩（`VertexTag = 2, version < 3`）**：`S3MBParser.ts` 实现 `parseCompressVertex` / `parseCompressNormal`（int16 八面体反量化）/ `parseCompressTexCoord`（含 `bNeedTexCoordZ` 3 分量与 `TEXCOORD_IS_W` 标志位）。
+2. **非三角形图元与管线双矩阵实例化（`instanceMode = 29`）**：`TileGeometry.ts` 新增 `triangulatePrimitive`（支持 `5=TRIANGLE_STRIP`、`6=TRIANGLE_FAN`、`8=QUAD_STRIP`、`9=QUAD_LIST`、`10=POLYGON`）；`expandPipeInstance29` 严格复现官方 `S3MTilesVS.js` 的 `InstancePipe` 双 3×4 矩阵（按 `uv.y > 0.5` 选 `worldMatrix0`/`worldMatrix1`、`uv7 = [uStart, uEnd, radiusScale]`、`secondary_colour` 与 `uv9` 拾取 ID），展开为单网格保留完整样式/拾取/裁剪/墨卡托烘焙兼容。
+3. **容器解压扩展（`core/Decompress.ts`）**：补齐 `compressedType = 2`（Gzip）、独立 LZ4 Frame（`decompressLZ4Frame`）与 Zstd 可插拔钩子（`setZstdDecompressor`）。
+4. **S3M 3.0 PBR 材质、切线、第二颜色、多纹理叠加与关键帧/骨骼动画**：
+   - `GeometryBuilder.ts` 与 `styledMaterial.ts` 接入 `PBRPass`（`pbrMetallicRoughness` / `pbrSpecularGlossiness`）、`normalMap`、`aoMap`、`emissiveMap`、`tangent`、`aSecondColor` 与非图集第二纹理（`S3M_PLAIN_SEC`，注意 `uSecMap` 声明在 `#ifdef S3M_ATLAS` 之外避免编译期未定义）；
+   - `S3MAnimationPlayer.ts` 解析并驱动 `PageLOD.animations`（`nodes` / `skins` / `animationContents` / `keyframeAnimations`）的平移 / 四元数 SLERP / 缩放关键帧及 `THREE.SkinnedMesh` 蒙皮骨骼，由 `S3MViewer.renderFrame` 逐帧推进。
+5. **Draco 网格完整解码、独立 `.spz` 与 3DGS 1–3 阶球谐（SH）**：
+   - `Draco.ts` 补齐 `DT_INT8/16/32/FLOAT64`、魔数探测可选 `materialCount` 材质表、网格 UV / `secondColor` / 自定义属性；
+   - `SPZParser.ts` 实现 Niantic NGSP v1/v2/v3 独立 `.spz` 解析（gzip + 24-bit 定点坐标 + smallest-three 旋转 + SH 0–3），`parseS3MB` 自动分流；
+   - `SplatMaterial.ts` 与 `SplatBuilder.ts` 支持 SPZ v1.1 smallest-three 自动残差判别与 GPU 1–3 阶球谐色彩（`USE_SPLAT_SH`，GLSL 1.00 兼容写法，禁用 `transpose()`）。
+6. **S3M 1.x 法线/顶点色提取、动态波纹水面与内置 EPSG 反算**：
+   - `S3M1Parser.ts` 新增 v1 法线与 RGBA 顶点色启发式提取；
+   - `WaterMaterial.ts` 提供 opt-in `waterAnimation` 双层波纹动态水面；
+   - `CrsProjection.ts` 提供零依赖横轴墨卡托（CGCS2000 3°/6° 带、西安 80、北京 54、UTM）与 EPSG:3857 反算，通过 opt-in `autoProjectCrs` 接入 `S3MTileset`。

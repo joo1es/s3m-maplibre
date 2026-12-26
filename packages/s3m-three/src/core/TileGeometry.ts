@@ -380,6 +380,80 @@ function indexData(pack: IndexPackage): Uint16Array | Uint32Array | null {
 }
 
 /**
+ * 将非标准独立三角形面片图元展开为标准 TRIANGLES（primitiveType = 4）索引：
+ *   5 = TRIANGLE_STRIP（奇数三角形翻转绕向，剔除退化三角形）
+ *   6 = TRIANGLE_FAN（首顶点为扇心）
+ *   8 = QUAD_STRIP（相邻顶点对拼成两个三角形）
+ *   9 = QUAD_LIST（每 4 顶点拆成两个三角形）
+ *  10 = POLYGON（按凸多边形扇形三角化）
+ * 有索引与无索引均支持；非上述类型原样返回。
+ */
+export function triangulatePrimitive(
+  primitiveType: number,
+  rawIndex: Uint16Array | Uint32Array | null,
+  vertexCount: number
+): { primitiveType: number; index: Uint16Array | Uint32Array | null; indexCount: number } {
+  if (
+    primitiveType !== 5 &&
+    primitiveType !== 6 &&
+    primitiveType !== 8 &&
+    primitiveType !== 9 &&
+    primitiveType !== 10
+  ) {
+    return { primitiveType, index: rawIndex, indexCount: rawIndex ? rawIndex.length : 0 };
+  }
+  const n = rawIndex ? rawIndex.length : vertexCount;
+  const at = (i: number): number => (rawIndex ? rawIndex[i]! : i);
+  const tris: number[] = [];
+
+  if (primitiveType === 5) {
+    // TRIANGLE_STRIP: 偶数 (a, b, c)，奇数 (b, a, c) → 即 (a, c, b) 保持一致绕向
+    for (let i = 0; i + 2 < n; i++) {
+      const a = at(i);
+      const b = at(i + 1);
+      const c = at(i + 2);
+      if (a === b || b === c || a === c) continue;
+      if ((i & 1) === 0) tris.push(a, b, c);
+      else tris.push(b, a, c);
+    }
+  } else if (primitiveType === 6 || primitiveType === 10) {
+    // TRIANGLE_FAN / POLYGON: 以首顶点为扇心
+    if (n >= 3) {
+      const v0 = at(0);
+      for (let i = 1; i + 1 < n; i++) {
+        const b = at(i);
+        const c = at(i + 1);
+        if (v0 === b || b === c || v0 === c) continue;
+        tris.push(v0, b, c);
+      }
+    }
+  } else if (primitiveType === 8) {
+    // QUAD_STRIP: 每对 (2i, 2i+1) 与下对 (2i+2, 2i+3) 组成四边形
+    for (let i = 0; i + 3 < n; i += 2) {
+      const a = at(i);
+      const b = at(i + 1);
+      const c = at(i + 2);
+      const d = at(i + 3);
+      if (a !== b && b !== d && a !== d) tris.push(a, b, d);
+      if (a !== d && d !== c && a !== c) tris.push(a, d, c);
+    }
+  } else if (primitiveType === 9) {
+    // QUAD_LIST: 每 4 顶点 (a, b, c, d) 拆成 (a, b, c) + (a, c, d)
+    for (let i = 0; i + 3 < n; i += 4) {
+      const a = at(i);
+      const b = at(i + 1);
+      const c = at(i + 2);
+      const d = at(i + 3);
+      if (a !== b && b !== c && a !== c) tris.push(a, b, c);
+      if (a !== c && c !== d && a !== d) tris.push(a, c, d);
+    }
+  }
+
+  const out = vertexCount > 65535 ? new Uint32Array(tris) : new Uint16Array(tris);
+  return { primitiveType: 4, index: out, indexCount: out.length };
+}
+
+/**
  * 顶点法线计算（等价 BufferGeometry.computeVertexNormals：索引几何按面累积、
  * 非索引逐面复制，最后归一化）。仅三角面在数据没带 normal 时调用。
  */
@@ -542,9 +616,11 @@ export function computeBounds(position: ArrayLike<number>, vertexCount: number, 
 export interface PrimitiveAttributes {
   position: PlainAttribute;
   normal?: PlainAttribute;
+  tangent?: PlainAttribute;
   uv?: PlainAttribute;
   uv1?: PlainAttribute;
   aColor: PlainAttribute;
+  aSecondColor?: PlainAttribute;
   aBatchId: PlainAttribute;
   aAtlasRect?: PlainAttribute;
   aAtlasRect1?: PlainAttribute;
@@ -556,6 +632,10 @@ export interface PrimitiveAttributes {
   aTexCoordZ?: PlainAttribute;
   /** 逐顶点精确 Web 墨卡托偏移（Issue #15） */
   aMercatorOffset?: PlainAttribute;
+  /** S3M 3.0 骨骼蒙皮关节索引（SkinnedJoint_0，4 分量 u16） */
+  skinIndex?: PlainAttribute;
+  /** S3M 3.0 骨骼蒙皮权重（SkinnedWeight_0，4 分量 f32） */
+  skinWeight?: PlainAttribute;
 }
 
 export interface PrimitiveData {
@@ -567,6 +647,8 @@ export interface PrimitiveData {
   passNames: string[];
   /** geode 矩阵（列主序 16 个数）或 null */
   matrix: number[] | null;
+  /** 对应的 Geode / Patch 序号（供 S3MAnimationPlayer 按 patchIndex 绑定） */
+  patchIndex?: number;
   vertexCount: number;
   indexCount: number;
   attributes: PrimitiveAttributes;
@@ -1000,19 +1082,32 @@ function assembleSkeleton(
     aBatchId: plainF32(0, 1),
   };
   let colorAttr: VertexAttribute | null = null;
+  let secondColorAttr: VertexAttribute | null = null;
   let batchAttr: VertexAttribute | null = null;
   let normalData: PlainAttribute | null = null;
+  let tangentData: PlainAttribute | null = null;
   let uvData: PlainAttribute | null = null;
   let uv1Data: PlainAttribute | null = null;
   let texCoordZData: PlainAttribute | null = null;
+  let skinIndexData: PlainAttribute | null = null;
+  let skinWeightData: PlainAttribute | null = null;
 
   for (const attr of vp.vertexAttributes) {
     if (attr.divisor !== undefined || attr.semantic === 'position') continue; // 实例属性不进顶点流
     if (attr.semantic === 'color') colorAttr = attr;
+    else if (attr.semantic === 'secondColor' || attr.semantic === 'color2') secondColorAttr = attr;
     else if (attr.semantic === 'batchId') batchAttr = attr;
     else if (attr.semantic === 'normal') normalData = deinterleave(attr);
+    else if (attr.semantic === 'tangent') tangentData = deinterleave(attr);
     else if (attr.semantic === 'uv') uvData = deinterleave(attr);
     else if (attr.semantic === 'uv2') uv1Data = deinterleave(attr);
+    else if (attr.semantic === 'SkinnedJoint_0' || attr.semantic === 'JOINTS_0') {
+      const p = deinterleave(attr);
+      skinIndexData = { array: p.array, components: p.components, normalized: false };
+    } else if (attr.semantic === 'SkinnedWeight_0' || attr.semantic === 'WEIGHTS_0') {
+      const p = deinterleave(attr);
+      skinWeightData = { array: p.array, components: p.components, normalized: false };
+    }
     // uv 第三分量（官方 aTextureCoordMatrix）：按语义查槽，避免把 VertexWeight 当贴图矩阵；
     // 全为哨兵（-99999）则视为无第三分量（语义见 core/TexCoordZ.ts）。
     else if (
@@ -1041,6 +1136,30 @@ function assembleSkeleton(
   // 法线在骨架阶段保留 Float32，推迟到最终输出（primitiveOf / mergeCandidates 变换后）才一次量化为 Int16，
   // 避免合批场景先量化再反量化变换再二次量化的双倍 CPU 开销与精度损失。
   if (normalData) attrs.normal = normalData;
+  if (tangentData) attrs.tangent = tangentData;
+  if (secondColorAttr) {
+    attrs.aSecondColor = { array: colorDataU8(secondColorAttr, vertexCount), components: 4, normalized: true };
+  }
+  if (skinIndexData) attrs.skinIndex = skinIndexData;
+  if (skinWeightData) attrs.skinWeight = skinWeightData;
+  // v2 TEXCOORD_IS_W：3/4 分量 UV 的第 3 分量即纹理坐标矩阵索引（aTexCoord0.z）
+  if (uvData && vp.textureCoordIsW && uvData.components >= 3) {
+    const src = uvData.array;
+    const comps = uvData.components;
+    const uv2Out = new Float32Array(vertexCount * 2);
+    const zOut = new Float32Array(vertexCount);
+    let hasValidZ = false;
+    for (let i = 0; i < vertexCount; i++) {
+      const base = i * comps;
+      uv2Out[i * 2] = src[base] ?? 0;
+      uv2Out[i * 2 + 1] = src[base + 1] ?? 0;
+      const zv = src[base + 2] ?? -99999;
+      zOut[i] = zv;
+      if (zv >= -99900) hasValidZ = true;
+    }
+    uvData = plainF32(uv2Out, 2);
+    if (!texCoordZData && hasValidZ) texCoordZData = plainF32(zOut, 1);
+  }
   if (uvData) attrs.uv = uvData;
   if (uv1Data) attrs.uv1 = uv1Data;
   if (texCoordZData) attrs.aTexCoordZ = texCoordZData;
@@ -1078,6 +1197,181 @@ function assembleSkeleton(
   };
 }
 
+/**
+ * 展开 S3M 管线双矩阵实例化（`instanceMode === 29`，官方 `InstancePipe`）。
+ *
+ * 每个管段 29 个 float（116B）：
+ *   [0..11]  worldMatrix0（3×4 行主序，起点端面变换）
+ *   [12..23] worldMatrix1（3×4 行主序，终点端面变换）
+ *   [24..26] uv7 = [uStart, uEnd, radiusScale]
+ *   [27]     RGBA8 实例色（secondary_colour）
+ *   [28]     pickId（RGBA8）
+ * 展开成单份合并网格后，天然兼容所有样式、拾取、描边、剖切与墨卡托烘焙，不增加着色器变体。
+ */
+function expandPipeInstance29(
+  skeletonName: string,
+  geoName: string,
+  geo: GeoPackageEntry,
+  asm: SkeletonAsm,
+  pack: IndexPackage,
+  matrix: number[] | null,
+  compressAttributes: boolean
+): PrimitiveData {
+  const vp = geo.vertexPackage;
+  const instCount = vp.instanceCount || 0;
+  const tplVCount = vp.verticesCount || 0;
+  const rawIdx = indexData(pack);
+  const tri = triangulatePrimitive(pack.primitiveType, rawIdx, tplVCount);
+  const tplIdx = tri.index;
+  const tplIdxLen = tplIdx ? tplIdx.length : tplVCount;
+
+  const totalV = tplVCount * instCount;
+  const totalI = tplIdxLen * instCount;
+
+  const posSrc = asm.attrs.position.array;
+  const posStride = asm.attrs.position.components ?? 3;
+  const nrmSrc = asm.attrs.normal?.array ?? null;
+  const nrmScale = asm.attrs.normal ? normalScaleOf(asm.attrs.normal) : 1;
+  const uvSrc = asm.attrs.uv?.array ?? null;
+  const uvStride = asm.attrs.uv?.components ?? 2;
+  const colSrc = asm.attrs.aColor.array;
+  const colIsU8 = asm.attrs.aColor.array instanceof Uint8Array;
+
+  const outPos = new Float32Array(totalV * 3);
+  const outNrm = nrmSrc ? new Float32Array(totalV * 3) : null;
+  const outUv = uvSrc ? new Float32Array(totalV * 2) : null;
+  const outCol = compressAttributes ? new Uint8Array(totalV * 4) : new Float32Array(totalV * 4);
+  const outBatch = new Float32Array(totalV).fill(-1);
+  const outIdx = totalV > 65535 ? new Uint32Array(totalI) : new Uint16Array(totalI);
+
+  const buf = vp.instanceBuffer!;
+  const f32 = new Float32Array(buf.buffer, buf.byteOffset, instCount * 29);
+  const u8 = new Uint8Array(buf.buffer, buf.byteOffset, instCount * 29 * 4);
+  const instBatchIds = vp.instanceBatchIds;
+
+  // 行主序 3×4 的上 3×3 转列主序 4×4 以复用 normalMatrixOf
+  const row3x4ToCol4 = (base: number): number[] => [
+    f32[base + 0]!, f32[base + 4]!, f32[base + 8]!, 0,
+    f32[base + 1]!, f32[base + 5]!, f32[base + 9]!, 0,
+    f32[base + 2]!, f32[base + 6]!, f32[base + 10]!, 0,
+    f32[base + 3]!, f32[base + 7]!, f32[base + 11]!, 1,
+  ];
+
+  for (let inst = 0; inst < instCount; inst++) {
+    const fOff = inst * 29;
+    const bOff = fOff * 4;
+    const uStart = f32[fOff + 24]!;
+    const uEnd = f32[fOff + 25]!;
+    const radiusScale = f32[fOff + 26]!;
+
+    const cr = u8[bOff + 27 * 4]! / 255;
+    const cg = u8[bOff + 27 * 4 + 1]! / 255;
+    const cb = u8[bOff + 27 * 4 + 2]! / 255;
+    const ca = u8[bOff + 27 * 4 + 3]! / 255;
+
+    const batchVal = instBatchIds && inst < instBatchIds.length ? instBatchIds[inst]! : -1;
+    const nMat0 = outNrm ? normalMatrixOf(row3x4ToCol4(fOff)) : null;
+    const nMat1 = outNrm ? normalMatrixOf(row3x4ToCol4(fOff + 12)) : null;
+
+    const vBase = inst * tplVCount;
+    for (let v = 0; v < tplVCount; v++) {
+      const dstV = vBase + v;
+      const pOff = v * posStride;
+      const rx = posSrc[pOff]! * radiusScale;
+      const ry = posSrc[pOff + 1]!;
+      const rz = posSrc[pOff + 2]!;
+
+      const useEnd = uvSrc ? uvSrc[v * uvStride + 1]! > 0.5 : ry > 0.5;
+      const mOff = useEnd ? fOff + 12 : fOff;
+
+      // 官方 InstancePipe: realVertex * worldMatrix（行主序 3×4）
+      outPos[dstV * 3] = f32[mOff + 0]! * rx + f32[mOff + 1]! * ry + f32[mOff + 2]! * rz + f32[mOff + 3]!;
+      outPos[dstV * 3 + 1] = f32[mOff + 4]! * rx + f32[mOff + 5]! * ry + f32[mOff + 6]! * rz + f32[mOff + 7]!;
+      outPos[dstV * 3 + 2] = f32[mOff + 8]! * rx + f32[mOff + 9]! * ry + f32[mOff + 10]! * rz + f32[mOff + 11]!;
+
+      if (outNrm && nrmSrc) {
+        const nx = nrmSrc[v * 3]! * nrmScale * radiusScale;
+        const ny = nrmSrc[v * 3 + 1]! * nrmScale;
+        const nz = nrmSrc[v * 3 + 2]! * nrmScale;
+        const nm = useEnd ? nMat1! : nMat0!;
+        const tx = nm[0]! * nx + nm[3]! * ny + nm[6]! * nz;
+        const ty = nm[1]! * nx + nm[4]! * ny + nm[7]! * nz;
+        const tz = nm[2]! * nx + nm[5]! * ny + nm[8]! * nz;
+        const inv = 1 / (Math.hypot(tx, ty, tz) || 1);
+        outNrm[dstV * 3] = tx * inv;
+        outNrm[dstV * 3 + 1] = ty * inv;
+        outNrm[dstV * 3 + 2] = tz * inv;
+      }
+
+      if (outUv && uvSrc) {
+        outUv[dstV * 2] = useEnd ? uEnd : uStart;
+        outUv[dstV * 2 + 1] = uvSrc[v * uvStride]!;
+      }
+
+      const sr = (colSrc[v * 4] ?? (colIsU8 ? 255 : 1)) * (colIsU8 ? 1 / 255 : 1);
+      const sg = (colSrc[v * 4 + 1] ?? (colIsU8 ? 255 : 1)) * (colIsU8 ? 1 / 255 : 1);
+      const sb = (colSrc[v * 4 + 2] ?? (colIsU8 ? 255 : 1)) * (colIsU8 ? 1 / 255 : 1);
+      const sa = (colSrc[v * 4 + 3] ?? (colIsU8 ? 255 : 1)) * (colIsU8 ? 1 / 255 : 1);
+      if (outCol instanceof Uint8Array) {
+        outCol[dstV * 4] = Math.round(sr * cr * 255);
+        outCol[dstV * 4 + 1] = Math.round(sg * cg * 255);
+        outCol[dstV * 4 + 2] = Math.round(sb * cb * 255);
+        outCol[dstV * 4 + 3] = Math.round(sa * ca * 255);
+      } else {
+        outCol[dstV * 4] = sr * cr;
+        outCol[dstV * 4 + 1] = sg * cg;
+        outCol[dstV * 4 + 2] = sb * cb;
+        outCol[dstV * 4 + 3] = sa * ca;
+      }
+
+      outBatch[dstV] = batchVal;
+    }
+
+    const iBase = inst * tplIdxLen;
+    if (tplIdx) {
+      for (let k = 0; k < tplIdxLen; k++) outIdx[iBase + k] = tplIdx[k]! + vBase;
+    } else {
+      for (let k = 0; k < tplIdxLen; k++) outIdx[iBase + k] = k + vBase;
+    }
+  }
+
+  let normalAttr: PlainAttribute;
+  if (outNrm) {
+    normalAttr = compressAttributes
+      ? { array: encodeNormalsToI16(plainF32(outNrm, 3), totalV), components: 3, normalized: true }
+      : plainF32(outNrm, 3);
+  } else {
+    normalAttr = compressAttributes
+      ? { array: computeVertexNormalsI16(outPos, outIdx, totalV, 3), components: 3, normalized: true }
+      : plainF32(computeVertexNormals(outPos, outIdx, totalV, 3), 3);
+  }
+
+  const attrs: PrimitiveAttributes = {
+    position: plainF32(outPos, 3),
+    normal: normalAttr,
+    ...(outUv ? { uv: plainF32(outUv, 2) } : {}),
+    aColor: outCol instanceof Uint8Array
+      ? { array: outCol, components: 4, normalized: true }
+      : plainF32(outCol, 4),
+    aBatchId: compressAttributes
+      ? compressBatchIdAttr(plainF32(outBatch, 1), totalV)
+      : plainF32(outBatch, 1),
+  };
+
+  return {
+    skeletonName,
+    geoNames: [geoName],
+    primitiveType: 4,
+    passNames: pack.passNames ?? [],
+    matrix,
+    vertexCount: totalV,
+    indexCount: outIdx.length,
+    attributes: attrs,
+    index: outIdx,
+    bounds: computeBounds(outPos, totalV, 3),
+  };
+}
+
 function primitiveOf(
   skeletonName: string,
   geoName: string,
@@ -1089,11 +1383,14 @@ function primitiveOf(
   compressAttributes = false
 ): PrimitiveData {
   const vertexCount = geo.vertexPackage.verticesCount || 0;
-  const index = preIndex !== undefined ? preIndex : indexData(pack);
+  const rawIndex = preIndex !== undefined ? preIndex : indexData(pack);
+  const tri = triangulatePrimitive(pack.primitiveType, rawIndex, vertexCount);
+  const index = tri.index;
+  const effectivePrimType = tri.primitiveType;
   const attrs: PrimitiveAttributes = { ...asm.attrs };
   const posStride = attrs.position.components ?? 3;
   // 数据没带法线的三角网格：必须按索引后的连续顶点算，否则法线朝向错乱甚至 NaN 死黑面
-  if (!isLinePrimitive(pack.primitiveType) && pack.primitiveType !== POINT_PRIMITIVE_TYPE) {
+  if (!isLinePrimitive(effectivePrimType) && effectivePrimType !== POINT_PRIMITIVE_TYPE) {
     if (!attrs.normal) {
       attrs.normal = compressAttributes
         ? { array: computeVertexNormalsI16(attrs.position.array, index, vertexCount, posStride), components: 3, normalized: true }
@@ -1105,11 +1402,11 @@ function primitiveOf(
   return {
     skeletonName,
     geoNames: [geoName],
-    primitiveType: pack.primitiveType,
+    primitiveType: effectivePrimType,
     passNames: pack.passNames ?? [],
     matrix,
     vertexCount,
-    indexCount: pack.indexCount || 0,
+    indexCount: index ? index.length : (pack.indexCount || 0),
     attributes: attrs,
     index,
     bounds: computeBounds(attrs.position.array, vertexCount, posStride),
@@ -1378,44 +1675,69 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
     list.push(candidate);
   };
 
+  const hasAnimations = (tile.groupNode?.pageLods ?? []).some((p) => !!p.animations);
   const placeOrGroup = (
     name: string,
     geo: GeoPackageEntry,
     asm: SkeletonAsm,
     pi: number,
-    matrix: number[] | null
+    matrix: number[] | null,
+    patchIndex?: number
   ): void => {
     const pack = asm.packs[pi];
-    const isInstanced = asm.instanced && !!geo.vertexPackage.instanceBuffer && (geo.vertexPackage.instanceCount ?? 0) > 0;
-    if (isLinePrimitive(pack.primitiveType) || isInstanced) {
-      if (isInstanced) stats.instanced++;
-      emit(primitiveOf(name, name, geo, asm, pack, matrix, undefined, compressAttributes));
+    const vp = geo.vertexPackage;
+    const isPipe29 =
+      vp.instanceIndex !== -1 &&
+      vp.instanceMode === 29 &&
+      !!vp.instanceBuffer &&
+      (vp.instanceCount ?? 0) > 0;
+    if (isPipe29 && !isLinePrimitive(pack.primitiveType) && pack.primitiveType !== POINT_PRIMITIVE_TYPE) {
+      stats.instanced++;
+      const p = expandPipeInstance29(name, name, geo, asm, pack, matrix, compressAttributes);
+      if (patchIndex !== undefined) p.patchIndex = patchIndex;
+      emit(p);
       placed++;
       return;
     }
-    if (batching && pack.primitiveType === 4) {
+    const isInstanced = asm.instanced && !!vp.instanceBuffer && (vp.instanceCount ?? 0) > 0;
+    const isSkinned = !!(asm.attrs.skinIndex && asm.attrs.skinWeight);
+    if (isLinePrimitive(pack.primitiveType) || isInstanced || isSkinned || hasAnimations) {
+      if (isInstanced) stats.instanced++;
+      const p = primitiveOf(name, name, geo, asm, pack, matrix, undefined, compressAttributes);
+      if (patchIndex !== undefined) p.patchIndex = patchIndex;
+      emit(p);
+      placed++;
+      return;
+    }
+    const rawIdx = indexData(pack);
+    const tri = triangulatePrimitive(pack.primitiveType, rawIdx, vp.verticesCount || 0);
+    if (batching && tri.primitiveType === 4) {
       group({
         attrs: asm.attrs,
-        index: indexData(pack),
-        pack,
-        vertexCount: geo.vertexPackage.verticesCount || 0,
-        indexCount: pack.indexCount || 0,
+        index: tri.index,
+        pack: tri.primitiveType === pack.primitiveType ? pack : { ...pack, primitiveType: 4, indexCount: tri.indexCount },
+        vertexCount: vp.verticesCount || 0,
+        indexCount: tri.index ? tri.index.length : (pack.indexCount || 0),
         name,
         geo,
         matrix,
         passNames: pack.passNames ?? [],
-        primitiveType: pack.primitiveType,
+        primitiveType: 4,
       });
       placed++;
       return;
     }
-    emit(primitiveOf(name, name, geo, asm, pack, matrix, undefined, compressAttributes));
+    const p = primitiveOf(name, name, geo, asm, pack, matrix, rawIdx, compressAttributes);
+    if (patchIndex !== undefined) p.patchIndex = patchIndex;
+    emit(p);
     placed++;
   };
 
   // 按 Geode 摆放：一个骨架可能被多个 geode 以不同矩阵引用
   for (const pageLod of tile.groupNode?.pageLods ?? []) {
-    for (const geode of pageLod.geodes ?? []) {
+    const geodes = pageLod.geodes ?? [];
+    for (let gi = 0; gi < geodes.length; gi++) {
+      const geode = geodes[gi]!;
       const matrix = geode.matrix && geode.matrix.length === 16 ? geode.matrix : null;
       for (const name of geode.skeletonNames ?? []) {
         const asm = skeletons.get(name);
@@ -1423,7 +1745,7 @@ export function assembleTileGeometry(tile: ParsedTile, options: AssembleOptions 
         const geo = tile.geoPackage[name];
         if (!geo) continue;
         for (let pi = 0; pi < asm.packs.length; pi++) {
-          placeOrGroup(name, geo, asm, pi, matrix);
+          placeOrGroup(name, geo, asm, pi, matrix, gi);
         }
       }
     }

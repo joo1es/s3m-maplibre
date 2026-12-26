@@ -68,7 +68,7 @@
  */
 import { isSaneImageSize, isSaneSubValue } from './imageLimits.js';
 import { BinaryReader, defaultInflate, safeJson } from './BinaryReader.js';
-import type { InflateFn } from './S3MBParser.js';
+import { decompressPayload, type DecompressFn, type InflateFn } from './Decompress.js';
 import type { GeoPackageEntry, GroupNode, PageLOD, ParsedTile, S3MAtlasRects, S3MTexture } from './types.js';
 import { packAtlases, decodeAtlasImage, blitRgba } from './AtlasPack.js';
 import type { PackedAtlases } from './AtlasPack.js';
@@ -144,6 +144,7 @@ export interface S3MBlockTile extends ParsedTile {
 
 export interface ParseBlockOptions {
   inflate?: InflateFn;
+  decompress?: DecompressFn;
 }
 
 /* ------------------------------------------------------------------ 图集段 */
@@ -1011,7 +1012,6 @@ export async function parseS3MBlockGroups(
   arrayBuffer: ArrayBuffer,
   options: ParseBlockOptions = {}
 ): Promise<S3MBlockGroupSet> {
-  const inflate = options.inflate ?? defaultInflate;
   const r = new BinaryReader(arrayBuffer);
 
   const blockVersion = r.f32();
@@ -1045,7 +1045,11 @@ export async function parseS3MBlockGroups(
     const unzipSize = r.u32();
     const zipSize = r.u32();
     const body = r.bytesCopy(zipSize);
-    const raw = compressedType === 0 ? body : await inflate(body);
+    const raw = await decompressPayload(body, compressedType, {
+      inflate: options.inflate,
+      decompress: options.decompress,
+      allowUncompressed: version >= 3,
+    });
     if (compressedType !== 0 && raw.length !== unzipSize) {
       throw new Error(`[s3m] S3MBLOCK 解压长度不符：声明 ${unzipSize}，实际 ${raw.length}`);
     }

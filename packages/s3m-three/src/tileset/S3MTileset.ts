@@ -34,6 +34,7 @@ import {
   parseConfigText,
   readSpatialReference,
   readWaterAttachFile,
+  reprojectConfigToGeographic,
   resolveAnchor,
 } from './config.js';
 import { parseWaterEffect } from './water.js';
@@ -672,14 +673,20 @@ export class S3MTileset {
   private readonly _anchorOverride: AnchorOverride | null;
   /** 原始 .scp 的空间参考；下划线开头，不进公共字段快照 */
   private _spatialRef: SpatialReference | null = null;
+  /** 是否对受支持的投影 EPSG 自动反算为经纬度（默认关，不变式①） */
+  private readonly _autoProjectCrs: boolean;
   /** 是否请求数据集级水面特效（`waterEffect` 选项，默认关） */
   private readonly _loadWaterEffect: boolean;
+  /** 是否启用内置动态水面波纹着色器（默认关，不变式①） */
+  private readonly _waterAnimation: boolean;
   /** 解析后的水面特效；null = 没开 / 没附件 / 读失败，全部回落旧行为 */
   private _waterEffect: WaterEffect | null = null;
 
   constructor(options: S3MTilesetOptions) {
     this.configUrl = options.configUrl;
     this._anchorOverride = options.anchorOverride ?? null;
+    this._autoProjectCrs = options.autoProjectCrs === true;
+    this._waterAnimation = options.waterAnimation === true;
     this.lodRangeScale = options.lodRangeScale ?? 3.0;
     this.lodTransition = options.lodTransition ?? 'binary';
     // 数据集级绘制顺序：默认 0，非法值（NaN / Infinity）归 0，不改变旧口径
@@ -847,17 +854,27 @@ export class S3MTileset {
     const parsed = parseConfigText(text);
     this._spatialRef = readSpatialReference(parsed);
 
-    // 非地理坐标系（unit=Meter / 平面 crs）的数据只有局部米，没有经纬度。
-    // 旧实现会静默把米当度，模型画得出来却整块落在错误位置，比报错更难查；
-    // 这里不改旧数值（不变式 ①），但必须把病因说出来。
-    if (!this._spatialRef.isGeographic && !this._anchorOverride) {
+    let config = parsed;
+    if (this._anchorOverride) {
+      config = applyAnchorOverride(parsed, this._anchorOverride);
+    } else if (this._autoProjectCrs && !this._spatialRef.isGeographic) {
+      const reprojected = reprojectConfigToGeographic(parsed);
+      if (reprojected) {
+        config = reprojected;
+      } else {
+        console.warn('[s3m] 该数据集不是经纬度坐标系，且未支持自动反算或未提供 anchorOverride', {
+          configUrl: this.configUrl,
+          crs: this._spatialRef.crs,
+          unit: this._spatialRef.unit,
+        });
+      }
+    } else if (!this._spatialRef.isGeographic) {
       console.warn('[s3m] 该数据集不是经纬度坐标系，且未提供 anchorOverride：位置会被当成经纬度解释', {
         configUrl: this.configUrl,
         crs: this._spatialRef.crs,
         unit: this._spatialRef.unit,
       });
     }
-    const config = this._anchorOverride ? applyAnchorOverride(parsed, this._anchorOverride) : parsed;
     this.config = config;
 
     // 地形/影像缓存（金字塔栅格，无瓦片清单）不能当模型加载：走到下面「缺少 root tile」
@@ -1539,6 +1556,7 @@ export class S3MTileset {
         tileAnchor: this.anchor,
         tileCenter: lod?.boundingSphere?.center,
         water: this._waterEffect,
+        waterAnimation: this._waterAnimation,
         compressAttributes: this._compressAttributes,
         pinTexture: (tex: Texture) => this._budget.pinTexture(tex),
         unpinTexture: (tex: Texture) => this._budget.unpinTexture(tex),

@@ -5,6 +5,7 @@
  * 从 `S3MTileset.ts` 原样搬出来（issue #27 的 P1 阶段），行为逐字未变。
  */
 import { xmlAllTags, xmlBlock, xmlBlocks, xmlTag } from '../core/BinaryReader.js';
+import { isSupportedProjectedEpsg, projectToLonLat } from '../core/CrsProjection.js';
 import type { Anchor } from '../core/types.js';
 import type { AnchorOverride, DatasetKind, GeoBounds, SpatialReference } from './types.js';
 import { isValidTileUrl } from './url.js';
@@ -381,6 +382,56 @@ export function applyAnchorOverride(
   return {
     ...config,
     position: { point3D: { x: lon, y: lat, z: height }, unit: 'Degree' },
+    geoBounds,
+  };
+}
+
+/**
+ * 若 `.scp` 声明了受支持的投影坐标系（如 Web Mercator / CGCS2000 高斯-克吕格 / UTM）
+ * 且坐标单位为米，则将 `position` 与 `geoBounds` 自动反算为经纬度并返回一个新 config。
+ * 无法反算或已是地理坐标系时返回 `null`（不修改入参）。
+ */
+export function reprojectConfigToGeographic(
+  config: Record<string, unknown>
+): Record<string, unknown> | null {
+  const ref = readSpatialReference(config);
+  if (ref.isGeographic || !isSupportedProjectedEpsg(ref.epsg)) return null;
+  const epsg = ref.epsg!;
+
+  const rawPos = config.position as
+    | { point3D?: { x: number; y: number; z?: number }; x?: number; y?: number; z?: number }
+    | undefined;
+  const p = rawPos?.point3D ?? (rawPos as { x?: number; y?: number; z?: number } | undefined);
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+
+  const projected = projectToLonLat(epsg, p.x!, p.y!);
+  if (!projected) return null;
+
+  const b = shapeValidBounds(config.geoBounds);
+  let geoBounds: unknown = config.geoBounds;
+  if (b) {
+    const sw = projectToLonLat(epsg, b.left, b.bottom);
+    const ne = projectToLonLat(epsg, b.right, b.top);
+    if (sw && ne) {
+      geoBounds = {
+        left: Math.min(sw.lon, ne.lon),
+        right: Math.max(sw.lon, ne.lon),
+        bottom: Math.min(sw.lat, ne.lat),
+        top: Math.max(sw.lat, ne.lat),
+      };
+    }
+  }
+
+  return {
+    ...config,
+    position: {
+      point3D: {
+        x: projected.lon,
+        y: projected.lat,
+        z: typeof p.z === 'number' && Number.isFinite(p.z) ? p.z : 0,
+      },
+      unit: 'Degree',
+    },
     geoBounds,
   };
 }

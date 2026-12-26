@@ -168,6 +168,8 @@ new S3MViewer(options?: S3MViewerOptions)
 | `ground` | `GroundOptions` | — | 3D 物理地表面 / 基坑开挖配置 |
 | `pickable` | `boolean` | `true` | 是否响应拾取 |
 | `anchorOverride` | `{ lon: number; lat: number; height?: number }` | 不传 = 关闭 | 给没有地理参考的局部米数据指定经纬度锚点（只对 `configUrl` 单数据集简写生效；多数据集请逐个在 `S3MDatasetOptions.anchorOverride` 上指定）。不传时 config / anchor 解析路径与旧版逐字一致，详见[坐标系与锚点覆盖](#坐标系与锚点覆盖) |
+| `autoProjectCrs` | `boolean` | `false` | 单数据集简写专用（默认关闭，不变式 ①）：当 `.scp` 为受支持的投影 EPSG（CGCS2000 3°/6° 带、西安 80、北京 54、UTM、Web Mercator 3857）且单位为 `Meter` 时，自动反算 `position` 与 `geoBounds` 为经纬度，详见[坐标系与锚点覆盖](#坐标系与锚点覆盖) |
+| `waterAnimation` | `boolean` | `false` | 单数据集简写专用（默认关闭，不变式 ①）：为 `*.water` 水面几何启用内置动态波纹着色器（双层程序法线 + 菲涅尔高光，由 `renderFrame` 推进 `uTime`）；默认 `false` 保持原有纯色渲染 |
 | `maxTiles` | `number` | `64` | 每个数据集驻留瓦片上限，超了淘汰最久没用的（不是停止加载） |
 | `maxTriangles` | `number` | `Infinity` | 每个数据集**驻留三角形总数**的软上限（不限制）。`maxTiles` 数不了「一块精模几十万面」，这条按实际面数做刹车，走同一套 make-before-break 淘汰，不开洞 |
 | `maxMemory` | `number` | `Infinity` | 每个数据集**驻留显存/内存字节数**的软上限（不限制）。包含几何缓冲精确字节与纹理显存估计，超限走同一套 make-before-break 淘汰，不开洞 |
@@ -270,12 +272,14 @@ interface S3MDatasetOptions {
   heightOffset?: number;                // 初始应用层垂直附加偏移（米，在 align 基准之上）
   align?: DatasetAlignment;             // 垂直对齐基准（'origin' | 'bottom' | 'top' | 'center'）
   anchorOverride?: AnchorOverride;      // 局部平面工程数据显式经纬度锚点覆盖
+  autoProjectCrs?: boolean;             // 自动反算受支持的投影 EPSG（默认 false）
   nonBlockingInit?: boolean;            // 默认 false；true = 解析完 config 即返回，首块根瓦片异步入队流式加载
   style?: Partial<S3MStyle>;            // 数据集级外观覆盖（patch 合并），默认跟随图层
   renderOrder?: number;                 // 数据集之间的绘制顺序，默认 0
   polygonOffset?: { factor: number; units: number }; // 覆盖图层级材质深度偏移
   enableEdges?: boolean;                // 是否允许对该数据集自动构建 CPU 棱线（默认 true）
   waterEffect?: boolean;                // 是否自动解析数据集级 *.water 附件（默认 true）
+  waterAnimation?: boolean;             // 为 *.water 水面启用内置动态波纹着色器（默认 false）
   useWorker?: boolean;                  // 覆盖图层级 Worker 开关
   compressAttributes?: boolean;         // 覆盖图层级硬件归一化顶点属性压缩开关
   unsupported?: UnsupportedPolicy;      // 覆盖图层级降级处置策略
@@ -683,36 +687,49 @@ viewer.addDataset({ /* ... */, unsupported: 'throw' })    // 数据集级覆盖
 
 ### 坐标系与锚点覆盖
 
-`s3m-three` 假定 `.scp` 的 `position` 是 WGS84 经纬度（度）+ 高程米，瓦片顶点是相对
-该锚点的局部 ENU 米。官方规范其实允许任意 CRS（`crs: epsg:xxxx` / `wkt:...`），
-并且 `position.unit` 可以是 `Meter` —— 这类数据只有局部工程坐标，没有经纬度。
-库不做 EPSG 反算（投影由生产端负责），但提供两个东西：
+`s3m-three` 默认假定 `.scp` 的 `position` 是 WGS84 经纬度（度）+ 高程米，瓦片顶点是相对
+该锚点的局部 ENU 米。官方规范允许任意 CRS（`crs: epsg:xxxx` / `wkt:...`），
+并且 `position.unit` 可以是 `Meter`。本库提供两套 opt-in 能力（均默认关闭，不变式 ①）：
 
 ```ts
-// 1. 显式把局部米原点挂到指定经纬度（默认关闭）
+// 1. 显式把局部米原点挂到指定经纬度（适合 epsg:0 无地理参考的纯平面工程坐标）
 new S3MViewer({
   configUrl: './sculpture.scp',
   anchorOverride: { lon: 116.4581, lat: 39.9123, height: 0 },
 });
 
-// 2. 读取 / 预处理 .scp 的空间参考
-import { readSpatialReference, applyAnchorOverride } from 's3m-three';
-const ref = readSpatialReference(config);   // { crs, epsg, unit, wkt, isGeographic }
+// 2. 自动反算已知投影 EPSG（CGCS2000 3°/6° 带 4513–4554 / 4491–4512、
+//    西安 80、北京 54、UTM 32601–32760、Web Mercator 3857）
+new S3MViewer({
+  configUrl: './cgcs2000-city.scp',
+  autoProjectCrs: true,
+});
+
+// 3. 独立调用或注册自定义 EPSG 反算器（如接入 proj4 处理任意地方坐标系）
+import {
+  readSpatialReference,
+  applyAnchorOverride,
+  reprojectConfigToGeographic,
+  projectToLonLat,
+  isSupportedProjectedEpsg,
+  registerCrsConverter,
+} from 's3m-three';
+const ref = readSpatialReference(config);        // { crs, epsg, unit, wkt, isGeographic }
 const patched = applyAnchorOverride(config, { lon: 116.4581, lat: 39.9123 });
+const geo = projectToLonLat(4547, 500000, 2500000); // → { lon, lat }
+registerCrsConverter(99999, (x, y) => ({ lon: ..., lat: ... }));
 ```
 
-`applyAnchorOverride` 是纯函数：改写 `position`，并把 `geoBounds` 一起平移
-（地理数据按度，平面数据按等距圆柱近似从米换算成度），不修改入参。
-`S3MTileset.init()` 在 opt-in 时对它调用一次，因此 `getBounds()`、
-`usableGeoBounds()` 以及下游 fitBounds 都拿到一致的新框。
+`applyAnchorOverride` 与 `reprojectConfigToGeographic` 均为纯函数：改写 `position` 并同步平移/反算 `geoBounds`，不修改入参。
+`S3MTileset.init()` 在传了 `anchorOverride` 时优先应用手动锚点，否则在 `autoProjectCrs: true` 且 EPSG 受支持时自动反算。
 
 `S3MTileset.spatialRef` 是 getter（不占实例公共字段，避免挤掉
 `tileset-api-surface` 的快照），`init()` 后可读。非地理数据且未传
-`anchorOverride` 时 `init()` 会 `console.warn` 一次 —— 旧版会静默把米当度，
+`anchorOverride` / `autoProjectCrs` 时 `init()` 会 `console.warn` 一次 —— 旧版会静默把米当度，
 模型形状完全正常却整块落在错误位置，比报错更难查。数值口径保持不变（不变式 ①）。
 
 **边界**：`lon / lat / height` 非有限或超范围抛 `RangeError`；`height` 省略按 0。
-`anchorOverride` 只对 `configUrl` 单数据集简写生效；用 `datasets: [...]`
+`anchorOverride` / `autoProjectCrs` 只对 `configUrl` 单数据集简写生效；用 `datasets: [...]`
 时请在每个 `S3MDatasetOptions` 上单独指定，避免一个锚点搬走全部数据集。
 
 ---
@@ -1698,22 +1715,12 @@ console.log(tile.version, Object.keys(tile.geoPackage));
 
 **v3 骨架条目额外暴露 `obb`**（`GeoPackageEntry.obb`，局部 ENU 系的中心 + 三个半轴）。多骨架瓦片里每块 geode 范围各不相同，而 pageLOD 的包围球只取自其中一块，做按块剔除 / 贴地要用条目自带的这个。它是按 `skeletonStreamSize` 定位到「条目末尾 96 字节」读出来的，而不是靠猜——几何段与 OBB 之间可能还有对齐填充（实测高斯泼溅 / 点云多块瓦片里就有块比别的块多 4 字节），靠固定长度往后推会整条流错位，下一块骨架的名字长度会读到垃圾，报出来是「未知骨架标记」。
 
-**S3M 1.x 容器会被识别并抛错**，而不是抛一个看不懂的类型错误：
+**多容器自动分流与容器解压**：`parseS3MB` 自动识别三种载荷入口，无需调用方手工判定：
+- **S3M 1.x（`"s3m\0"` + zlib）**：自动交给 `parseS3M1` 解码几何、UV、启发式法线/顶点色、索引与 DXT 纹理；
+- **独立 `.spz`（Niantic NGSP v1 / v2 / v3，含 gzip 封装）**：自动交给 `parseSPZ` 解出 3DGS 位置、缩放、旋转、透明度与 0–3 阶球谐系数；
+- **S3MB v2 / v3 / v3.01**：支持 zlib、`compressedType = 2`（Gzip）、LZ4 Frame（`decompressLZ4Frame`）与 Zstd（通过 `setZstdDecompressor` 注入）；同时支持 v2 量化压缩顶点（`VertexTag = 2`）、非三角形图元（`triangulatePrimitive` 覆盖类型 5/6/8/9/10）、`instanceMode = 29` 管线双矩阵实例化、S3M 3.0 `PBRPass` + `tangent` + `secondColor` + `PageLOD.animations` 关键帧与骨骼蒙皮数据。
 
-```ts
-import { parseS3MB, S3MFormatError } from 's3m-three/core';
-
-try {
-  await parseS3MB(buf);
-} catch (e) {
-  if (e instanceof S3MFormatError) {
-    // e.permanent === true：格式层面的永久错误，重试没有意义
-    // 典型是 .s3m（OSGB 转的 SuperMapCache 瓦片，头 4 字节是魔数 "s3m\0" 而不是版本号）
-  }
-}
-```
-
-不识别的话，`s3m\0` 会被 float32 读成 1e-38 的「版本号」，接着把 zlib 头 `78 da cc bd` 当压缩长度，最终报 `RangeError: Invalid typed array length: 3184319096`——完全看不出是格式问题。`S3MTileset` 见到 `permanent` 就不退避重试，同类错误也只上报一次。
+当遇到未知魔数或损坏的格式头时，仍会抛出 `S3MFormatError`（`e.permanent === true`），`S3MTileset` 见到 `permanent` 不做无效重试且同类错误只上报一次。
 
 ### MeshOpt 压缩几何
 
@@ -1739,7 +1746,7 @@ bun run test:meshopt
 
 每块骨架还带一份原始流清单 `vertexPackage.meshOptInfo`（各语义的压缩字节数与解码后每点 stride），排查新数据时先看它，比对着十六进制猜快得多。
 
-**这两条 GS 流的量化格式还没标定**（4 字节 / 点，既不像 3 个 float，也不像明显四元数），所以渲染层目前只是把它们带到顶点属性上备用，没有接进真正的 splat 着色器。
+**两条 GS 流与球谐（SH）均已接通泼溅着色器**：`gsScale`（MeshOpt u8 log 量化 / Draco f32 直读）与 `gsRotation`（u8 归一化 / SPZ v1.1 smallest-three 自动残差判别 / Draco f32），以及 1–3 阶球谐属性（`sh` / `shDegree`，配合 `evaluateSHColor` 与 GPU 球谐数据纹理 `USE_SPLAT_SH`）均已完整接入 `SplatBuilder` / `SplatMaterial` 渲染链路。
 
 ### Draco 几何（点云与三角网格）
 
@@ -1761,22 +1768,48 @@ String descript        // {"PointCloudClassCode":2,"PointCloudIntensity":1,"Vert
 
 官方 SDK 的 `parseDracoSkeleton` 在这个分支上**解析不了同一个服务**：字段顺序里多了一个 `materialCount`，而且 `version === 3` 的判定对 v3.01 瓦片不成立。所以这里不能照官方实现抄。
 
-读偏的兜底是四重自校验（`payloadSize` 覆盖范围 / `dracoSize` / `"DRACO"` 魔数 / 骨架自带的 `skeletonStreamSize`）加单骨架 64M 点数上限。实测两个瓦片 5 个骨架逐字节一致；**这条路径尚未纳入 `tests/`**，改动 `core/Draco.ts` 前请拿真实瓦片复验。
+读偏的兜底是四重自校验（`payloadSize` 覆盖范围 / `dracoSize` / `"DRACO"` 魔数 / 骨架自带的 `skeletonStreamSize`，并自动兼容带与不带 `materialCount` 材质表的容器头）加单骨架 64M 点数上限，支持 `INT8/16/32`、`UINT8/16/32`、`FLOAT32/64` 等完整 Draco 数据类型以及网格 UV、`secondColor` 与材质绑定。回归测试覆盖在 `tests/unit/draco.test.ts` 与 `tests/unit/draco-spz-sh-s3m1.test.ts`。
 
-### 自定义 Wasm 解码器加载（Draco / Crunch）
+### 自定义解码器钩子与扩展工具
 
-默认情况下，Draco（约 266 KB）与 Crunch 纹理解码器均在首次遇到对应编码瓦片时按需动态 `import` 内置模块。若宿主应用希望改走自有 CDN、内网静态资源或共享同一份已加载的解码器实例，可在初始化瓦片前注入自定义加载函数（传 `null` 恢复内置懒加载）：
+除内置懒加载的 MeshOpt / Draco / Crunch 与零依赖纯 TS 解码器（LZ4 Frame、ETC1/ETC2、PVRTC 4bpp/2bpp、KTX2 容器、SPZ v1–v3、CGCS2000/UTM 投影反算）外，本包还导出以下可注入钩子与底层工具：
 
 ```ts
-import { setDracoDecoderLoader, setCrunchDecoderLoader } from 's3m-three/core';
+import {
+  setDracoDecoderLoader,
+  setCrunchDecoderLoader,
+  setZstdDecompressor,
+  setASTCDecoder,
+  setKTX2TranscoderLoader,
+  parseSPZ,
+  parseKTX2Container,
+  decodeKTX2,
+  decodeETC1,
+  decodeETC2RGB,
+  decodeETC2RGBA,
+  decodePVRTC4bpp,
+  decodePVRTC2bpp,
+  decompressLZ4Frame,
+  triangulatePrimitive,
+  evaluateSHColor,
+  S3MAnimationPlayer,
+  createAnimatedWaterMaterial,
+} from 's3m-three';
 
+// 自定义 Draco / Crunch Wasm 来源（传 null 恢复内置懒加载）
 setDracoDecoderLoader(async () => {
   const createModule = (await import('https://cdn.example.com/draco_decoder.mjs')).default;
   return createModule();
 });
-
 setCrunchDecoderLoader(async () => import('https://cdn.example.com/crunch_decoder.module.js'));
+
+// 可选：Zstd 解压、无硬件扩展时的 ASTC 软解、KTX2 内嵌 BasisU（ETC1S / UASTC）转码
+setZstdDecompressor((bytes) => zstdDecompress(bytes));
+setASTCDecoder((data, w, h, bx, by) => astcDecodeRGBA(data, w, h, bx, by));
+setKTX2TranscoderLoader((container) => basisTranscodeToRGBA(container));
 ```
+
+节点与骨骼动画由 `S3MAnimationPlayer` 驱动：当瓦片包含 `PageLOD.animations`（`nodes` / `skins` / `keyframeAnimations`）时，`buildTileObjects` 自动挂载 `group.userData.animationPlayer`，并由 `S3MViewer.renderFrame` 逐帧推进（也可在裸 three 场景中手动调用 `player.update(dt)` / `player.evaluate(t)`）。
 
 ### `S3MTileset`
 
@@ -1959,10 +1992,8 @@ viewer.flushOverrides();
 
 ## 已知限制
 
-- **实例化单体（`instanceMode` 16 / 17）**：白模中较常见（`pickInfo` 里给的是 `instanceIds` 而不是 `batchId`）。目前支持正常网格渲染，单体级操作（`setFeatureStyle` / `filterByField` / `elevateByField`）与 GPU 单体拾取走的都是 `aBatchId`，对实例化几何暂不生效。
-- **切线（TANGENT）顶点流不参与法线贴图**：着色器目前未接入切线空间法线贴图通道，TANGENT 顶点流直接跳过不解码；带 TANGENT 的模型可正常着色渲染，不受影响。
-- **骨骼动画未挂接驱动**：S3M 数据中的骨骼动画元信息与 JSON 已解析，但目前未接入逐帧骨骼驱动。
-- **KTX2 纹理未内置**：S3M 官方 `pixelFormat` 枚举与主流 iServer 服务不包含 KTX2 / Basis 压缩纹理，当前未内置 `basis_transcoder.wasm` 转码。
+- **实例化单体（`instanceMode` 16 / 17）**：白模中较常见（`pickInfo` 里给的是 `instanceIds` 而不是 `batchId`）。目前支持正常网格渲染，单体级操作（`setFeatureStyle` / `filterByField` / `elevateByField`）与 GPU 单体拾取走的都是 `aBatchId`，对 16 / 17 实例化几何暂不生效（`instanceMode = 29` 管线实例化已展开合并，支持完整样式与拾取）。
+- **外部解码器钩子（Zstd / BasisU / 软解 ASTC）**：内置零依赖链路已覆盖 zlib / Gzip / LZ4 Frame、DXT / CRN / WebP / ETC1 / ETC2 / PVRTC、KTX2 容器（None / ZLIB + Raw / BC1–BC3 / ETC2）与 WebGL2 硬件 ASTC；遇到 Zstd 载荷、KTX2 内嵌 BasisU（ETC1S / UASTC）或在缺 ASTC 硬件扩展的设备上需软解 ASTC 时，请分别通过 `setZstdDecompressor` / `setKTX2TranscoderLoader` / `setASTCDecoder` 按需注入。
 - **多数据集跨城市叠加精度**：跨城市广域（数十公里以上）多个不同中心的数据集叠加受 WebGL 单精度 float32 深度和位置精度限制，建议同场景数据集位于同一城市量级内（几公里内）。
 
 ---

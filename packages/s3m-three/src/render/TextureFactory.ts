@@ -97,9 +97,14 @@ export function setMaxTextureSize(n: number): void {
  * 移动端大多没有 s3tc，自动回退 Worker 解码成 RGBA 上传，行为同旧版。
  */
 let compressedTexturesSupported = false;
+let astcTexturesSupported = false;
 
 export function setCompressedTexturesSupported(v: boolean): void {
   compressedTexturesSupported = v;
+}
+
+export function setAstcTexturesSupported(v: boolean): void {
+  astcTexturesSupported = v;
 }
 
 export interface DecodedTexture {
@@ -229,6 +234,29 @@ export async function createTexture(
   opts: TextureCreateOptions = {}
 ): Promise<DecodedTexture> {
   if (!tex || !tex.width || !tex.height) return { texture: null, decoded: 'empty' };
+
+  // ASTC 硬件直传：当宿主支持 WEBGL_compressed_texture_astc 且非 flipY 时直接构造 CompressedTexture
+  if (
+    astcTexturesSupported &&
+    !tex.flipY &&
+    tex.compressType >= 37808 &&
+    tex.compressType <= 37821 &&
+    tex.data &&
+    tex.data.byteLength > 0
+  ) {
+    const ct = new THREE.CompressedTexture(
+      [{ data: tex.data, width: tex.width, height: tex.height }],
+      tex.width,
+      tex.height,
+      tex.compressType as THREE.CompressedPixelFormat,
+      THREE.UnsignedByteType
+    );
+    ct.needsUpdate = true;
+    const configured = configure(ct, true, opts);
+    configured.generateMipmaps = false;
+    configured.minFilter = THREE.LinearFilter;
+    return { texture: configured, decoded: 'astc(c)' };
+  }
 
   // 图集纹理（flipY 的原始 DXT 图集 / AtlasPack 拼出来的 RGBA 大图 / leaf 组合画布）都必须
   // 关 GPU mip，层级由 StyleMaterial.s3mAtlasUnit 的内联金字塔自己算。

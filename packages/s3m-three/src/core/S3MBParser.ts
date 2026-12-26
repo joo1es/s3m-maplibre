@@ -9,14 +9,21 @@
  *   2. 修复了官方 v3 非压缩分支把整个 ArrayBuffer（含文件头）当数据流的缺陷。
  *   3. Draco 点云 / MeshOpt 几何压缩都用内联 wasm 解码器还原，与标准骨架同路输出。
  */
-import { BinaryReader, defaultInflate, pushVertexAttr as pushAttr, safeJson } from './BinaryReader.js';
+import { BinaryReader, pushVertexAttr as pushAttr, safeJson } from './BinaryReader.js';
+import { decompressPayload, type DecompressFn, type InflateFn } from './Decompress.js';
 import { describeImageSize, isSaneImageSize } from './imageLimits.js';
 import { parseDracoGeometry, setDracoDecoderLoader } from './Draco.js';
 import { setCrunchDecoderLoader } from './CRNDecode.js';
 import { parseMeshOptGeometry } from './MeshOpt.js';
 export { setDracoDecoderLoader, setCrunchDecoderLoader };
+export { setZstdDecompressor, decompressLZ4Frame, type DecompressFn, type InflateFn } from './Decompress.js';
+export { parseSPZ, isSPZBuffer } from './SPZParser.js';
+export { setKTX2TranscoderLoader, parseKTX2Container, decodeKTX2 } from './KTX2Decode.js';
+export { setASTCDecoder } from './TextureDecode.js';
+export { projectToLonLat, isSupportedProjectedEpsg, registerCrsConverter } from './CrsProjection.js';
 import { applyCustomAttributeSemantics } from './CustomAttributes.js';
 import { isS3M1Buffer, parseS3M1 } from './S3M1Parser.js';
+import { isSPZBuffer, parseSPZ } from './SPZParser.js';
 import type { DegradationKind } from './degradations.js';
 import type {
   BoundingBox,
@@ -55,11 +62,11 @@ const AttrTypeSize: Record<number, number> = { 0: 4, 1: 4, 2: 8, 3: 2 };
  */
 const AttrTypeDType: Record<number, 'f32' | 'f64' | 'u16'> = { 0: 'f32', 1: 'f32', 2: 'f64', 3: 'u16' };
 
-export type InflateFn = (data: Uint8Array) => Promise<Uint8Array> | Uint8Array;
-
 export interface ParseOptions {
-  /** 自定义解压实现，默认用 DecompressionStream('deflate')；Node 下传 zlib.inflateSync */
+  /** 自定义 zlib 解压实现，默认用 DecompressionStream('deflate')；Node 下传 zlib.inflateSync */
   inflate?: InflateFn;
+  /** 自定义通用容器解压（覆盖全部非 0 的 compressedType，如 gzip / LZ4 / Zstd） */
+  decompress?: DecompressFn;
   /** 逐段追踪偏移，调试解析用 */
   trace?: (section: string, detail?: unknown, offset?: number) => void;
   /** config.json 声明的顶点属性描述清单（用于语义重映射与维度判定） */
@@ -103,7 +110,15 @@ function parsePageLOD(r: BinaryReader, version: number): PageLOD {
   const geodeCount = r.u32();
   for (let i = 0; i < geodeCount; i++) pageLod.geodes.push(parseGeode(r));
 
-  if (version >= 3) r.string(); // 动画 JSON，暂不解析
+  if (version >= 3) {
+    const animStr = r.string();
+    if (animStr) {
+      const parsed = safeJson(animStr);
+      if (parsed && typeof parsed === 'object') {
+        pageLod.animations = parsed as PageLOD['animations'];
+      }
+    }
+  }
 
   return pageLod;
 }
@@ -257,12 +272,15 @@ export function parseVertexAttrExtension(r: BinaryReader, vp: VertexPackage): Ve
   return attrs;
 }
 
-function parseTangent(r: BinaryReader): void {
+function parseTangent(r: BinaryReader, vp: VertexPackage): void {
   const n = r.u32();
   if (n <= 0) return;
   const dim = r.u16();
-  r.u16();
-  r.skip(n * dim * 4);
+  const stride = r.u16();
+  if (n > MAX_VERTICES || dim < 3 || dim > 4) {
+    throw new Error(`[s3m] 切线数据包异常：count=${n} dim=${dim}`);
+  }
+  pushAttr(vp, 'tangent', r.bytes(n * dim * 4), dim, stride || dim * 4);
 }
 
 function parseStandardSkeleton(r: BinaryReader, vp: VertexPackage, version: number, options?: ParseOptions): void {
@@ -281,7 +299,113 @@ function parseStandardSkeleton(r: BinaryReader, vp: VertexPackage, version: numb
     vp.customVertexAttribute = descript ? safeJson(descript) : options?.vertexAttributeDescript;
     applyCustomAttributeSemantics(vp, extAttrs, options?.vertexAttributeDescript);
     r.align4();
-    parseTangent(r);
+    parseTangent(r, vp);
+  }
+}
+
+function octDecodeI16(x: number, y: number, out: Float32Array, o: number): void {
+  let px = x;
+  let py = y;
+  const z = 1 - Math.abs(px) - Math.abs(py);
+  if (z < 0) {
+    const t = (1 - Math.abs(py)) * (px < 0 ? -1 : 1);
+    py = (1 - Math.abs(px)) * (py < 0 ? -1 : 1);
+    px = t;
+  }
+  const len = Math.hypot(px, py, z) || 1;
+  out[o] = px / len;
+  out[o + 1] = py / len;
+  out[o + 2] = z / len;
+}
+
+/** S3MB v2 量化压缩顶点（CompressOption.VERTEX = 1）：min + i16 * scale → Float32 */
+function parseCompressVertex(r: BinaryReader, vp: VertexPackage): void {
+  const count = r.u32();
+  vp.verticesCount = count;
+  if (count === 0) return;
+  const dim = r.u16();
+  r.u16(); // stride
+  if (count > MAX_VERTICES || dim < 1 || dim > 4) {
+    throw new Error(`[s3m] v2 压缩顶点数据包异常：count=${count} dim=${dim}`);
+  }
+  const scale = r.f32();
+  const minX = r.f32();
+  const minY = r.f32();
+  const minZ = r.f32();
+  const minW = r.f32();
+  const mins = [minX, minY, minZ, minW];
+
+  const raw = r.bytes(count * dim * 2);
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out = new Float32Array(count * dim);
+  for (let i = 0; i < count; i++) {
+    const base = i * dim;
+    for (let c = 0; c < dim; c++) {
+      const q = dv.getInt16((base + c) * 2, true);
+      out[base + c] = mins[c]! + q * scale;
+    }
+  }
+  pushAttr(vp, 'position', new Uint8Array(out.buffer), dim, dim * 4);
+}
+
+/** S3MB v2 压缩法线（CompressOption.NORMAL = 2）：2 × int16 八面体编码 → Float32 单位法线 */
+function parseCompressNormal(r: BinaryReader, vp: VertexPackage): void {
+  const count = r.u32();
+  if (count <= 0) return;
+  r.u16(); // normalDimension
+  r.u16(); // normalStride
+  if (count > MAX_VERTICES) {
+    throw new Error(`[s3m] v2 压缩法线数量异常：count=${count}`);
+  }
+  const raw = r.bytes(count * 4);
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const ox = dv.getInt16(i * 4, true) / 32767;
+    const oy = dv.getInt16(i * 4 + 2, true) / 32767;
+    octDecodeI16(ox, oy, out, i * 3);
+  }
+  pushAttr(vp, 'normal', new Uint8Array(out.buffer), 3, 12);
+}
+
+/** S3MB v2 压缩纹理坐标（CompressOption.TEXCOORD = 16）：min + i16 * scale + 可选 TexCoordZ */
+function parseCompressTexCoord(r: BinaryReader, vp: VertexPackage): void {
+  const count = r.u16();
+  r.skip(2);
+  for (let i = 0; i < count; i++) {
+    const bNeedTexCoordZ = r.u8();
+    r.skip(3);
+    const n = r.u32();
+    const dim = r.u16();
+    r.u16(); // stride
+    if (n > MAX_VERTICES || dim < 1 || dim > 4) {
+      throw new Error(`[s3m] v2 压缩纹理坐标异常：count=${n} dim=${dim}`);
+    }
+    const scale = r.f32();
+    const minX = r.f32();
+    const minY = r.f32();
+    const minZ = r.f32();
+    const minW = r.f32();
+    const mins = [minX, minY, minZ, minW];
+
+    const raw = r.bytes(n * dim * 2);
+    r.align4();
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const out = new Float32Array(n * dim);
+    for (let v = 0; v < n; v++) {
+      const base = v * dim;
+      for (let c = 0; c < dim; c++) {
+        out[base + c] = mins[c]! + dv.getInt16((base + c) * 2, true) * scale;
+      }
+    }
+    pushAttr(vp, i === 0 ? 'uv' : `uv${i + 1}`, new Uint8Array(out.buffer), dim, dim * 4);
+
+    if (bNeedTexCoordZ) {
+      const zBytes = r.bytes(n * 4);
+      if (i === 0) {
+        pushAttr(vp, 'TextureCoordMatrix', zBytes, 1, 4, 0, undefined, 'f32');
+      }
+    }
   }
 }
 
@@ -289,17 +413,17 @@ function parseCompressedSkeleton(r: BinaryReader, vp: VertexPackage, version: nu
   const flags = r.u32();
   vp.compressOptions = flags;
 
-  if (flags & CompressOption.VERTEX) throw new Error('[s3m] 顶点量化压缩（v2 旧式）暂未实现');
-  parseVertex(r, vp);
+  if (flags & CompressOption.VERTEX) parseCompressVertex(r, vp);
+  else parseVertex(r, vp);
 
-  if (flags & CompressOption.NORMAL) throw new Error('[s3m] 法线压缩（v2 旧式）暂未实现');
-  parseNormal(r, vp);
+  if (flags & CompressOption.NORMAL) parseCompressNormal(r, vp);
+  else parseNormal(r, vp);
 
   parseVertexColor(r, vp);
   parseSecondColor(r, vp);
 
-  if (flags & CompressOption.TEXCOORD) throw new Error('[s3m] 纹理坐标压缩（v2 旧式）暂未实现');
-  parseTexCoord(r, vp);
+  if (flags & CompressOption.TEXCOORD) parseCompressTexCoord(r, vp);
+  else parseTexCoord(r, vp);
 
   if (flags & CompressOption.TEXCOORD_IS_W) vp.textureCoordIsW = true;
   parseInstanceInfo(r, vp, version);
@@ -701,7 +825,7 @@ export async function parseS3MB(arrayBuffer: ArrayBuffer, options: ParseOptions 
   // 头当压缩长度，最后报出 RangeError: Invalid typed array length 这种看不出根因的错。
   // 容器与结构标定见 S3M1Parser.ts。
   if (isS3M1Buffer(arrayBuffer)) return parseS3M1(arrayBuffer, options);
-  const inflate = options.inflate ?? defaultInflate;
+  if (isSPZBuffer(arrayBuffer)) return parseSPZ(arrayBuffer);
   const trace = options.trace;
   const r = new BinaryReader(arrayBuffer);
 
@@ -714,12 +838,11 @@ export async function parseS3MB(arrayBuffer: ArrayBuffer, options: ParseOptions 
 
   const payload = new Uint8Array(arrayBuffer, r.base + r.offset, compressedSize);
 
-  let raw: Uint8Array;
-  if (version >= 3 && compressedType === 0) {
-    raw = payload;
-  } else {
-    raw = await inflate(payload);
-  }
+  const raw = await decompressPayload(payload, compressedType, {
+    inflate: options.inflate,
+    decompress: options.decompress,
+    allowUncompressed: version >= 3,
+  });
 
   const t = new BinaryReader(raw.buffer as ArrayBuffer, raw.byteOffset ?? 0, raw.byteLength);
 

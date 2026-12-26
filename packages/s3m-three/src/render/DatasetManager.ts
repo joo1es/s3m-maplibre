@@ -48,6 +48,8 @@ export function normalizeDatasetOptions(options: S3MViewerOptions): S3MDatasetOp
       // 图层级锚点只给单数据集简写用：多数据集时逐个在 datasets 里指定，
       // 否则一个锚点会把所有（含正常经纬度）数据集一起搬走。
       ...(options.anchorOverride ? { anchorOverride: options.anchorOverride } : {}),
+      ...(options.autoProjectCrs !== undefined ? { autoProjectCrs: options.autoProjectCrs } : {}),
+      ...(options.waterAnimation !== undefined ? { waterAnimation: options.waterAnimation } : {}),
     }];
   return [];
 }
@@ -62,6 +64,8 @@ export interface S3MDatasetOptions {
    * 默认关闭，不传时 config 与锚点的解析与旧版逐字一致。见 S3MTilesetOptions.anchorOverride。
    */
   anchorOverride?: AnchorOverride;
+  /** 自动反算受支持的投影坐标系（默认 false），见 S3MTilesetOptions.autoProjectCrs */
+  autoProjectCrs?: boolean;
   visible?: boolean;
   maxTiles?: number;
   /** 该数据集驻留三角形总数的软上限（默认跟随图层级设置；都不传则不限制） */
@@ -95,6 +99,8 @@ export interface S3MDatasetOptions {
    * 见 `S3MTilesetOptions.waterEffect`。
    */
   waterEffect?: boolean;
+  /** 开启内置动态波纹水面着色器（默认 false），见 S3MTilesetOptions.waterAnimation */
+  waterAnimation?: boolean;
   /** 非阻塞初始化：解析完 config 即返回，首块根瓦片异步流式加载。见 `S3MTilesetOptions.nonBlockingInit`。 */
   nonBlockingInit?: boolean;
   /**
@@ -370,6 +376,7 @@ export class DatasetManager {
     const tileset = new S3MTileset({
       configUrl: ds.configUrl,
       anchorOverride: ds.anchorOverride,
+      autoProjectCrs: ds.autoProjectCrs,
       maxTiles: ds.maxTiles ?? maxTiles,
       maxConcurrent: maxConcurrent,
       concurrencyPool: this.concurrencyPool,
@@ -398,6 +405,7 @@ export class DatasetManager {
       useWorker: ds.useWorker,
       // 水面特效：该数据集显式开启才多读一个 .water 附件
       waterEffect: ds.waterEffect,
+      waterAnimation: ds.waterAnimation,
       nonBlockingInit: ds.nonBlockingInit,
       bakeMercator: ds.bakeMercator ?? this.defaultBakeMercator,
       compressAttributes: ds.compressAttributes ?? this.defaultCompressAttributes,

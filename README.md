@@ -44,7 +44,7 @@ iServer / 本地目录  →  .scp 配置 + .s3mb 瓦片
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| S3MB 解析 | ✅ | v2.0 / v3.0 / v3.01，官方样例与线上服务字节级对齐；v1.x（OSGB 缓存）见下方「核心格式逆向与标定说明」 |
+| S3MB 解析 | ✅ | v2.0 / v3.0 / v3.01（含 v2 量化压缩 `VertexTag=2`、zlib / Gzip / LZ4 Frame 容器解压与 `setZstdDecompressor` 钩子）；v1.x（OSGB 缓存 `.s3m`）见下方「核心格式逆向与标定说明」 |
 | S3MBLOCK 纹理分包 | ✅ 完整 | 支持单文件 `.s3mblock` 瓦片容器、内嵌图集拼图合批、细级 LOD 外部 `.texblock` 及 pack 批量合并请求（`extratiles`）、多精灵组合画布动态装配与 UV 自动重映射 |
 | MeshOpt 几何压缩 | ✅ | v3 默认压缩方式，浏览器内 wasm 解码，按需加载 |
 | LOD 渐进加载 | ✅ | 支持 `Distance_From_EyePoint` / `Pixel_Size_OnScreen`；线上高斯泼溅与点云用的 `rangeMode = 2`（规范枚举里没有这一档）按屏幕尺寸近似处理，可用 `lodRangeScale` 收放 |
@@ -72,7 +72,8 @@ iServer / 本地目录  →  .scp 配置 + .s3mb 瓦片
 | 手势期间静默 | ✅ | 默认开启（`calmWhileInteracting`，传 `false` 可退回边拖边细化）：用户拖拽 / 缩放 / 旋转进行中时暂停新瓦片入队并跳过淡入，松手自动补齐。拖拽时不再和解析 / 纹理上传抢主线程，解决「边拖边加载」的卡顿；程序驱动的镜头动画（`flyTo`）不受影响 |
 | 加载期时间切片 | ✅ | 默认开启（`loadSliceBudgetMs: 8`）：瓦片落地链（解块图集 → 建几何 → 建纹理 → 编译着色器）按帧预算让出主线程，避免单块瓦片冻结页面 1 秒以上；总加载时长不变，但加载全程可拖拽、可点击。块图集的 DXT 解块与逐瓦片纹理解码都已下放 Worker |
 | 等待空闲 / 截图就绪 | ✅ | `isIdle()` 与 `waitForIdle(options?)`：联合判定底图就绪、瓦片下载/初始化/提交闸门（`heldCommits`）、分带纹理上传与瓦片淡入全部稳定；等待期间用户拖拽支持 `onInteract: 'reset'`（默认，重置计时并等松手后新视口载完，结果标记 `interacted: true`）与 `'abort'`（立刻返回 `'interrupted'`），配合 `AbortSignal` 适合智能体自动截图 |
-| 实例化几何 | ✅ | `instanceMode` 16 / 17 |
+| 实例化几何 | ✅ | `instanceMode` 16 / 17 / 29（含管线双矩阵拉伸实例化 `InstancePipe` 与拾取/样式联动） |
+| 非三角形图元 | ✅ | 独立三角形（4）、三角条带（5）、三角扇（6）、四边形条带（8）、四边形列表（9）、多边形（10）统一三角化，点（1）与棱线包（13）走独立路径 |
 | 正交投影 | ✅ | 可选开关（`projection: 'orthographic'`），默认透视；兼容 MapLibre v5/v6 与 Mapbox 3.x，正交时底图 / 地形 / marker 需 App 退出，见[正交投影](#正交投影) |
 | 可调光照 | ✅ | `setLight()` / `getLight()` 支持动态调整环境光与主平行光的颜色、强度、方位角与高度角，支持 `headlamp`（跟随视角）与 `fixed`（太阳固定世界方位）模式 |
 | 服务鉴权 | ✅ | `authenticate` 钩子：内核发出的全部请求（配置 / 瓦片 / 子图集 / 棱线缓存 / 属性查询）统一改写 URL（加 `?token=`）或附加请求头，支持异步换 token 与 401/403 续期上下文 `{ attempt, lastStatus }`，见[服务鉴权](#服务鉴权authenticate) |
@@ -82,17 +83,19 @@ iServer / 本地目录  →  .scp 配置 + .s3mb 瓦片
 | 瓦片级放置（切平面尺度校正） | ✅ | `perTilePlacement`（默认开启）：逐瓦片按自身中心纬度计算墨卡托尺度并自动反解拾取坐标，消除大跨度（跨数十至数百公里）下单一切平面带来的米级至公里级尺度累积误差；支持传 `false` 回退旧版行为 |
 | 全球精确墨卡托烘焙 | ✅ | `bakeMercator`：逐顶点烘焙精确 Web 墨卡托偏移，消除全球大尺度（跨数十至数百公里单瓦片）内部视差游动（呼吸效应）。根半径 > 25 km 自动开启，<= 25 km 保持旧版逐字节一致 |
 | WGS84 椭球投影与各向异性校正 | ✅ | `GeoAdapter` 全面采用 WGS84 椭球模型，将米 ↔ 墨卡托/经纬度换算拆分为东西向（卯酉圈 $N$）与南北向（子午圈 $M$）双标量，彻底消除 0.4%~0.67% 的各向异性形变与大尺度米级系统漂移 |
-| 非地理 / 平面工程坐标系 | ✅ | `anchorOverride`：给只有局部米坐标的数据（`.scp` 里 `position.unit=Meter`、`crs=epsg:0`，如官方 3DGS `sculpture.scp`）显式指定经纬度锚点，连 `geoBounds` 一起搬，不再把米当度静默摆错位置；`tileset.spatialRef` 可读原始 crs / unit / WKT。默认关闭，不传时行为与旧版逐字一致，但非地理数据会明确告警。库不做 EPSG 反算，投影由生产端负责 |
-| 纹理变换与寻址 | ✅ | 支持 `texmodmatrix` 仿射变换与 `addressmode` |
-| DXT / WebP 纹理 | ✅ | |
-| 骨骼动画 | ❌ | 未实现：LODPackage 上的 animations JSON 直接跳过不解析，官方 JS SDK 同样只读偏移不驱动 |
+| 非地理 / 平面工程坐标系 | ✅ | 支持 `anchorOverride` 手动指定经纬度锚点；也提供可选 `autoProjectCrs: true`（默认关闭）与纯函数 `projectToLonLat` / `registerCrsConverter`，零依赖内置 CGCS2000（3°/6° 带）、西安 80、北京 54、UTM 南北带与 Web Mercator（EPSG:3857）反算；`tileset.spatialRef` 可读原始 crs / unit / WKT |
+| 纹理变换与寻址 | ✅ | 支持 `texmodmatrix` 仿射变换、`addressmode` 与非图集多纹理叠加（`S3M_PLAIN_SEC`） |
+| 压缩与原始纹理 | ✅ | DXT1/3/5、CRN、WebP、ETC1、ETC2（RGB8 / RGBA8 EAC / Punchthrough）、PVRTC 4bpp/2bpp、ASTC（WebGL2 硬件直传 + `setASTCDecoder` 软解钩子），以及 Luminance / Alpha / RGB565 / RGB32F / RGBA32F 扩展原始格式 |
+| S3M 3.0 PBR 材质与切线 | ✅ | 解析 `PBRPass`（Metallic-Roughness / Specular-Glossiness）、`normalMap`、`aoMap`、`emissiveMap`、`tangent` 顶点流与 `secondColor` |
+| 节点与骨骼动画 | ✅ | 解析 S3MB `PageLOD.animations`（`nodes` / `skins` / `keyframeAnimations`），通过 `S3MAnimationPlayer` 驱动节点平移 / 四元数 SLERP / 缩放关键帧与 `THREE.SkinnedMesh` 蒙皮骨骼 |
+| 水面效果 | ✅ | 默认解析 `*.water` 附件并着纯色；可选 `waterAnimation: true`（默认关闭）启用内置双层法线波纹 + 菲涅尔高光动态水面着色器（`createAnimatedWaterMaterial`） |
 | 深度策略 | ✅ | `depthMode` 支持 `'scene'`（保留宿主深度，默认，离散建筑/管线被地形遮挡）、`'clear'`（先清深度再画，贴地倾斜摄影/开挖/大范围 DEM 化模型消除共面 z-fighting）、`'auto'`（按 ground / OSGB 倾斜摄影自动推断） |
 | 深度遮挡 | ✅ | **深度来源可替换**：本层全程不清深度缓冲（`autoClear = false`），谁写了更近的深度谁就遮挡建筑。地形只是其中一个来源（宿主 `setTerrain` + DEM，山体挡楼）；自带物理地表代理（`ground.occlude`）是另一个来源，能把地下结构真正切掉，两者可叠加 |
-| Draco 压缩几何 | ✅ 点云/网格 | v3.01 点云与三角网格（TRIANGULAR_MESH）分支已解码（内联 wasm、按需加载，点云解出分类码/强度/权重，网格逐面解出索引与法线交由 THREE.Mesh 渲染）；容器与规范描述对不上，按真实瓦片标定，见[核心格式标定说明](#核心格式逆向与标定说明) |
-| 高斯泼溅服务（`3DGaussianSplatting`） | ✅ 完整 | MeshOpt / Draco 两种压缩都走正常泼溅路径：前者是已标定的 u8 log 量化，后者是无损 f32 直读；支持各向异性高斯片、协方差计算、深度排序与点选拾取 |
-| SuperMapCache / S3M 1.x（`.s3m`） | ✅ | 几何、UV、索引、DXT1 纹理、整棵 LOD 树都能解；瓦片是 `s3m\0` + zlib 的老容器，走独立解析器 `core/S3M1Parser.ts`。见[线上服务的三种发布形态](#线上服务的三种发布形态) |
+| Draco 压缩几何 | ✅ 点云/网格 | v3.01 点云与三角网格（`TRIANGULAR_MESH`）完整解码（内联 wasm、按需加载，覆盖 `INT8/16/32` 与 `FLOAT64` 等全数据类型；点云解出分类码/强度/权重，网格解出索引/法线/UV/`secondColor`/可选材质表交由 `THREE.Mesh` 渲染）；见[核心格式标定说明](#核心格式逆向与标定说明) |
+| 高斯泼溅服务（`3DGaussianSplatting`） | ✅ 完整 | 支持 MeshOpt（u8 log 量化 + SPZ v1.1 smallest-three 自动判别）、Draco（f32 直读）与独立 `.spz`（Niantic NGSP v1/v2/v3）三种来源；支持各向异性高斯片、1–3 阶球谐（SH）视角相关色彩、协方差投影、深度排序与点选拾取 |
+| SuperMapCache / S3M 1.x（`.s3m`） | ✅ | 几何、UV、法线/顶点色启发式提取、索引、DXT1 纹理、整棵 LOD 树都能解；瓦片是 `s3m\0` + zlib 的老容器，走独立解析器 `core/S3M1Parser.ts`。见[线上服务的三种发布形态](#线上服务的三种发布形态) |
 | CRN 纹理（`compressType` 26 / 27 / 38001 / 50000） | ✅ | 内联 crunch wasm 转 DXT 后走同一套解码，只在遇到时懒加载；已在 SuperMap Online 公有服务实测 |
-| KTX2 纹理 | — | S3M 官方 `pixelFormat` 枚举里没有这个值，属于「不会遇到」而不是「不支持」 |
+| KTX2 纹理 | ✅ 容器 + 钩子 | 内置 KTX2 容器解析（支持 None / ZLIB / ZSTD 超压缩与 Raw / BC1–BC3 / ETC2 直接解码），BasisU（ETC1S / UASTC）可通过 `setKTX2TranscoderLoader` 接入自定义转码器 |
 
 ---
 
@@ -418,8 +421,8 @@ function tick() {
 
 这三个常被问到，结论分别不同：
 
-**Draco 压缩几何 —— 已支持（v3.01 点云分支）。**
-接法与 MeshOpt 一致：内联 wasm 解码器（约 266KB）、只在骨架走到 Draco 标记时动态 `import`、解码后并入同一套 attribute 组装，点云按 `primitiveType = 1` 交给 `THREE.Points` 渲染；分类码 / 强度 / 权重三种自定义属性一并解出来。
+**Draco 压缩几何 —— 已支持（v3.01 点云 + 三角网格全分支）。**
+接法与 MeshOpt 一致：内联 wasm 解码器（约 266KB）、只在骨架走到 Draco 标记时动态 `import`、解码后并入同一套 attribute 组装：点云按 `primitiveType = 1` 交给 `THREE.Points` 渲染（分类码 / 强度 / 权重一并解出），三角网格（`TRIANGULAR_MESH`）完整解出索引、法线、UV、`secondColor` 与可选材质表交给 `THREE.Mesh` 渲染，并覆盖 `INT8/16/32`、`FLOAT64` 等完整 Draco 属性数据类型。
 
 **但容器是按真实瓦片逐字节标定的，规范里 Draco 分支的描述和实际数据对不上。**标定出的字段顺序（偏移以骨架 tag 字段之后为 0）：
 
@@ -439,9 +442,7 @@ f64  obb[12]           // 不在这段里读，由骨架条目统一按「条目
 1. `descript` 的值是「该属性在自定义 uid 数组里的**下标**」，不是分量数（`VertexWeight→0`、`Intensity→1`、`ClassCode→2`）。
 2. **官方 SDK 这条路径解析不了同一个服务**：`parseDracoSkeleton` 的字段顺序里多了一个 `materialCount`，而且 `version === 3` 的判定对 v3.01 瓦片不成立。所以这个分支不能照官方实现抄，只能以实测为准。
 
-读偏的兜底是四重自校验：`payloadSize` 覆盖范围、`dracoSize`、`"DRACO"` 魔数、以及骨架条目自带的 `skeletonStreamSize`；另有单骨架点数上限（64M）防止把头读错时开出天文数字的缓冲。实测两个瓦片 5 个骨架逐字节一致。
-
-这一轮的回归测试还没补进 `tests/`（目前只有排查用的探针脚本），是下一步要收的尾。
+读偏的兜底是四重自校验：`payloadSize` 覆盖范围、`dracoSize`、`"DRACO"` 魔数、以及骨架条目自带的 `skeletonStreamSize`（含对可选 `materialCount` 头的魔数探测）；另有单骨架点数上限（64M）防止把头读错时开出天文数字的缓冲。点云与三角网格回归测试均已入库（`tests/unit/draco.test.ts` 与 `tests/unit/draco-spz-sh-s3m1.test.ts`）。
 
 **CRN 纹理 —— 已支持，并在真实服务上验过。**
 `packages/s3m-three/src/vendor/crunch_decoder.module.js`（crunch 的 emscripten 胶水，wasm 内联成 base64，只在真的遇到 CRN 时动态 import）把 CRN 转回 DXT 块，再走现成的 DXT1/3/4/5 解码；具体是 DXT1 还是 DXT5 由 CRN 头部给出。判定逻辑收敛在 `packages/s3m-three/src/core/TextureFormat.ts`，单测钉死 25 条断言。
@@ -465,8 +466,8 @@ bun run probe:crn -- --crn https://host/iserver/services/svc/rest/realspace/data
 
 探针会对每张 CRN 纹理报告「尺寸是否与纹理头一致 / 解出的色数 / 邻域粗糙度」，并打一张 ASCII 灰度预览，用来判断熵解码是否真的解对了（解错会是一屏噪声）。已跑过的数据：`3D-BianDianZhan3`（512²，v3.00）、`3D-BIMTreeModel` / `3D-local3DCache-SubwayStationCombined`（32² / 64²，v3.01）、`3D-scyx`（1024²），除「数据本身标错」外全部尺寸吻合、预览有真实结构。
 
-**KTX2 —— 不是「不支持」，是 S3M 里基本不会出现。**
-官方 `S3MPixelFormat` 枚举（`1/2/3/4/5/6/7/10/11/12/13/14/17…21/25/26/27/28`）里没有 KTX2 / Basis 的条目，iServer 也不会发。真要支持，得自己引入 `basis_transcoder.wasm` 并把 KTX2 容器转成 RGBA32 或 DXT，但那是给「别人转成 KTX2 再塞进 S3M」的场景准备的，没有数据样本可测。
+**KTX2 / ETC / PVRTC / ASTC —— 已完整接通。**
+内置纯 TS 的 ETC1 / ETC2（RGB8 / RGBA8 EAC / Punchthrough）、PVRTC 4bpp/2bpp 解码器与 KTX2 容器解析器（支持 None / ZLIB / ZSTD 超压缩与 Raw / BC1–BC3 / ETC2 载荷直解）；ASTC 在 WebGL2 支持 `WEBGL_compressed_texture_astc` 时直接硬件直传，缺失扩展时可通过 `setASTCDecoder` 注入软解器；KTX2 内嵌 BasisU（ETC1S / UASTC）可通过 `setKTX2TranscoderLoader` 接入自定义转码器。
 
 共同前提：**要有样例数据**。3DGS 的 `gsScale` / `gsRotation` 量化格式已从官方 Worker 成功逆向标定（`log` 量化尺度与四元数恢复），已完整支持高斯椭球体投影、协方差计算与相机视角深度排序（`core/GaussianSplat.ts` 与 `viewer/SplatLayer.ts`）。
 
@@ -540,9 +541,11 @@ iServer 现在默认用 MeshOpt 压几何（`VertexTag = 2`），瓦片里的顶
 
 | primitiveType | 含义 | 画法 |
 |---|---|---|
+| 1 | 点云 / 高斯泼溅 | `Points` / 实例化 3DGS |
 | 4 | 独立三角形 | `Mesh` |
+| 5 / 6 / 8 / 9 / 10 | 三角条带 / 三角扇 / 四边形条带 / 四边形列表 / 多边形 | `triangulatePrimitive()` 自动三角化为 `Mesh` |
 | 13 | **数据自带的棱线包**（规范里没写，实测就是建筑轮廓线） | `LineSegments` |
-| 其他 | 点 / 线 / 条带 | 跳过 |
+| 其他 | 未定义线型 | 跳过 |
 
 把 13 当三角形画，每条棱线都会被连成一根几十上百米的尖刺 —— 这是踩过的坑，写在这里省下一个人一天。
 
@@ -633,9 +636,8 @@ const layer = new S3MLayer({
 
 ## 已知限制
 
-- **实例化单体（`instanceMode` 16 / 17）**：白模常见（`pickInfo` 给的是 `instanceIds` 而不是 `batchId`）。目前支持正常网格渲染，单体样式操作（`setFeatureStyle` / 字段过滤 / 抬高）与 GPU 拾取暂不生效。
-- **切线（TANGENT）顶点流不参与法线贴图**：材质没有法线贴图通道，所以此流只跳过不解码；带它的模型正常渲染不受影响。
-- **骨骼动画未挂接驱动**：S3M 数据中的动画元信息与 JSON 已解析，但目前未接入逐帧骨骼驱动。
+- **实例化单体（`instanceMode` 16 / 17）**：白模常见（`pickInfo` 给的是 `instanceIds` 而不是 `batchId`）。目前支持正常网格渲染，单体样式操作（`setFeatureStyle` / 字段过滤 / 抬高）与 GPU 拾取暂不生效（`instanceMode = 29` 管线实例化已展开合并，支持完整样式与拾取）。
+- **KTX2 BasisU / Zstd / 软解 ASTC 需按需注入外部解码器**：内置路径已覆盖 KTX2 容器解析（None / ZLIB + Raw / BC1–BC3 / ETC2）、LZ4 Frame / Gzip / zlib 解压、ETC1/ETC2、PVRTC 与 WebGL2 硬件 ASTC；遇到 Zstd 压缩载荷、无硬件 ASTC 扩展或 BasisU（ETC1S / UASTC）时，可通过 `setZstdDecompressor` / `setASTCDecoder` / `setKTX2TranscoderLoader` 按需注入。
 - **遮挡取决于「谁写了深度」而不是「开没开地形」**：地形网格与本层共用主 framebuffer 的同一深度缓冲、同一 `depthRangeFor3D`，所以山体能挡建筑；但 S3M 数据通常按海拔 0 建模，开地形时必须用 `setDatasetHeight()` 抬到真实地面高程，否则模型会陷在山体下面（另外地形网格的贴图来自 raster / hillshade 层，没有这两层时地形面是空白的）。不想接 DEM 时，可以用自带物理地表当遮挡源（`ground: { occlude: true }` 或 `setGroundOcclude()`），但它只能表达 `z = 高程` 的一刀切：没有起伏，山体那种「半山腰挡住后面楼」表达不了；两者叠加时，凡是地形已经写了更近深度的像素，平面代理写不进去，山后的建筑仍会露出来。
 - **正交投影不覆盖 MapLibre 自己画的内容**：正交模式下底图瓦片、地形、DOM Marker / 弹窗仍是透视投影，和正交层差 ≈ 楼高 / 相机距（城市尺度几十到上百像素），App 需要自行把这些层退出，见[正交投影](#正交投影)。另外正交需要 MapLibre ≥ 5（要拿到独立的投影矩阵），v4 上会告警并保持透视。
 - **多数据集跨城市叠加精度**：跨城市广域（数十公里以上）多个不同中心的数据集叠加受 WebGL 单精度 float32 深度与位置精度限制，建议同场景数据集位于同一城市量级内。

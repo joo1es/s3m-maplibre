@@ -235,3 +235,100 @@ export function decodeRotationF32(
 ): Float32Array {
   return readF32Stream(bytes, stride, offset, count, 4);
 }
+
+/** 高阶球谐（SH）每点系数数量（不含 0 阶 DC）：1 阶=3, 2 阶=8, 3 阶=15 */
+export function shCoeffCountForDegree(degree: number): number {
+  if (degree <= 0) return 0;
+  if (degree === 1) return 3;
+  if (degree === 2) return 8;
+  return 15;
+}
+
+const SH_C1 = 0.4886025119029199;
+const SH_C2_0 = 1.0925484305920792;
+const SH_C2_1 = -1.0925484305920792;
+const SH_C2_2 = 0.31539156525252005;
+const SH_C2_3 = -1.0925484305920792;
+const SH_C2_4 = 0.5462742152960396;
+const SH_C3_0 = -0.5900435899266435;
+const SH_C3_1 = 2.890611442640554;
+const SH_C3_2 = -0.4570457994644658;
+const SH_C3_3 = 0.3731763325901154;
+const SH_C3_4 = -0.4570457994644658;
+const SH_C3_5 = 1.445305721320277;
+const SH_C3_6 = -0.5900435899266435;
+
+/**
+ * 纯数学球谐颜色评估（与 SplatMaterial GLSL 着色器逐项一致）：
+ * 给定 0 阶基色 `dc`、高阶 SH 系数数组 `sh`（每系数 3 个 RGB 分量）、阶数 `degree (1..3)`
+ * 与归一化视线方向 `(dx, dy, dz)`，返回叠加高阶视角相关颜色后的 RGB（钳制至 [0, 1]）。
+ */
+export function evaluateSHColor(
+  dc: readonly [number, number, number],
+  sh: ArrayLike<number>,
+  degree: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  offset = 0
+): [number, number, number] {
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const x = dx / len;
+  const y = dy / len;
+  const z = dz / len;
+  let r = dc[0];
+  let g = dc[1];
+  let b = dc[2];
+
+  if (degree >= 1 && offset + 9 <= sh.length) {
+    const k0 = -SH_C1 * y;
+    const k1 = SH_C1 * z;
+    const k2 = -SH_C1 * x;
+    r += k0 * sh[offset]! + k1 * sh[offset + 3]! + k2 * sh[offset + 6]!;
+    g += k0 * sh[offset + 1]! + k1 * sh[offset + 4]! + k2 * sh[offset + 7]!;
+    b += k0 * sh[offset + 2]! + k1 * sh[offset + 5]! + k2 * sh[offset + 8]!;
+  }
+  if (degree >= 2 && offset + 24 <= sh.length) {
+    const xx = x * x, yy = y * y, zz = z * z;
+    const xy = x * y, yz = y * z, xz = x * z;
+    const b2 = [
+      SH_C2_0 * xy,
+      SH_C2_1 * yz,
+      SH_C2_2 * (2 * zz - xx - yy),
+      SH_C2_3 * xz,
+      SH_C2_4 * (xx - yy),
+    ];
+    for (let i = 0; i < 5; i++) {
+      const o = offset + (3 + i) * 3;
+      const w = b2[i]!;
+      r += w * sh[o]!;
+      g += w * sh[o + 1]!;
+      b += w * sh[o + 2]!;
+    }
+  }
+  if (degree >= 3 && offset + 45 <= sh.length) {
+    const xx = x * x, yy = y * y, zz = z * z;
+    const b3 = [
+      SH_C3_0 * y * (3 * xx - yy),
+      SH_C3_1 * x * y * z,
+      SH_C3_2 * y * (4 * zz - xx - yy),
+      SH_C3_3 * z * (2 * zz - 3 * xx - 3 * yy),
+      SH_C3_4 * x * (4 * zz - xx - yy),
+      SH_C3_5 * z * (xx - yy),
+      SH_C3_6 * x * (xx - 3 * yy),
+    ];
+    for (let i = 0; i < 7; i++) {
+      const o = offset + (8 + i) * 3;
+      const w = b3[i]!;
+      r += w * sh[o]!;
+      g += w * sh[o + 1]!;
+      b += w * sh[o + 2]!;
+    }
+  }
+
+  return [
+    r < 0 ? 0 : r > 1 ? 1 : r,
+    g < 0 ? 0 : g > 1 ? 1 : g,
+    b < 0 ? 0 : b > 1 ? 1 : b,
+  ];
+}

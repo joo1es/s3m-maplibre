@@ -12,9 +12,26 @@
  */
 import DXTTextureDecode from './DXTTextureDecode.js';
 import { transcodeCRN } from './CRNDecode.js';
+import { decodeETC1, decodeETC2RGB, decodeETC2RGBA } from './ETCTextureDecode.js';
+import { decodePVRTC2bpp, decodePVRTC4bpp } from './PVRTCTextureDecode.js';
+import { decodeKTX2 } from './KTX2Decode.js';
 import { dxtPixelFormatOf, resolveTextureKind, PixelFormat } from './TextureFormat.js';
 import { isSaneImageSize } from './imageLimits.js';
 import type { S3MTexture } from './types.js';
+
+export type ASTCDecoderFn = (
+  data: Uint8Array,
+  width: number,
+  height: number,
+  compressType: number
+) => Promise<Uint8Array> | Uint8Array;
+
+let customAstcDecoder: ASTCDecoderFn | null = null;
+
+/** 注入 ASTC 软件解码器（当宿主无 WEBGL_compressed_texture_astc 扩展时回退使用） */
+export function setASTCDecoder(fn: ASTCDecoderFn | null): void {
+  customAstcDecoder = fn;
+}
 
 /** 解码产物：rgba 与 bitmap 二选一，都为 null = 解码失败 / 格式不支持 */
 export interface DecodedTextureData {
@@ -174,10 +191,15 @@ function hasAlphaChannel(pixelFormat: number): boolean {
     pixelFormat === PixelFormat.DXT3 ||
     pixelFormat === PixelFormat.DXT4 ||
     pixelFormat === PixelFormat.DXT5 ||
+    pixelFormat === PixelFormat.ALPHA ||
+    pixelFormat === PixelFormat.ALPHA_4_LUMINANCE_4 ||
+    pixelFormat === PixelFormat.LUMINANCE_ALPHA ||
     pixelFormat === PixelFormat.ARGB ||
     pixelFormat === PixelFormat.ABGR ||
     pixelFormat === PixelFormat.BGRA ||
-    pixelFormat === PixelFormat.RGBA
+    pixelFormat === PixelFormat.RGBA ||
+    pixelFormat === PixelFormat.PF_RGBA8 ||
+    pixelFormat === PixelFormat.PF_RGBA32F
   );
 }
 
@@ -197,11 +219,101 @@ function decodeDXT(tex: Pick<S3MTexture, 'width' | 'height' | 'pixelFormat' | 'd
 function rawRGBA(tex: S3MTexture): { rgba: Uint8Array; hasAlpha: boolean } {
   const { width, height, pixelFormat, data } = tex;
   const hasAlpha = hasAlphaChannel(pixelFormat);
+  const pxCount = width * height;
   // 快路径：RGBA 直排 + 不翻行 + 长度精确 —— 整块 memcpy 副本（不钉住源瓦片大 buffer）。
-  if (pixelFormat === PixelFormat.RGBA && !tex.flipY && data.length === width * height * 4) {
+  if (
+    (pixelFormat === PixelFormat.RGBA || pixelFormat === PixelFormat.PF_RGBA8) &&
+    !tex.flipY &&
+    data.length === pxCount * 4
+  ) {
     return { rgba: new Uint8Array(data), hasAlpha };
   }
-  const out = new Uint8Array(width * height * 4);
+  const out = new Uint8Array(pxCount * 4);
+
+  if (pixelFormat === PixelFormat.LUMINANCE_8) {
+    for (let i = 0; i < pxCount; i++) {
+      const v = data[i] ?? 0;
+      const d = i * 4;
+      out[d] = v; out[d + 1] = v; out[d + 2] = v; out[d + 3] = 255;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: false };
+  }
+  if (pixelFormat === PixelFormat.LUMINANCE_16) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    for (let i = 0; i < pxCount; i++) {
+      const v = i * 2 + 2 <= data.byteLength ? dv.getUint16(i * 2, true) >>> 8 : 0;
+      const d = i * 4;
+      out[d] = v; out[d + 1] = v; out[d + 2] = v; out[d + 3] = 255;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: false };
+  }
+  if (pixelFormat === PixelFormat.ALPHA) {
+    for (let i = 0; i < pxCount; i++) {
+      const d = i * 4;
+      out[d] = 255; out[d + 1] = 255; out[d + 2] = 255; out[d + 3] = data[i] ?? 255;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: true };
+  }
+  if (pixelFormat === PixelFormat.ALPHA_4_LUMINANCE_4) {
+    for (let i = 0; i < pxCount; i++) {
+      const b = data[i] ?? 0;
+      const l = (b & 0x0f) * 17;
+      const a = (b >>> 4) * 17;
+      const d = i * 4;
+      out[d] = l; out[d + 1] = l; out[d + 2] = l; out[d + 3] = a;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: true };
+  }
+  if (pixelFormat === PixelFormat.LUMINANCE_ALPHA) {
+    for (let i = 0; i < pxCount; i++) {
+      const l = data[i * 2] ?? 0;
+      const a = data[i * 2 + 1] ?? 255;
+      const d = i * 4;
+      out[d] = l; out[d + 1] = l; out[d + 2] = l; out[d + 3] = a;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: true };
+  }
+  if (pixelFormat === PixelFormat.RGB_565 || pixelFormat === PixelFormat.BGR565) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const bgr = pixelFormat === PixelFormat.BGR565;
+    for (let i = 0; i < pxCount; i++) {
+      const v = i * 2 + 2 <= data.byteLength ? dv.getUint16(i * 2, true) : 0;
+      const c0 = ((v >>> 11) & 0x1f);
+      const g6 = ((v >>> 5) & 0x3f);
+      const c2 = (v & 0x1f);
+      const r8 = (c0 << 3) | (c0 >>> 2);
+      const g8 = (g6 << 2) | (g6 >>> 4);
+      const b8 = (c2 << 3) | (c2 >>> 2);
+      const d = i * 4;
+      out[d] = bgr ? b8 : r8;
+      out[d + 1] = g8;
+      out[d + 2] = bgr ? r8 : b8;
+      out[d + 3] = 255;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: false };
+  }
+  if (pixelFormat === PixelFormat.PF_RGB32F || pixelFormat === PixelFormat.PF_RGBA32F) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const comps = pixelFormat === PixelFormat.PF_RGBA32F ? 4 : 3;
+    const toU8 = (f: number) => (f <= 0 ? 0 : f >= 1 ? 255 : Math.round(f * 255));
+    for (let i = 0; i < pxCount; i++) {
+      const base = i * comps * 4;
+      const d = i * 4;
+      out[d] = base + 4 <= data.byteLength ? toU8(dv.getFloat32(base, true)) : 0;
+      out[d + 1] = base + 8 <= data.byteLength ? toU8(dv.getFloat32(base + 4, true)) : 0;
+      out[d + 2] = base + 12 <= data.byteLength ? toU8(dv.getFloat32(base + 8, true)) : 0;
+      out[d + 3] = comps === 4 && base + 16 <= data.byteLength ? toU8(dv.getFloat32(base + 12, true)) : 255;
+    }
+    if (tex.flipY) flipRows(out, width, height);
+    return { rgba: out, hasAlpha: comps === 4 };
+  }
+
   // RGBA / BGRA / ARGB / ABGR 都是 4 字节，前两个是「尾字节是 alpha」，后两个是「首字节是 alpha」
   // ABGR 同时满足「alpha 在首字节」与「R/B 反序」：只按 alphaFirst 处理会把
   // B 当成 R 写出去（整张图红蓝互换）。
@@ -209,7 +321,7 @@ function rawRGBA(tex: S3MTexture): { rgba: Uint8Array; hasAlpha: boolean } {
     pixelFormat === PixelFormat.BGR || pixelFormat === PixelFormat.BGRA || pixelFormat === PixelFormat.ABGR;
   const alphaFirst = pixelFormat === PixelFormat.ARGB || pixelFormat === PixelFormat.ABGR;
   const src = hasAlpha ? 4 : 3;
-  for (let i = 0, s = 0, d = 0; i < width * height; i++, s += src, d += 4) {
+  for (let i = 0, s = 0, d = 0; i < pxCount; i++, s += src, d += 4) {
     const p = alphaFirst ? s + 1 : s;
     out[d] = swapRB ? data[p + 2] : data[p];
     out[d + 1] = data[p + 1];
@@ -453,11 +565,68 @@ async function decodeTextureDataRaw(
     }
   }
 
+  if (kind === 'etc1') {
+    const rgba = decodeETC1(tex.data, tex.width, tex.height);
+    if (tex.flipY) flipRows(rgba, tex.width, tex.height);
+    return { kind: 'etc1', width: tex.width, height: tex.height, rgba, bitmap: null, hasAlpha: false };
+  }
+
+  if (kind === 'etc2') {
+    const bw = (tex.width + 3) >> 2;
+    const bh = (tex.height + 3) >> 2;
+    const isRgba = tex.data.byteLength >= bw * bh * 16 && hasAlphaChannel(tex.pixelFormat);
+    const rgba = isRgba
+      ? decodeETC2RGBA(tex.data, tex.width, tex.height)
+      : decodeETC2RGB(tex.data, tex.width, tex.height, false);
+    if (tex.flipY) flipRows(rgba, tex.width, tex.height);
+    return { kind: 'etc2', width: tex.width, height: tex.height, rgba, bitmap: null, hasAlpha: isRgba };
+  }
+
+  if (kind === 'pvrtc') {
+    const expected4bpp = Math.max(2, tex.width >> 2) * Math.max(2, tex.height >> 2) * 8;
+    const rgba =
+      tex.data.byteLength >= expected4bpp
+        ? decodePVRTC4bpp(tex.data, tex.width, tex.height)
+        : decodePVRTC2bpp(tex.data, tex.width, tex.height);
+    if (tex.flipY) flipRows(rgba, tex.width, tex.height);
+    return { kind: 'pvrtc', width: tex.width, height: tex.height, rgba, bitmap: null, hasAlpha: hasAlphaChannel(tex.pixelFormat) };
+  }
+
+  if (kind === 'astc') {
+    if (customAstcDecoder) {
+      try {
+        const rgba = await customAstcDecoder(tex.data, tex.width, tex.height, tex.compressType);
+        if (tex.flipY) flipRows(rgba, tex.width, tex.height);
+        return { kind: 'astc', width: tex.width, height: tex.height, rgba, bitmap: null, hasAlpha: true };
+      } catch (e) {
+        return { ...empty, kind: 'astc(failed)', width: tex.width, height: tex.height, error: String((e as Error | null)?.message ?? e) };
+      }
+    }
+    return { ...empty, kind: `unsupported(astc:${tex.compressType}/${tex.pixelFormat})` };
+  }
+
+  if (kind === 'ktx2') {
+    try {
+      const res = await decodeKTX2(tex.data);
+      if (res.rgba && tex.flipY) flipRows(res.rgba, res.width, res.height);
+      return {
+        kind: res.kind,
+        width: res.width,
+        height: res.height,
+        rgba: res.rgba,
+        bitmap: null,
+        hasAlpha: res.hasAlpha,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    } catch (e) {
+      return { ...empty, kind: 'ktx2(failed)', width: tex.width, height: tex.height, error: String((e as Error | null)?.message ?? e) };
+    }
+  }
+
   if (kind === 'raw') {
     const decoded = rawRGBA(tex);
     return { kind, width: tex.width, height: tex.height, rgba: decoded.rgba, bitmap: null, hasAlpha: decoded.hasAlpha };
   }
 
-  // KTX2 / ETC 需要额外解码器，先如实上报而不是静默出错
   return { ...empty, kind: `unsupported(${tex.compressType}/${tex.pixelFormat})` };
 }

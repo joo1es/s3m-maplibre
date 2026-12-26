@@ -159,6 +159,10 @@ export interface S3MViewerOptions {
    * 不传时 config / anchor 的解析路径与旧版逐字一致，但非地理数据会明确告警。
    */
   anchorOverride?: AnchorOverride;
+  /** 单数据集简写专用：自动反算受支持的投影 EPSG（默认 false），见 S3MTilesetOptions.autoProjectCrs */
+  autoProjectCrs?: boolean;
+  /** 单数据集简写专用：开启内置动态波纹水面着色器（默认 false），见 S3MTilesetOptions.waterAnimation */
+  waterAnimation?: boolean;
   /**
    * 本层绘制前如何处理宿主已有的深度缓冲。
    * - `'scene'`  保留（默认）。地形能遮挡本层几何，适用于建筑、管线等离散对象。
