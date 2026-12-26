@@ -1037,9 +1037,7 @@ export class S3MViewer {
           this._placement.reapply();
           this.onReady(e);
           this._heights.refreshAll();
-          if (!this.groundManager.excavationBounds) {
-            this.groundManager.autoFitExcavation(this.datasets.values());
-          }
+          this.groundManager.syncAutoExcavation(this.datasets.values());
         },
         triggerRepaint: () => {
           this._requestRepaint();
@@ -1766,6 +1764,9 @@ export class S3MViewer {
     if (this.datasets.size > 0) {
       this._placement.reapply();
       this._heights.refreshAll();
+      this.groundManager.syncAutoExcavation(this.datasets.values());
+    } else {
+      this.groundManager.resetAutoExcavation();
     }
     this.picker?.invalidateCache();
     this.onStats(this.stats);
