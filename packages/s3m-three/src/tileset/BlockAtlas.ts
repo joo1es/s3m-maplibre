@@ -72,8 +72,8 @@ function isPermanentTexblockError(e: unknown): boolean {
 }
 
 export class BlockAtlas {
-  /** 进行中的 leaf 请求（stem → Promise），跨瓦片并发时同名只发一次 */
-  private readonly _leafPending = new Map<string, Promise<void>>();
+  /** 进行中的 leaf 请求（stem → Promise，直接携带解析结果，避免等待期间被全局 LRU 挤出丢失） */
+  private readonly _leafPending = new Map<string, Promise<S3MBlockAtlasImage[] | null | undefined>>();
   /**
    * 瞬时失败后的冷却表（stem → 可重试的时间戳）。
    *
@@ -198,8 +198,12 @@ export class BlockAtlas {
       this.host.atlasUpgradeSkipped.set(id, reason);
     };
 
-    // ① 展开 requestNames，跨图集汇总本块还缺哪些子请求（同名只拉一次）
+    // ① 展开 requestNames，跨图集汇总本块还缺哪些子请求（同名只拉一次）；
+    //    对已命中全局 leafRequestCache 的记录当场钉进局部 localRecords（顺带刷新 LRU 热度），
+    //    防止大城市场景（如 Building@CBD 400+ leaf 精灵争抢 128 上限）在 await 期间把共享草坪/立面挤丢，
+    //    导致 composeLeafAtlas 留 alpha=0 空洞被 alphaTest 裁穿。
     const plans = new Map<string, { tex: S3MBlockTexture; plan: TexblockRequestPlan }>();
+    const localRecords = new Map<string, S3MBlockAtlasImage[] | null>();
     const packMiss = new Map<string, string[]>();
     const plainMiss: string[] = [];
     for (const [id, tex] of Object.entries(tp)) {
@@ -207,27 +211,54 @@ export class BlockAtlas {
       if (!plan.names.length) continue; // 只挂了 childTexNames（根瓦片形态）→ 一个请求都不发
       plans.set(id, { tex, plan });
       for (const [base, group] of plan.packGroups) {
-        const miss = group.filter((n) => !this.host.leafRequestCache.has(n));
+        const miss: string[] = [];
+        for (const n of group) {
+          if (this.host.leafRequestCache.has(n)) {
+            if (!localRecords.has(n)) localRecords.set(n, this.getLeafRecords(n) ?? null);
+          } else {
+            miss.push(n);
+          }
+        }
         if (!miss.length) continue;
         const acc = packMiss.get(base) ?? [];
         for (const n of miss) if (!acc.includes(n)) acc.push(n);
         packMiss.set(base, acc);
       }
       for (const n of plan.plain) {
-        if (!this.host.leafRequestCache.has(n) && !plainMiss.includes(n)) plainMiss.push(n);
+        if (this.host.leafRequestCache.has(n)) {
+          if (!localRecords.has(n)) localRecords.set(n, this.getLeafRecords(n) ?? null);
+        } else if (!plainMiss.includes(n)) {
+          plainMiss.push(n);
+        }
       }
     }
 
-    // ② 拉取（先全部 await，再动图集状态；跨瓦片并发时同名请求共享同一个 Promise）
+    // ② 拉取（先全部 await，再动图集状态；跨瓦片并发时同名请求共享同一个 Promise，
+    //    且把拉回的记录直接钉入 localRecords，彻底隔离并发 LRU 淘汰竞争）
     const pending: Promise<void>[] = [];
     for (const [base, names] of packMiss) {
-      let groupFetch: Promise<void> | null = null;
-      const start = () => (groupFetch ??= this.fetchLeafPack(url, base, names));
-      for (const n of names) pending.push(this.ensureLeafFetch(n, start));
+      let groupFetch: Promise<Map<string, S3MBlockAtlasImage[] | null>> | null = null;
+      const startGroup = () => (groupFetch ??= this.fetchLeafPack(url, base, names));
+      for (const n of names) {
+        pending.push(
+          this.ensureLeafFetch(n, () => startGroup().then((res) => res.get(n))).then((recs) => {
+            if (recs !== undefined) localRecords.set(n, recs);
+          })
+        );
+      }
     }
-    for (const n of plainMiss) pending.push(this.ensureLeafFetch(n, () => this.fetchLeafFile(url, n)));
+    for (const n of plainMiss) {
+      pending.push(
+        this.ensureLeafFetch(n, () => this.fetchLeafFile(url, n)).then((recs) => {
+          if (recs !== undefined) localRecords.set(n, recs);
+        })
+      );
+    }
     if (pending.length) await Promise.all(pending);
     if (this.host.signal?.()?.aborted) return;
+
+    const recordsOf = (n: string): S3MBlockAtlasImage[] | null | undefined =>
+      localRecords.has(n) ? localRecords.get(n) : this.getLeafRecords(n);
 
     // ②.5 预解码：把本块将要解块的图集缓冲一次性丢给 Worker。
     //
@@ -253,7 +284,7 @@ export class BlockAtlas {
     for (const [id, { tex, plan }] of plans) {
       const sprites = new Map<string, LeafSprite>();
       for (const n of plan.names) {
-        const recs = this.getLeafRecords(n);
+        const recs = recordsOf(n);
         if (!recs) continue;
         for (const r of recs) sprites.set(r.id, { source: n, image: r });
       }
@@ -262,7 +293,7 @@ export class BlockAtlas {
       if (canComposeLeafAtlasCompressed(tex, sprites)) continue;
       addItem(tex as never);
       for (const n of plan.names) {
-        const recs = this.getLeafRecords(n);
+        const recs = recordsOf(n);
         if (!recs) continue;
         for (const r of recs) addItem(r);
       }
@@ -279,10 +310,15 @@ export class BlockAtlas {
       const composed = composeLeafAtlas(tex, sprites);
       perf.noteCompose(perf.t0() - composeStarted);
       if (composed) {
-        const t = tex as S3MBlockTexture & { composed?: boolean; leafSig?: string };
+        const t = tex as S3MBlockTexture & { composed?: boolean; leafSig?: string; leafMissingCount?: number };
+        // 从 _groupCache 重载已完整拼好的图集时，若本轮因瞬时失败导致缺失精灵反而变多，保留旧完整画布不倒退
+        if (t.composed && tex.data && typeof t.leafMissingCount === 'number' && composed.missing.length > t.leafMissingCount) {
+          continue;
+        }
         const isCompressed = composed.compressed === true;
         t.composed = true;
         t.leafSig = composed.sig;
+        t.leafMissingCount = composed.missing.length;
         t.flipY = isCompressed; // DXT 块直拼同原始 DXT（flipY=true）；RGBA 回退自上而下（flipY=false）
         tex.data = composed.data;
         tex.compressType = isCompressed ? composed.compressType! : 0;
@@ -370,7 +406,7 @@ export class BlockAtlas {
       if (candidate === undefined) {
         candidate = null;
         for (const n of plan.plain) {
-          const recs = this.getLeafRecords(n);
+          const recs = recordsOf(n);
           // ★ 按名字挑，不能盲取 `recs[0]`：一个 .texblock 里常常装多条记录
           //   （Tile_6_000000 实测 16 条），第一条未必是这张图集。实测 3D-CBD-2 的
           //   子瓦就是这样：元信息要 1536x1024，取第一条拿到 384x256（0.25 倍），
@@ -385,7 +421,10 @@ export class BlockAtlas {
           }
         }
         // 记录还没到手（正在冷却重试，或刚拉回就被小容量 LRU 挤出）就不能写永久 null
-        if (!candidate && plan.plain.some((n) => this._leafCooldown.has(n) || !this.host.leafRequestCache.has(n))) {
+        if (
+          !candidate &&
+          plan.plain.some((n) => this._leafCooldown.has(n) || (!localRecords.has(n) && !this.host.leafRequestCache.has(n)))
+        ) {
           continue;
         }
         this.putExternalAtlas(id, candidate);
@@ -444,17 +483,22 @@ export class BlockAtlas {
     }
   }
 
-  /** 同名子请求去重：命中缓存立即返回；否则共享进行中的 Promise（跨瓦片并发只发一次） */
-  ensureLeafFetch(stem: string, start: () => Promise<void>): Promise<void> {
-    if (this.host.leafRequestCache.has(stem)) return Promise.resolve();
+  /** 同名子请求去重：命中缓存立即返回记录；否则共享进行中的 Promise 并直接回传结果 */
+  ensureLeafFetch(
+    stem: string,
+    start: () => Promise<S3MBlockAtlasImage[] | null | undefined | void>
+  ): Promise<S3MBlockAtlasImage[] | null | undefined> {
+    if (this.host.leafRequestCache.has(stem)) return Promise.resolve(this.getLeafRecords(stem));
     const until = this._leafCooldown.get(stem);
     if (until !== undefined) {
-      if (performance.now() < until) return Promise.resolve();
+      if (performance.now() < until) return Promise.resolve(undefined);
       this._leafCooldown.delete(stem);
     }
     const inflight = this._leafPending.get(stem);
     if (inflight) return inflight;
-    const p = start().finally(() => this._leafPending.delete(stem));
+    const p = start()
+      .then((res) => (res === undefined ? this.getLeafRecords(stem) : res))
+      .finally(() => this._leafPending.delete(stem));
     this._leafPending.set(stem, p);
     return p;
   }
@@ -536,43 +580,59 @@ export class BlockAtlas {
   /**
    * pack 子请求：extratiles 必须用去扩展名的 quadKey（带 .texblock 会解出错内容）。
    */
-  async fetchLeafPack(baseUrl: string, _base: string, names: string[]): Promise<void> {
+  async fetchLeafPack(baseUrl: string, _base: string, names: string[]): Promise<Map<string, S3MBlockAtlasImage[] | null>> {
+    const out = new Map<string, S3MBlockAtlasImage[] | null>();
     const rel = `${names[0]}.texblock?extratiles=${names.join(';')}`;
     try {
       const { segments } = await this._fetchTexblockSegments(baseUrl, rel);
-      if (this.host.signal?.()?.aborted) return;
+      if (this.host.signal?.()?.aborted) return out;
       if (segments.length !== names.length) {
         throw new Error(`pack 段数 ${segments.length} ≠ 请求名 ${names.length}`);
       }
-      names.forEach((n, i) => this.putLeafRecords(n, segments[i]!));
+      names.forEach((n, i) => {
+        const seg = segments[i]!;
+        this.putLeafRecords(n, seg);
+        out.set(n, seg);
+      });
     } catch (e) {
-      if (this.host.signal?.()?.aborted) return;
+      if (this.host.signal?.()?.aborted) return out;
       console.warn('[s3m] leaf pack 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
       // 冷却而不是写 null：见 `_leafCooldown` 的注释
       const permanent = isPermanentTexblockError(e);
       const until = performance.now() + BlockAtlas.LEAF_RETRY_MS;
       for (const n of names) {
         if (this.host.leafRequestCache.has(n)) continue;
-        if (permanent) this.putLeafRecords(n, null);
-        else this._leafCooldown.set(n, until);
+        if (permanent) {
+          this.putLeafRecords(n, null);
+          out.set(n, null);
+        } else {
+          this._leafCooldown.set(n, until);
+        }
       }
     }
+    return out;
   }
 
   /** 普通 `.texblock`（整图或多记录容器）：文件里的全部记录都归这个子请求名 */
-  async fetchLeafFile(baseUrl: string, stem: string): Promise<void> {
+  async fetchLeafFile(baseUrl: string, stem: string): Promise<S3MBlockAtlasImage[] | null | undefined> {
     const rel = `${stem}.texblock`;
     try {
       const { segments } = await this._fetchTexblockSegments(baseUrl, rel);
-      this.putLeafRecords(stem, segments.flat());
+      const flat = segments.flat();
+      this.putLeafRecords(stem, flat);
+      return flat;
     } catch (e) {
-      if (this.host.signal?.()?.aborted) return;
+      if (this.host.signal?.()?.aborted) return undefined;
       console.warn('[s3m] leaf texblock 请求失败：', resolveUrl(dirOf(baseUrl), rel), e);
       // 404/410 才写永久结论；其余只进冷却（见 `_leafCooldown` 的注释）
       if (!this.host.leafRequestCache.has(stem)) {
-        if (isPermanentTexblockError(e)) this.putLeafRecords(stem, null);
-        else this._leafCooldown.set(stem, performance.now() + BlockAtlas.LEAF_RETRY_MS);
+        if (isPermanentTexblockError(e)) {
+          this.putLeafRecords(stem, null);
+          return null;
+        }
+        this._leafCooldown.set(stem, performance.now() + BlockAtlas.LEAF_RETRY_MS);
       }
+      return undefined;
     }
   }
 }

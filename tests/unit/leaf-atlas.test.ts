@@ -564,6 +564,60 @@ describe('_fillExternalAtlases：leaf 请求计划 + 组合 + 重建（mock fetc
     }
   });
 
+  test('并发加载触发 leafRequestCache LRU 淘汰时，已在途/已命中的共享精灵不被挤丢（防 CCTV 草坪变空洞）', async () => {
+    // 复现 Building@CBD（400+ leaf 精灵争抢 128 上限 LRU）：
+    // 1) Tex_0_000（共享草坪）在请求前已缓存；
+    // 2) Tex_0_009 先到达写进 LRU，而 Tile_X 较慢；
+    // 3) 在等待 Tile_X 期间，其他兄弟瓦片塞入多条新精灵把 LRU(容量=2) 里的 Tex_0_000 与 Tex_0_009 全挤掉；
+    // 修复前：fillExternalAtlases 醒来后 getLeafRecords 返回 undefined → 草坪 rect 留 alpha=0 → alphaTest 挖出大空洞。
+    let releaseTileX!: () => void;
+    const tileXGate = new Promise<void>((r) => (releaseTileX = r));
+    globalThis.fetch = (async (u: string) => {
+      if (u.includes('extratiles')) {
+        // 只请求未命中的 Tex_0_009（1 段动态 pack）
+        return new Response(
+          dynPackBytes([containerBytes([entryBytes('s1', recBytes(14, 4, 4, 13, dxtSprite('s1').data))])]),
+          { status: 200 }
+        );
+      }
+      await tileXGate;
+      return new Response(tileResp, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const tileset = new S3MTileset({ configUrl: 'http://localhost/config.json', maxImageCache: 2 } as never);
+      // 预先放入共享精灵 Tex_0_000（对应 s2）
+      tileset.leafRequestCache.set('Tex_0_000', [dxtSprite('s2')]);
+
+      const tile = makeLeafTile();
+      const filling = (tileset as unknown as { _fillExternalAtlases(t: unknown, u: string): Promise<void> })._fillExternalAtlases(
+        tile,
+        'http://localhost/dir/33_00.s3mblock'
+      );
+
+      // 让 pack 请求先落地，再模拟其他兄弟瓦片刷爆 2 槽位 LRU，把 Tex_0_000 和 Tex_0_009 全部挤出全局缓存
+      await new Promise((r) => setTimeout(r, 10));
+      const atlasHelper = (tileset as unknown as { _atlas: { putLeafRecords(k: string, v: unknown): void } })._atlas;
+      atlasHelper.putLeafRecords('Other_A', [dxtSprite('oa')]);
+      atlasHelper.putLeafRecords('Other_B', [dxtSprite('ob')]);
+      expect(tileset.leafRequestCache.has('Tex_0_000')).toBe(false);
+      expect(tileset.leafRequestCache.has('Tex_0_009')).toBe(false);
+
+      releaseTileX();
+      await filling;
+
+      const t = (tile as never as { textures: Record<string, Record<string, unknown>> }).textures['A.texblock']!;
+      expect(t).toBeDefined();
+      const decoded = await decodeTextureData(t as never, { compressed: false });
+      const data = decoded.rgba!;
+      // s1(0,0) 与 s2(4,4) 必须全部贴上，不能因 LRU 淘汰留下 alpha=0 透明空洞！
+      expect(px(data, 8, 0, 0)).toEqual([255, 0, 0, 255]);
+      expect(px(data, 8, 4, 4)).toEqual([255, 0, 0, 255]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
   test('leaf 组合失败时退回整图路径（plain 首条记录 + 无基准门禁）', async () => {
     // 精灵记录名与 subName 完全对不上 → compose 返回 null → 走「整图替换」回退
     globalThis.fetch = (async (u: string) => {
