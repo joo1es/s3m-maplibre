@@ -58,6 +58,11 @@ const VERT_PARS = /* glsl */ `
     varying float vTexCoordTransform; // 原始 z，-90000 以下表示不采样
     uniform vec2 uAtlasDim;           // 与片元共用：纹理像素尺寸
   #endif
+  #ifdef S3M_SEC_TEXCOORD_Z
+    attribute float aSecTexCoordZ;
+    varying vec4 vSecTexMatrix;
+    uniform vec2 uAtlasDim1;
+  #endif
   ${glslSelectionUniforms('uSelElevation')}
   ${GLSL_BATCH_PATH_UNIFORMS}
   varying float vBatchId;
@@ -159,6 +164,25 @@ const VERT_WORLD = /* glsl */ `
     }
     vTexMatrix.w = vTexMatrix.z > 0.0 ? log2( uAtlasDim.x * vTexMatrix.z ) : 0.0;
   #endif
+  #ifdef S3M_SEC_TEXCOORD_Z
+    vSecTexMatrix = vec4( 0.0, 0.0, 1.0, 0.0 );
+    if ( aSecTexCoordZ < -99900.0 ) {
+      vSecTexMatrix.z = -2.0;
+    } else if ( aSecTexCoordZ < -9000.0 ) {
+      vSecTexMatrix.z = -1.0;
+    } else {
+      float s3mNz1 = floor( aSecTexCoordZ );
+      if ( s3mNz1 > 0.0 ) {
+        float nDel8_1 = floor( s3mNz1 / 256.0 );
+        float nDel16_1 = floor( nDel8_1 / 256.0 );
+        float nDel20_1 = floor( nDel16_1 / 16.0 );
+        vSecTexMatrix.x = nDel8_1 - nDel16_1 * 256.0;
+        vSecTexMatrix.y = s3mNz1 - nDel8_1 * 256.0;
+        vSecTexMatrix.z = 1.0 / pow( 2.0, nDel16_1 - nDel20_1 * 16.0 );
+      }
+    }
+    vSecTexMatrix.w = vSecTexMatrix.z > 0.0 ? log2( uAtlasDim1.x * vSecTexMatrix.z ) : 0.0;
+  #endif
 
   #if defined(S3M_ATLAS_SEC) || defined(S3M_PLAIN_SEC)
     vSecUv = aSecUv;
@@ -209,6 +233,12 @@ const FRAG_PARS = /* glsl */ `
   #ifdef S3M_TEXCOORD_Z
     // 矩阵在顶点着色器解好（vTexMatrix），这里只做 mip 收缩 + 采样。
     varying vec4 vTexMatrix;
+  #endif
+  #ifdef S3M_SEC_TEXCOORD_Z
+    varying vec4 vSecTexMatrix;
+    uniform vec2 uAtlasDim1;
+  #endif
+  #if defined(S3M_TEXCOORD_Z) || defined(S3M_SEC_TEXCOORD_Z)
 
     /**
      * 官方 S3MTilesFS.js 的 getTextureColor → getTexColorForS3M → calculateTexCoord
@@ -571,7 +601,11 @@ const FRAG_BAKE = /* glsl */ `
     diffuseColor *= s3mAtlasUnit( vSecUv, vSecRect, uAtlasDim1, uSecMap );
   #elif defined(S3M_PLAIN_SEC)
     #ifdef USE_MAP
-      diffuseColor *= texture2D( uSecMap, vSecUv );
+      #ifdef S3M_SEC_TEXCOORD_Z
+        diffuseColor *= s3mTexCoordZUnit( vSecUv, vSecTexMatrix, uSecMap, uAtlasDim1.x );
+      #else
+        diffuseColor *= texture2D( uSecMap, vSecUv );
+      #endif
     #endif
   #endif
 `;
@@ -698,11 +732,12 @@ export function buildStyledShaderPatches(opts: {
     // 普通 S3M + uv 第三分量：逐顶点决定「用不用贴图 / 用哪块子区域」。
     // 官方就是这个分支让 BIM 的墙体保持纯色（custom0 = -99999 的顶点直接返回白），
     // 而我们过去一律整张平铺，才会出现「一个面重复铺满整张 uv 贴片」。
+    // 同时携带第二张烘焙阴影图（secMap）时必须接上 FRAG_BAKE，否则 S3M 3.0 双纹理烘焙阴影丢失。
     patches.push({
       stage: 'fragment',
       hook: '#include <map_fragment>',
       mode: 'replace',
-      code: FRAG_TEXCOORD_Z_MAP,
+      code: `${FRAG_TEXCOORD_Z_MAP}${opts.secMap ? `\n${FRAG_BAKE}` : ''}`,
     });
   } else if (opts.secMap) {
     patches.push({ stage: 'fragment', hook: '#include <map_fragment>', mode: 'after', code: FRAG_BAKE });
@@ -795,6 +830,7 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // atlas 优先——S3MBLOCK 图集的 aAtlasRect 已经表达了子区域，两者不会同时出现。
   const texCoordZ = !atlas && !!opts.texCoordZ && !!opts.map;
   const secMap = opts.secMap ?? null;
+  const secTexCoordZ = !atlas && !!opts.secTexCoordZ && !!secMap;
   const direct = (opts.colorPipeline ?? getColorPipeline()) === 'direct';
   const bakeMercator = !!opts.bakeMercator;
   const defs: Record<string, string> = {};
@@ -802,6 +838,7 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   if (texCoordZ) defs.S3M_TEXCOORD_Z = '';
   if (secMap && atlas) defs.S3M_ATLAS_SEC = '';
   if (secMap && !atlas) defs.S3M_PLAIN_SEC = '';
+  if (secTexCoordZ) defs.S3M_SEC_TEXCOORD_Z = '';
   if (direct) defs.S3M_DIRECT_COLOR = '';
   if (bakeMercator) defs.S3M_BAKED_MERCATOR = '';
   if (Object.keys(defs).length > 0) mat.defines = { ...(mat.defines as Record<string, string>), ...defs };
@@ -838,7 +875,7 @@ export function createStyledMaterial(opts: StyledMaterialOptions): StyledMateria
   // 不同材质共用同一段注入代码，必须让 three 认为它们的 program 可复用；
   // 但图集 / 烘焙两套宏会改注入结果，必须进 cacheKey，否则会复用错 program。
   mat.customProgramCacheKey = () =>
-    `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? (atlas ? '-bake' : '-sec') : ''}${direct ? '-direct' : ''}`;
+    `s3m-styled${atlas ? '-atlas' : ''}${texCoordZ ? '-texz' : ''}${secMap ? (atlas ? '-bake' : '-sec') : ''}${secTexCoordZ ? '-sectexz' : ''}${direct ? '-direct' : ''}`;
 
   Object.assign(mat.userData, {
     uSelBatch,

@@ -534,7 +534,8 @@ export async function buildTileObjects(
     hasTexCoordZ = false,
     vertexAlphaMin = 1,
     hasMercator = false,
-    hasSecUv = false
+    hasSecUv = false,
+    hasSecTexCoordZ = false
   ): StyledMaterial => {
     // 本材质独占的 clone 纹理（texmodmatrix / addressmode 用）。three 不会自动
     // 释放 material.map 指向的纹理，必须挂 dispose 监听器自己回收。
@@ -776,6 +777,7 @@ export async function buildTileObjects(
       alphaTest,
       atlas: hasAtlasRect && !!map,
       texCoordZ: hasTexCoordZ && !!map,
+      secTexCoordZ: hasSecTexCoordZ && !!secMap,
       secMap,
       materialQuality: options.materialQuality,
       colorPipeline: options.colorPipeline,
@@ -985,7 +987,8 @@ export async function buildTileObjects(
       !!prim.attributes.aTexCoordZ,
       minVertexAlpha(prim.attributes.aColor),
       !!prim.attributes.aMercatorOffset,
-      !!(prim.attributes.aSecUv || prim.attributes.uv1)
+      !!(prim.attributes.aSecUv || prim.attributes.uv1),
+      !!prim.attributes.aSecTexCoordZ
     );
     // 非图集双纹理（S3M_PLAIN_SEC）：将几何的 uv1 复用为 aSecUv（零拷贝共享 BufferAttribute），
     // 既避免与 three 内置 uv1 声明冲突，又保证烘焙图严格按第二套 UV 采样

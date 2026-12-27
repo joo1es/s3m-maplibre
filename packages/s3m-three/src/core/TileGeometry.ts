@@ -630,6 +630,8 @@ export interface PrimitiveAttributes {
    * 只有存在该流时才产生；解码语义见 core/TexCoordZ.ts。
    */
   aTexCoordZ?: PlainAttribute;
+  /** 第二套纹理（烘焙阴影图 unit1）的压缩图集矩阵分量（来自 2 分量 TextureCoordMatrix 的 .y） */
+  aSecTexCoordZ?: PlainAttribute;
   /** 逐顶点精确 Web 墨卡托偏移（Issue #15） */
   aMercatorOffset?: PlainAttribute;
   /** S3M 3.0 骨骼蒙皮关节索引（SkinnedJoint_0，4 分量 u16） */
@@ -791,7 +793,7 @@ function copyAttrBlock(
 function mergeCandidates(candidates: Candidate[], compressAttributes = false): PrimitiveData {
   let totalVertices = 0;
   let totalIndices = 0;
-  let hasNormal = false, hasUv = false, hasUv1 = false, hasAtlas = false, hasAtlasSec = false, hasTexZ = false;
+  let hasNormal = false, hasUv = false, hasUv1 = false, hasAtlas = false, hasAtlasSec = false, hasTexZ = false, hasSecTexZ = false;
   let allBatchInt16 = compressAttributes;
 
   for (const c of candidates) {
@@ -803,6 +805,7 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
     if (c.attrs.aAtlasRect) hasAtlas = true;
     if (c.attrs.aAtlasRect1) hasAtlasSec = true;
     if (c.attrs.aTexCoordZ) hasTexZ = true;
+    if (c.attrs.aSecTexCoordZ) hasSecTexZ = true;
     if (allBatchInt16 && !(c.attrs.aBatchId.array instanceof Int16Array)) allBatchInt16 = false;
   }
 
@@ -829,6 +832,7 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
   const mergedRect1 = hasAtlasSec ? plainF32(totalVertices * 4, 4) : null;
   const mergedSecUv = hasAtlasSec ? plainF32(totalVertices * 2, 2) : null;
   const mergedTexZ = hasTexZ ? plainF32(totalVertices, 1) : null;
+  const mergedSecTexZ = hasSecTexZ ? plainF32(totalVertices, 1) : null;
   const mergedIndices = (totalVertices > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices)) as Uint16Array | Uint32Array;
 
   let vertexOffset = 0;
@@ -1006,6 +1010,7 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
     copyAttrBlock(mergedUv, attrs.uv, vertexOffset, vCount);
     copyAttrBlock(mergedUv1, attrs.uv1, vertexOffset, vCount);
     copyAttrBlock(mergedTexZ, attrs.aTexCoordZ, vertexOffset, vCount);
+    copyAttrBlock(mergedSecTexZ, attrs.aSecTexCoordZ, vertexOffset, vCount);
     copyAttrBlock(mergedColor, attrs.aColor, vertexOffset, vCount, compressAttributes ? 255 : 1);
     copyAttrBlock(mergedBatchId, attrs.aBatchId, vertexOffset, vCount, -1);
     copyAttrBlock(mergedRect0, attrs.aAtlasRect, vertexOffset, vCount);
@@ -1043,6 +1048,7 @@ function mergeCandidates(candidates: Candidate[], compressAttributes = false): P
       aAtlasRect1: mergedRect1 ?? undefined,
       aSecUv: mergedSecUv ?? undefined,
       aTexCoordZ: mergedTexZ ?? undefined,
+      aSecTexCoordZ: mergedSecTexZ ?? undefined,
     },
     index: mergedIndices,
     bounds: computeBounds(mergedPos.array, totalVertices, posComps),
@@ -1091,6 +1097,7 @@ function assembleSkeleton(
   let uvData: PlainAttribute | null = null;
   let uv1Data: PlainAttribute | null = null;
   let texCoordZData: PlainAttribute | null = null;
+  let secTexCoordZData: PlainAttribute | null = null;
   let skinIndexData: PlainAttribute | null = null;
   let skinWeightData: PlainAttribute | null = null;
 
@@ -1113,7 +1120,8 @@ function assembleSkeleton(
       skinWeightData = { array: p.array, components: p.components, normalized: false };
     }
     // uv 第三分量（官方 aTextureCoordMatrix）：按语义查槽，避免把 VertexWeight 当贴图矩阵；
-    // 全为哨兵（-99999）则视为无第三分量（语义见 core/TexCoordZ.ts）。
+    // 2 分量时（S3M 3.0 双纹理，如 unit0 + 烘焙阴影 unit1）拆成 1 分量 aTexCoordZ(.x) 与 aSecTexCoordZ(.y)，
+    // 避免合批时按 1 分量搬运造成 z0/z1 交错污染；全为哨兵（-99999）则视为无第三分量。
     else if (
       (attr.semantic === 'TextureCoordMatrix' ||
         attr.semantic === 'aTextureCoordMatrix' ||
@@ -1121,7 +1129,26 @@ function assembleSkeleton(
       (attr.components ?? 1) >= 1
     ) {
       const plain = deinterleave(attr);
-      if ((plain.array as Float32Array).some((v) => v >= -99900)) texCoordZData = plain;
+      const src = plain.array as Float32Array;
+      const comps = plain.components || 1;
+      if (comps >= 2) {
+        const z0 = new Float32Array(vertexCount);
+        const z1 = new Float32Array(vertexCount);
+        let hasValidZ0 = false;
+        let hasNonZeroZ1 = false;
+        for (let i = 0; i < vertexCount; i++) {
+          const v0 = src[i * comps] ?? 0;
+          const v1 = src[i * comps + 1] ?? 0;
+          z0[i] = v0;
+          z1[i] = v1;
+          if (v0 >= -99900) hasValidZ0 = true;
+          if (v1 !== 0) hasNonZeroZ1 = true;
+        }
+        if (hasValidZ0) texCoordZData = plainF32(z0, 1);
+        if (hasNonZeroZ1) secTexCoordZData = plainF32(z1, 1);
+      } else if (src.some((v) => v >= -99900)) {
+        texCoordZData = plain;
+      }
     }
   }
 
@@ -1197,6 +1224,7 @@ function assembleSkeleton(
   if (uvData) attrs.uv = uvData;
   if (uv1Data) attrs.uv1 = uv1Data;
   if (texCoordZData) attrs.aTexCoordZ = texCoordZData;
+  if (secTexCoordZData) attrs.aSecTexCoordZ = secTexCoordZData;
 
   // S3MBLOCK 图集：逐顶点带子区域矩形；仅当存在第二套烘焙图集（rects.uv2 && uv1Data）时才分配 aAtlasRect1 / aSecUv，
   // 避免无烘焙图的常规瓦片白白分配并上传 24 B/顶点的零缓冲。

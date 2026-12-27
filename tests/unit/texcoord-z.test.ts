@@ -185,4 +185,81 @@ describe('texCoordZ 的片元注入', () => {
     const defines = (mat as unknown as { defines: Record<string, string> }).defines;
     expect(defines?.S3M_TEXCOORD_Z).toBeUndefined();
   });
+
+  test('双纹理 S3M v3.0（texCoordZ + secMap）：不吞掉 FRAG_BAKE，且 secTexCoordZ 独立解码第二通道矩阵', () => {
+    const map = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const secMap = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 2, 2);
+    map.needsUpdate = true;
+    secMap.needsUpdate = true;
+
+    const compile = (secTexCoordZ: boolean) => {
+      const mat = createStyledMaterial({ map, secMap, texCoordZ: true, secTexCoordZ } as never);
+      const shader = {
+        uniforms: {} as Record<string, unknown>,
+        vertexShader: THREE.ShaderLib.physical.vertexShader,
+        fragmentShader: THREE.ShaderLib.physical.fragmentShader,
+      };
+      (mat as unknown as { onBeforeCompile: (s: unknown, r: unknown) => void }).onBeforeCompile(shader, null);
+      return {
+        shader,
+        mat: mat as unknown as { defines: Record<string, string>; customProgramCacheKey: () => string },
+      };
+    };
+
+    // 情况 1：unit0 走 texCoordZ，unit1 整图烘焙（secTexCoordZ: false）→ 必须仍注入 FRAG_BAKE
+    const plain = compile(false);
+    expect(plain.mat.defines.S3M_TEXCOORD_Z).toBe('');
+    expect(plain.mat.defines.S3M_PLAIN_SEC).toBe('');
+    expect(plain.mat.defines.S3M_SEC_TEXCOORD_Z).toBeUndefined();
+    expect(plain.shader.fragmentShader).toContain('s3mTexCoordZUnit( vMapUv, vTexMatrix, map, uAtlasDim.x )');
+    expect(plain.shader.fragmentShader).toContain('S3M_PLAIN_SEC');
+    expect(plain.shader.fragmentShader).toContain('texture2D( uSecMap, vSecUv )');
+
+    // 情况 2：unit0 和 unit1 都带压缩图集矩阵（secTexCoordZ: true）→ unit1 走 vSecTexMatrix + s3mTexCoordZUnit
+    const packed = compile(true);
+    expect(packed.mat.defines.S3M_SEC_TEXCOORD_Z).toBe('');
+    expect(packed.shader.vertexShader).toContain('attribute float aSecTexCoordZ');
+    expect(packed.shader.vertexShader).toContain('vSecTexMatrix');
+    expect(packed.shader.fragmentShader).toContain('s3mTexCoordZUnit( vSecUv, vSecTexMatrix, uSecMap, uAtlasDim1.x )');
+    expect(packed.mat.customProgramCacheKey()).not.toBe(plain.mat.customProgramCacheKey());
+  });
+
+  test('2 分量 TextureCoordMatrix（[z0, z1]）拆分为 1 分量 aTexCoordZ 与 aSecTexCoordZ，且合批不交错污染', () => {
+    const f32Bytes = (vals: number[]) => new Uint8Array(new Float32Array(vals).buffer);
+    const mkGeo = (z0: number, z1: number) => ({
+      vertexPackage: {
+        verticesCount: 3,
+        vertexAttributes: [
+          { semantic: 'position', components: 3, type: 'f32', byteStride: 12, byteOffset: 0, data: f32Bytes([0, 0, 0, 1, 0, 0, 0, 1, 0]) },
+          { semantic: 'uv', components: 2, type: 'f32', byteStride: 8, byteOffset: 0, data: f32Bytes([0, 0, 1, 0, 0, 1]) },
+          { semantic: 'uv2', components: 2, type: 'f32', byteStride: 8, byteOffset: 0, data: f32Bytes([0, 0, 1, 0, 0, 1]) },
+          {
+            semantic: 'TextureCoordMatrix',
+            components: 2,
+            type: 'f32',
+            byteStride: 8,
+            byteOffset: 0,
+            data: f32Bytes([z0, z1, z0, z1, z0, z1]),
+          },
+        ],
+      },
+      indexPackages: [{ indices: new Uint16Array([0, 1, 2]), indicesCount: 3, primitiveType: 4, passNames: ['m0'] }],
+    });
+    const tile = {
+      groupNode: {
+        pageLods: [{ geodeList: [{ skeletonNames: ['g1', 'g2'], matrix: null }] }],
+      },
+      geoPackage: { g1: mkGeo(131328, 65536), g2: mkGeo(196864, 65792) },
+      materials: {},
+      textures: {},
+    };
+    const { primitives } = assembleTileGeometry(tile as never, { batching: true });
+    expect(primitives).toHaveLength(1);
+    const a0 = primitives[0]!.attributes.aTexCoordZ!;
+    const a1 = primitives[0]!.attributes.aSecTexCoordZ!;
+    expect(a0.components).toBe(1);
+    expect(a1.components).toBe(1);
+    expect([...a0.array]).toEqual([131328, 131328, 131328, 196864, 196864, 196864]);
+    expect([...a1.array]).toEqual([65536, 65536, 65536, 65792, 65792, 65792]);
+  });
 });
