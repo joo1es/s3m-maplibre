@@ -640,6 +640,8 @@ export class S3MTileset {
   /** 已 `dispose()`：在途 `_load()` 恢复后必须停手，`_pump` / `_enqueue` 也不再发请求 */
   private _disposed = false;
   private _active = 0;
+  /** 跨数据集加载与提交优先级（默认 0，不改变无配置时的原有打分） */
+  private readonly _loadPriority: number;
   /** 可选跨数据集全局共享并发池（由 DatasetManager 注入，默认 null = 独立并发） */
   private readonly _globalPool: ConcurrencyPool | null;
   /** 可选本地持久化瓦片缓存（默认 null = 关闭） */
@@ -648,12 +650,13 @@ export class S3MTileset {
     if (!this._disposed) this._pump();
   };
   private readonly _peekTopPriority = (): number => {
+    if (this._queue.length === 0) return -Infinity;
     let best = -Infinity;
     for (let i = 0; i < this._queue.length; i++) {
       const s = this._queuePriority.get(this._queue[i]!) ?? 0;
       if (s > best) best = s;
     }
-    return best;
+    return best + this._loadPriority * 1e7;
   };
   /** 诊断计数器（零热路径开销，供 S3MViewer.getDiagnostics() 汇总排障） */
   private _timedOutCount = 0;
@@ -727,6 +730,10 @@ export class S3MTileset {
 
     // 并发与总量限制：iServer 公开服务上别把人家打爆
     this.maxConcurrent = options.maxConcurrent ?? 4;
+    this._loadPriority =
+      typeof options.loadPriority === 'number' && Number.isFinite(options.loadPriority)
+        ? options.loadPriority
+        : 0;
     this._globalPool = options.concurrencyPool ?? null;
     this._tileCache = resolveTileCache(options.tileCache);
     // 根瓦片按需加载（默认开）。离远了几公里外的整块瓦片在屏幕上不到一个像素，
@@ -1868,7 +1875,7 @@ export class S3MTileset {
   private _rootPriority(
     vol: { center: { x: number; y: number; z: number }; radius: number },
     camEnu: [number, number, number],
-    screenCenterWeight?: (center: { x: number; y: number; z: number }) => number
+    screenCenterWeight?: (center: { x: number; y: number; z: number }, node?: TileNode, radius?: number) => number
   ): number {
     const dx = vol.center.x - camEnu[0];
     const dy = vol.center.y - camEnu[1];
@@ -1876,7 +1883,7 @@ export class S3MTileset {
     const rawDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
     const dist = Number.isFinite(rawDist) && rawDist > 1 ? rawDist : 1;
     const rad = Number.isFinite(vol.radius) && vol.radius > 1 ? vol.radius : 1;
-    const cw = screenCenterWeight ? screenCenterWeight(vol.center) : 1;
+    const cw = screenCenterWeight ? screenCenterWeight(vol.center, undefined, vol.radius) : 1;
     return 1e6 + (rad / dist) * cw * 1e4;
   }
 
@@ -1894,7 +1901,7 @@ export class S3MTileset {
   private _pruneStaleRequests(
     isVisible?: TileVisibilityTest,
     camEnu?: [number, number, number],
-    screenCenterWeight?: (center: { x: number; y: number; z: number }) => number
+    screenCenterWeight?: (center: { x: number; y: number; z: number }, node?: TileNode, radius?: number) => number
   ): boolean {
     let pruned = false;
     let write = 0;
@@ -1959,7 +1966,7 @@ export class S3MTileset {
   private _pumpRoots(
     isVisible?: TileVisibilityTest,
     camEnu: [number, number, number] = [0, 0, 0],
-    screenCenterWeight?: (center: { x: number; y: number; z: number }) => number
+    screenCenterWeight?: (center: { x: number; y: number; z: number }, node?: TileNode, radius?: number) => number
   ): void {
     const cands = this._rootCandidates;
     if (cands.length === 0) return;

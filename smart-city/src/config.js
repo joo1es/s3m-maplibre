@@ -14,13 +14,13 @@ export const SERVICE = 'https://www.supermapol.com/realspace/services/3D-CBD-2/r
  * 建筑保持高精度，铺底/植被/水系适度放宽 lodRangeScale 并收紧 maxGroupCache，兼顾清晰度与低内存。
  */
 export const DATASETS = [
-  { id: 'Building@CBD', label: '建筑', accent: '#38bdf8', lodRangeScale: 1.15, tiles: 260, groupCache: 16 },
-  { id: 'Ground@CBD', label: '地面', accent: '#94a3b8', lodRangeScale: 1.6, tiles: 140, groupCache: 8 },
-  { id: 'Ground2@CBD', label: '铺装', accent: '#34d399', lodRangeScale: 2.3, tiles: 80, groupCache: 8 },
-  { id: 'Bridge@CBD', label: '桥梁', accent: '#f472b6', lodRangeScale: 1.9, tiles: 56, groupCache: 6 },
-  { id: 'Lake@CBD', label: '水系', accent: '#60a5fa', lodRangeScale: 2.5, tiles: 40, groupCache: 4 },
-  { id: 'Tree@CBD', label: '植被', accent: '#4ade80', lodRangeScale: 2.2, tiles: 96, groupCache: 8 },
-  { id: 'Xiaopin@CBD', label: '城市小品', accent: '#fbbf24', lodRangeScale: 1.9, tiles: 96, groupCache: 8 },
+  { id: 'Building@CBD', label: '建筑', accent: '#38bdf8', lodRangeScale: 1.15, tiles: 260, groupCache: 16, loadPriority: 100 },
+  { id: 'Ground@CBD', label: '地面', accent: '#94a3b8', lodRangeScale: 1.6, tiles: 140, groupCache: 8, loadPriority: 40 },
+  { id: 'Ground2@CBD', label: '铺装', accent: '#34d399', lodRangeScale: 2.3, tiles: 80, groupCache: 8, loadPriority: 25 },
+  { id: 'Bridge@CBD', label: '桥梁', accent: '#f472b6', lodRangeScale: 1.9, tiles: 56, groupCache: 6, loadPriority: 35 },
+  { id: 'Lake@CBD', label: '水系', accent: '#60a5fa', lodRangeScale: 2.5, tiles: 40, groupCache: 4, loadPriority: 20 },
+  { id: 'Tree@CBD', label: '植被', accent: '#4ade80', lodRangeScale: 2.2, tiles: 96, groupCache: 8, loadPriority: 10 },
+  { id: 'Xiaopin@CBD', label: '城市小品', accent: '#fbbf24', lodRangeScale: 1.9, tiles: 96, groupCache: 8, loadPriority: 5 },
 ];
 
 export const configUrlOf = (name) => `${SERVICE}/${name}/config`;

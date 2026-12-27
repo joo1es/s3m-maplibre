@@ -16,6 +16,7 @@
  *      否则指数展开甚至成环（RangeError）。
  */
 import { splatLodDecision } from '../core/SplatLod.js';
+import { perf } from '../core/perf.js';
 import type { PageLOD } from '../core/types.js';
 import type { TileNode, TileVisibilityTest } from './types.js';
 
@@ -274,7 +275,18 @@ export interface TileVisibilityOptions {
    * 倾斜俯视视角下，底部前景边缘瓦片虽然离相机更近，但用户视线集中在画面中心，
    * 乘上该权重可让瓦片从画面中央向外圈辐射加载，而不是从底边和边角开始。
    */
-  screenCenterWeight?: (center: { x: number; y: number; z: number }, node?: TileNode) => number;
+  screenCenterWeight?: (
+    center: { x: number; y: number; z: number },
+    node?: TileNode,
+    radius?: number
+  ) => number;
+  /**
+   * 可选：中心凹预取阈值（0..1，默认关闭）。
+   * 仅当交互期希望「屏幕中心持续细化、边缘静默省 CPU」时传入：
+   * 若某瓦片的 `screenCenterWeight < foveatedCenterMinWeight`，跳过本次子瓦片入队
+   * （不影响已落地瓦片可见性与淘汰）。`<= 0` 或非有限数等价于关闭。
+   */
+  foveatedCenterMinWeight?: number;
   maxEnqueuePerFrame?: number;
 }
 
@@ -354,6 +366,11 @@ export class TileVisibility {
     const enqueueCap = options?.maxEnqueuePerFrame;
     const maxEnqueue = typeof enqueueCap === 'number' && Number.isFinite(enqueueCap) ? Math.max(0, enqueueCap) : Infinity;
     const centerWeightFn = options?.screenCenterWeight;
+    const rawFoveated = options?.foveatedCenterMinWeight;
+    const foveatedMinWeight =
+      typeof rawFoveated === 'number' && Number.isFinite(rawFoveated) && rawFoveated > 0
+        ? rawFoveated
+        : 0;
     let enqueuedThisFrame = 0;
 
     // 提纯循环不变量
@@ -443,6 +460,15 @@ export class TileVisibility {
       }
 
       if (needRefine && !pauseRefine) {
+        const centerWeight =
+          centerWeightFn && cullSphere
+            ? centerWeightFn(cullSphere.center, node, cullSphere.radius)
+            : 1;
+        // 中心凹预取过滤：交互期跳过屏幕边缘瓦片的子瓦入队，把网络/Worker/主线程留给画面正中央目标
+        if (foveatedMinWeight > 0 && centerWeight < foveatedMinWeight) {
+          perf.noteFoveatedSkip(1);
+          continue;
+        }
         // 屏幕空间误差比值作为加载优先级：当前正在屏幕上显示的父瓦片严格优先于
         // 尚未上屏的深层隐身节点（避免深层子瓦抢占队列饿死可见父瓦的兄弟，导致画面长期停在粗模）；
         // 同级内离相机越近、投影误差超出阈值越多的瓦片越优先出队。
@@ -451,7 +477,6 @@ export class TileVisibility {
           : byDistance
             ? refineThreshold / Math.max(metric, 1e-3)
             : metric / Math.max(refineThreshold, 1e-3);
-        const centerWeight = centerWeightFn && cullSphere ? centerWeightFn(cullSphere.center, node) : 1;
         const priority = (node.group.visible ? 1e4 : 0) + basePriority * centerWeight;
         for (let i = 0; i < childUrls.length; i++) {
           // 单帧配额用完就收手：剩下的留到下一帧，别一次把队列灌满

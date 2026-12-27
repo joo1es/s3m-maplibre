@@ -122,13 +122,70 @@ export interface DatasetDiagnostics {
   error: string | null;
 }
 
+/** 宿主交互手势分类：用于区分滚轮缩放（目标在画面中心）与拖拽旋转（视野高速扫过） */
+export type InteractionKind = 'idle' | 'zoom' | 'pan';
+
+/** 自适应交互细化与 CPU 帧预算保护配置 */
+export interface AdaptiveInteractionOptions {
+  /** 是否开启（传配置对象时默认 true） */
+  enabled?: boolean;
+  /** 滚轮/双指缩放期允许后台预取的画面中心最小权重（0..1，默认 0.42） */
+  zoomFoveatedMinWeight?: number;
+  /** 拖拽/旋转期允许后台预取的画面中心最小权重（0..1，默认 0.72；>1 表示拖拽期禁止预取） */
+  panFoveatedMinWeight?: number;
+  /** 缩放期每帧最多新建预取请求数（默认 2） */
+  zoomMaxEnqueuePerFrame?: number;
+  /** 拖拽期每帧最多新建预取请求数（默认 1） */
+  panMaxEnqueuePerFrame?: number;
+  /** 主线程渲染 EMA 目标预算上限（ms，默认 10）；超过即触发 CPU 保护退避 */
+  targetFrameBudgetMs?: number;
+  /** 单帧 CPU 耗时尖峰熔断阈值（ms，默认 13）；单帧超过即刻退避为严格静默 */
+  maxFrameBudgetMs?: number;
+  /** 连续真实帧间隔熔断阈值（ms，默认 34 ≈ 29.4 FPS）；连续 2 帧超标即触发退避，兜底弱核显/少核机 GPU 掉帧 */
+  maxFrameIntervalMs?: number;
+  /** 运动/缩放期允许软提交 1 块瓦片的上帧耗时上限（ms，默认 8） */
+  softCommitBudgetMs?: number;
+  /** 触发 CPU 保护后连续多少帧回落到安全区才恢复自适应放行（默认 4） */
+  recoveryFrames?: number;
+  /** 相机停稳后开始放闸的静默窗口（ms，默认 24；旧硬闸固定 80） */
+  stopSettleMs?: number;
+  /** 停稳且帧耗充裕时单帧最多放行瓦片数（默认 3） */
+  postStopMaxCommits?: number;
+}
+
+/** CPU 帧预算守卫实时遥测快照 */
+export interface CpuGuardDiagnostics {
+  /** 渲染帧 CPU 耗时指数移动平均（ms） */
+  emaFrameCostMs: number;
+  /** 最近 60 帧 CPU 耗时 P95（ms） */
+  p95FrameCostMs: number;
+  /** 最近 60 帧 CPU 耗时峰值（ms） */
+  maxFrameCostMs: number;
+  /** 累计单帧 CPU 耗时 > 16.6ms 次数 */
+  slowFrames: number;
+  /** 当前是否处于 CPU 保护退避态（true 时自动回落为严格静默） */
+  backoffActive: boolean;
+  /** 累计触发 CPU 保护熔断次数 */
+  backoffCount: number;
+  /** 累计相机运动/缩放期间通过帧预算软提交的瓦片数 */
+  softCommits: number;
+  /** 累计因帧预算紧张或分带纹理未上传完而暂缓软提交的帧数 */
+  deferredByBudget: number;
+}
+
 export interface ViewerDiagnostics {
   /** 最近一帧耗时（ms） */
   frameCostMs: number;
   /** 当前是否处于用户手势交互中 */
   interacting: boolean;
+  /** 当前交互手势分类（idle / zoom / pan） */
+  interactionKind: InteractionKind;
   /** 当前相机是否处于运动中 */
   cameraMoving: boolean;
+  /** 是否开启自适应交互细化（中心凹预取 + 帧预算软提交） */
+  adaptiveInteraction: boolean;
+  /** CPU 帧预算守卫实时遥测（用于监控缩放/拖拽期是否引发主线程卡顿） */
+  cpuGuard: CpuGuardDiagnostics;
   /** 跨数据集全局并发上限（Infinity = 不限制） */
   maxGlobalConcurrent: number;
   /** 当前全局并发池占用的在途槽位数 */
@@ -311,6 +368,16 @@ export interface S3MViewerOptions {
    * 而程序驱动的镜头巡游期间必须继续细化，否则整场演出都在等松手。
    */
   calmWhileInteracting?: boolean;
+  /**
+   * 自适应交互细化与 CPU 帧预算保护（**默认 false**，严守不变式①）。
+   *
+   * 设为 `true` 或配置对象时，取代 `calmWhileInteracting` 的全量硬冻结：
+   *   1. 滚轮/双指缩放时保持**画面中心凹后台预取**（边缘仍静默），避免等停手才开始发 HTTP 请求；
+   *   2. 相机运动/缩放期间按 `frameCostMs` 帧预算软提交（且避让未完成分带上传的 RGBA 大图），边拉近边变清晰；
+   *   3. 内置 **CPU 尖峰熔断与迟滞恢复**：一旦单帧或 EMA 超过预算立刻自动回退为严格静默，绝不把 CPU 卡顿带回来；
+   *   4. 停稳后缩短静默窗口并按帧余量加速清空积压瓦片。
+   */
+  adaptiveInteraction?: boolean | AdaptiveInteractionOptions;
   /**
    * 加载期主线程切片预算（毫秒），默认 8；0 = 关闭切片。
    * 见 `S3MTilesetOptions.loadSliceBudgetMs`，这一项是图层级默认值。

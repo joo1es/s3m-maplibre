@@ -198,7 +198,8 @@ new S3MViewer(options?: S3MViewerOptions)
 | `lodTransition` | `'binary' \| 'incremental'` | `'binary'` | LOD 细化过渡策略。`'binary'`（默认）：整节点二值切换，所有子瓦片全部就绪或失败后整块替换；`'incremental'`：增量细化（primary / fallback 双列表 + LEQUAL 深度推移），子瓦片就绪一个显示一个，未就绪区域由最近父瓦片（fallback）垫底填充，消除整块跳变与慢 child 阻塞，极端角度接缝无缝衔接且不出洞 |
 | `fallbackOffset` | `{ factor?: number; units?: number }` | `{ factor: 1, units: 2 }` | 增量细化模式下 fallback 兜底瓦片的材质深度偏移系数，向远处推移深度配合 gl.LEQUAL 消除共面 z-fighting |
 | `cullRefine` / `frustumCullRefine` | `boolean` | `false` | **细化**视锥剔除（Issue #25，`frustumCullRefine` 为等价别名，两者取或）：开启后视野外的瓦片不再请求与细化子瓦片，减少转头与大范围场景下的无效下载、Worker 解码与显存上传。默认 `false`（不变式 ①，保持全向加载）。**它只管请求，不管绘制**——「画不画」由 `S3MViewer` 每帧按宿主 MVP 算正确视锥后剔除（Issue #36，默认生效），两者互相独立 |
-| `calmWhileInteracting` | `boolean` | `true` | **手势期间静默**：宿主拖拽 / 缩放 / 旋转进行中时，暂停新瓦片入队并跳过瓦片淡入，松手后的下一帧自动补齐。解决「边拖边加载」——拖拽时视野每帧都变、触发的请求最多，而解析 / 建几何 / 传纹理都在主线程，正好和拖拽渲染抢同一个线程。代价是松手后晚一个 LOD 周期才补精度。**默认 `true`**（0.4.x 起）——旧默认是「先做功能、没考虑手感」，纠正它是把交互优先摆正；要边拖边细化显式传 `false`。适配层负责判定「用户手势」：MapLibre 的 `easeTo` / `flyTo` 也触发 `movestart`，程序驱动的镜头巡游期间**不应**暂停。运行时用 `setInteracting(true/false)` 通知 |
+| `calmWhileInteracting` | `boolean` | `true` | **手势期间静默**：宿主拖拽 / 缩放 / 旋转进行中时，暂停新瓦片入队并跳过瓦片淡入，松手后的下一帧自动补齐。解决「边拖边加载」——拖拽时视野每帧都变、触发的请求最多，而解析 / 建几何 / 传纹理都在主线程，正好和拖拽渲染抢同一个线程。代价是松手后晚一个 LOD 周期才补精度。**默认 `true`**（0.4.x 起）——旧默认是「先做功能、没考虑手感」，纠正它是把交互优先摆正；要边拖边细化显式传 `false`。适配层负责判定「用户手势」：MapLibre 的 `easeTo` / `flyTo` 也触发 `movestart`，程序驱动的镜头巡游期间**不应**暂停。运行时用 `setInteracting(true/false, kind?)` 通知 |
+| `adaptiveInteraction` | `boolean \| AdaptiveInteractionOptions` | `false` | **自适应交互细化与 CPU 帧预算保护**（默认 `false`，严守不变式 ①）：开启后取代全量硬冻结——滚轮/双指缩放期（`kind='zoom'`）保持**包围球半径感知的画面中心凹预取**（边缘仍静默，大建筑贴近镜头时恒给满分权重）并在主线程充裕且无待传分带 RGBA 纹理时每帧软提交 1 块，实现边拉近边更新高清材质；内置 **EMA/P95 监控、单帧尖峰熔断与连续帧间隔（`maxFrameIntervalMs`，默认 34ms ≈ 29.4 FPS，兜底弱核显/少核机掉帧）双保险迟滞恢复**；多数据集配合 `loadPriority` 按优先级抢占并发槽与提交名额；停稳后缩短静默窗（默认 24ms）并按帧余量每帧放行最多 3 块。可通过 `getDiagnostics().cpuGuard` 观测 |
 | `lodPixelRatioCap` | `number` | `Infinity` | LOD 判定屏幕高度的 **DPR 上限**（不截断）。默认按 `canvasHeight` 物理像素算，与官方 `calcPixFromCam` 同口径；3x DPR 手机上由此会多细化、多拉瓦片，传 `2` 即按「CSS 高度 × 2」截断 |
 | `anisotropyCap` | `number` | `Infinity` | 各向异性过滤上限（不封顶 = 取 GPU 最大值，通常 16）。移动端封到 4 / 8 肉眼通常无差，采样成本明显下降。**图层级**：运行时 `setAnisotropyCap()` 会立刻应用到已上传纹理（改采样参数 + 重传，不重解码、不重载瓦片），图集纹理恒为 1 |
 | `maxTextureSize` | `number` | `Infinity` | 纹理长边像素上限（不限制）。非图集的 RGBA / WebP 产物按 2× 盒式滤波减半到上限内；DXT 压缩直传与图集不受影响。**图层级**，但只影响之后解码的纹理（已解码的不重解） |
@@ -589,7 +590,9 @@ setCullRefine(enabled: boolean): void             // 细化视锥剔除开关，
 readonly cullRefine: boolean
 setCalmWhileInteracting(enabled: boolean): void   // 手势期间静默（暂停细化 + 跳过淡入），默认 true
 readonly calmWhileInteracting: boolean
-setInteracting(on: boolean): void                 // 适配层通知「用户手势开始 / 结束」，开关关闭时无副作用
+setAdaptiveInteraction(opt: boolean | AdaptiveInteractionOptions): void // 自适应交互细化与 CPU 帧预算保护，默认 false
+readonly adaptiveInteraction: boolean
+setInteracting(on: boolean, kind?: InteractionKind): void // 适配层通知「用户手势开始 / 结束」（可选区分 zoom / pan），开关关闭时无副作用
 readonly interacting: boolean
 prewarmStyleVariants(modes?: StyleMode[]): Promise<void>  // 预编译「以后会用到的着色模式」的 program
 setLodPixelRatioCap(cap: number): void        // Infinity = 不截断（默认）

@@ -56,7 +56,10 @@ import { CommitScheduler } from './viewer/CommitScheduler.js';
 import { OverlayLayer } from './overlay/OverlayLayer.js';
 import type { PathSpec } from './viewer/PathFollow.js';
 import type {
+  AdaptiveInteractionOptions,
+  CpuGuardDiagnostics,
   DatasetDiagnostics,
+  InteractionKind,
   LightOptions,
   S3MViewerOptions,
   PickResult,
@@ -177,7 +180,10 @@ export { GroundManager, DatasetManager, FeatureStyleManager };
 
 /* 公共类型定义在 viewer/types.ts；这里 re-export 保持既有 import 路径不变 */
 export type {
+  AdaptiveInteractionOptions,
+  CpuGuardDiagnostics,
   DatasetDiagnostics,
+  InteractionKind,
   PickResult,
   LightOptions,
   S3MViewerOptions,
@@ -398,9 +404,11 @@ export class S3MViewer {
     }
     return true;
   };
+  private _activeTanHalfFov = Math.tan(Math.PI / 8);
   private readonly _screenCenterWeight = (
     center: { x: number; y: number; z: number },
-    node?: { group?: THREE.Object3D }
+    node?: { group?: THREE.Object3D; sphere?: { radius?: number } | null; cullSphere?: { radius?: number } | null },
+    radius?: number
   ): number => {
     const v = this._cullTestVec!;
     let wx: number;
@@ -416,20 +424,54 @@ export class S3MViewer {
       wy = center.y + this._activeEntryOffset[1];
       wz = center.z + this._activeEntryOffset[2];
     }
+    const r =
+      typeof radius === 'number' && Number.isFinite(radius) && radius > 0
+        ? radius
+        : (node?.cullSphere?.radius ?? node?.sphere?.radius ?? 0);
+    let dist = Infinity;
+    if (r > 0 && this.camera) {
+      const cp = this.camera.position;
+      const dx = wx - cp.x;
+      const dy = wy - cp.y;
+      const dz = wz - cp.z;
+      dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      // 相机位于大瓦片包围球内部或紧贴表面（例如拉近仰视地标建筑）：
+      // 球心可能偏离画面中心甚至落到相机背后，但建筑本体铺满屏幕中央，必须给最高权重 1.0。
+      if (dist <= r * 1.25) return 1;
+    }
     const mvpElems = this._activeMvpElems;
     const cw = mvpElems[3]! * wx + mvpElems[7]! * wy + mvpElems[11]! * wz + mvpElems[15]!;
-    if (!(cw > 1e-5)) return 0.1;
+    if (!(cw > 1e-5)) {
+      return r > 0 && dist <= r * 2 ? 0.85 : 0.1;
+    }
     const invW = 1 / cw;
     const ndcX = (mvpElems[0]! * wx + mvpElems[4]! * wy + mvpElems[8]! * wz + mvpElems[12]!) * invW;
     const ndcY = (mvpElems[1]! * wx + mvpElems[5]! * wy + mvpElems[9]! * wz + mvpElems[13]!) * invW;
-    const d2 = ndcX * ndcX + ndcY * ndcY;
-    return 1 / (1 + d2 * 3);
+    let ndcDist = Math.hypot(ndcX, ndcY);
+    if (r > 0 && Number.isFinite(dist) && dist > 1e-3) {
+      // 扣除包围球在屏幕空间的投影半径：大瓦片只要覆盖画面中心，有效偏心距归零 → 权重 1.0
+      const ndcRadius = r / (dist * this._activeTanHalfFov);
+      ndcDist = Math.max(0, ndcDist - ndcRadius);
+    }
+    return 1 / (1 + ndcDist * ndcDist * 3);
   };
-  private readonly _visOptions = {
+  private readonly _visOptions: {
+    refineCull: boolean;
+    visibleCull: boolean;
+    screenCenterWeight: (
+      center: { x: number; y: number; z: number },
+      node?: { group?: THREE.Object3D; sphere?: { radius?: number } | null; cullSphere?: { radius?: number } | null },
+      radius?: number
+    ) => number;
+    pauseRefine: boolean;
+    foveatedCenterMinWeight: number | undefined;
+    maxEnqueuePerFrame: number;
+  } = {
     refineCull: false,
     visibleCull: true,
     screenCenterWeight: this._screenCenterWeight,
     pauseRefine: false,
+    foveatedCenterMinWeight: undefined,
     maxEnqueuePerFrame: Infinity,
   };
   /** 当前材质是否处于 transparent 状态，用来避免逐帧重复切换 program */
@@ -724,11 +766,13 @@ export class S3MViewer {
         meshCount: () => this._residentMeshCount(),
         notifyInteraction: () => this._idleWaiter.notifyInteraction(),
         requestRepaint: repaint,
+        hasPendingBandedUploads: () => hasPendingBandedUploads(),
       },
       {
         calmWhileInteracting: options.calmWhileInteracting !== false,
         sliceBudget: options.loadSliceBudgetMs ?? 8,
         movingSliceBudget: options.movingSliceBudgetMs,
+        adaptiveInteraction: options.adaptiveInteraction,
       }
     );
     this._tiles = new TileRegistry({
@@ -2603,7 +2647,10 @@ export class S3MViewer {
     return {
       frameCostMs: this._commits.frameCostMs,
       interacting: this._commits.interacting,
+      interactionKind: this._commits.interactionKind,
       cameraMoving: this._commits.cameraMoving,
+      adaptiveInteraction: this._commits.adaptiveInteraction,
+      cpuGuard: this._commits.getCpuGuardDiagnostics(),
       maxGlobalConcurrent: this._datasetManager.concurrencyPool.maxConcurrent,
       globalActive: this._datasetManager.concurrencyPool.active,
       datasets,
@@ -2701,6 +2748,20 @@ export class S3MViewer {
     this._commits.setCalmWhileInteracting(enabled);
   }
 
+  /** 是否开启「自适应交互细化（中心凹预取 + 帧预算软提交 + CPU 保护）」 */
+  get adaptiveInteraction(): boolean {
+    return this._commits.adaptiveInteraction;
+  }
+
+  set adaptiveInteraction(opt: boolean | AdaptiveInteractionOptions) {
+    this.setAdaptiveInteraction(opt);
+  }
+
+  /** 运行时开关或调整自适应交互细化策略，实现在 viewer/CommitScheduler.ts */
+  setAdaptiveInteraction(opt: boolean | AdaptiveInteractionOptions): void {
+    this._commits.setAdaptiveInteraction(opt);
+  }
+
   /** 宿主手势是否进行中（适配层驱动；纯 three 宿主可以自己按指针事件调） */
   get interacting(): boolean {
     return this._commits.interacting;
@@ -2710,9 +2771,9 @@ export class S3MViewer {
     this.setInteracting(on);
   }
 
-  /** 通知内核「宿主手势开始 / 结束」，实现在 viewer/CommitScheduler.ts */
-  setInteracting(on: boolean): void {
-    this._commits.setInteracting(on);
+  /** 通知内核「宿主手势开始 / 结束」（可选区分 zoom / pan），实现在 viewer/CommitScheduler.ts */
+  setInteracting(on: boolean, kind?: InteractionKind): void {
+    this._commits.setInteracting(on, kind);
   }
 
   /** 通知内核「相机正在动」（手势与程序驱动均计入），实现在 viewer/CommitScheduler.ts */
@@ -2841,7 +2902,7 @@ export class S3MViewer {
     try {
       return this._renderFrame(opts);
     } finally {
-      this._commits.frameCostMs = performance.now() - t0;
+      this._commits.recordFrameCost(performance.now() - t0);
     }
   }
 
@@ -2950,11 +3011,17 @@ export class S3MViewer {
     frustum.setFromProjectionMatrix(mvp);
     this._cullTestVec ??= new THREE.Vector3();
     this._activeMvpElems = mvp.elements;
+    this._activeTanHalfFov =
+      opts.fovRad > 0.05 && opts.fovRad < Math.PI - 0.05
+        ? Math.tan(opts.fovRad * 0.5)
+        : Math.tan(Math.PI / 8);
     const visOpts = this._visOptions;
     visOpts.refineCull = this._cullRefine;
     visOpts.visibleCull = true;
-    visOpts.pauseRefine = this._commits.calmWhileInteracting && this._commits.interacting;
-    visOpts.maxEnqueuePerFrame = this._maxEnqueuePerFrame;
+    const refinePolicy = this._commits.resolveRefinePolicy(this._maxEnqueuePerFrame);
+    visOpts.pauseRefine = refinePolicy.pauseRefine;
+    visOpts.foveatedCenterMinWeight = refinePolicy.foveatedCenterMinWeight;
+    visOpts.maxEnqueuePerFrame = refinePolicy.maxEnqueuePerFrame;
 
     for (const entry of this.datasets.values()) {
       if (!entry.visible || !entry.tileset) continue;

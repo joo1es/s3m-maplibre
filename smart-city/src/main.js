@@ -264,11 +264,13 @@ layer = new S3MLayer({
   maxTiles: 384,
   lodRangeScale: 1.15,
   maxConcurrent: 6,
+  maxGlobalConcurrent: 8,
   cullRefine: true,
   lodPixelRatioCap: 1.5,
   nearPlaneScale: 0.25,
   lodTransition: 'incremental',
   calmWhileInteracting: true,
+  adaptiveInteraction: qs.get('adaptive') !== '0',
   movingSliceBudgetMs: 2,
   maxEnqueuePerFrame: 4,
   style: {
@@ -333,6 +335,8 @@ show = new Show({ map, hud });
 setInterval(() => {
   const gpu = layer.stats ?? {};
   const mem = readMemoryMB();
+  const diag = layer.getDiagnostics?.();
+  const heldCommits = diag?.datasets?.reduce((acc, d) => acc + (d.heldCommits ?? 0), 0) ?? 0;
   hud.setStats({
     tiles: stats.tiles,
     meshes: stats.meshes,
@@ -343,6 +347,12 @@ setInterval(() => {
     textures: gpu.textures,
     vramMB: mem.vramMB,
     heapMB: mem.heapMB,
+    frameCostMs: diag?.frameCostMs,
+    p95FrameCostMs: diag?.cpuGuard?.p95FrameCostMs,
+    softCommits: diag?.cpuGuard?.softCommits,
+    heldCommits,
+    backoffActive: diag?.cpuGuard?.backoffActive,
+    backoffCount: diag?.cpuGuard?.backoffCount,
   });
   hud.pushFps(layer.fps || 0);
 }, 500);
@@ -362,6 +372,7 @@ async function loadCity() {
         lodRangeScale: d.lodRangeScale,
         maxTiles: d.tiles,
         maxGroupCache: d.groupCache,
+        loadPriority: d.loadPriority,
         waterEffect: true,
       });
       loadedCount += 1;
@@ -427,5 +438,6 @@ window.__city = {
   map, layer, show, effects, water, fog, hud,
   get stats() { return stats; },
   get warmup() { return warmReport; },
+  diagnostics: () => layer.getDiagnostics?.(),
   memory: readMemoryMB,
 };

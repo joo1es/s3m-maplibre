@@ -175,6 +175,12 @@ export class Hud {
 
   setStats(s) {
     $('m-fps').textContent = s.fps ? Math.round(s.fps) : '—';
+    const cpuEl = $('m-cpu');
+    if (cpuEl) {
+      const ms = s.frameCostMs;
+      cpuEl.textContent = typeof ms === 'number' && Number.isFinite(ms) ? `${ms.toFixed(1)}ms` : '—';
+      cpuEl.style.color = ms > 13 ? '#f87171' : ms > 9 ? '#fbbf24' : '';
+    }
     $('m-tiles').textContent = fmtNum(s.tiles);
     $('m-tris').textContent = fmtNum(s.triangles);
     $('m-vram').textContent = fmtMB(s.vramMB);
@@ -183,6 +189,22 @@ export class Hud {
     $('m-textures').textContent = fmtNum(s.textures);
     $('m-programs').textContent = fmtNum(s.programs);
     $('m-meshes').textContent = fmtNum(s.meshes);
+    const p95El = $('m-cpu-p95');
+    if (p95El) {
+      const p95 = s.p95FrameCostMs;
+      p95El.textContent = typeof p95 === 'number' && Number.isFinite(p95) ? `${p95.toFixed(1)}ms` : '—';
+      p95El.style.color = p95 > 13 ? '#f87171' : p95 > 9 ? '#fbbf24' : '';
+    }
+    const softEl = $('m-soft-commits');
+    if (softEl) softEl.textContent = fmtNum(s.softCommits ?? 0);
+    const heldEl = $('m-held');
+    if (heldEl) heldEl.textContent = fmtNum(s.heldCommits ?? 0);
+    const backoffEl = $('m-backoff');
+    if (backoffEl) {
+      const cnt = s.backoffCount ?? 0;
+      backoffEl.textContent = s.backoffActive ? `降载中 (${cnt})` : cnt > 0 ? `正常 (触发${cnt}次)` : '正常';
+      backoffEl.style.color = s.backoffActive ? '#f87171' : '#34d399';
+    }
   }
 
   pushFps(fps) {

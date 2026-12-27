@@ -179,7 +179,8 @@ new S3MLayer(options?: S3MLayerOptions)
 | `lodTransition` | `'binary' \| 'incremental'` | `'binary'` | LOD 细化过渡策略。`'binary'`（默认）：整节点二值切换；`'incremental'`：增量细化（primary / fallback 双列表 + LEQUAL 深度推移），子瓦片就绪一个显示一个，未就绪区域由最近父瓦片（fallback）垫底填充，消除整块跳变与慢 child 阻塞 |
 | `fallbackOffset` | `{ factor?: number; units?: number }` | `{ factor: 1, units: 2 }` | 增量细化模式下 fallback 兜底瓦片的材质深度偏移系数，向远处推移深度配合 gl.LEQUAL 消除共面 z-fighting |
 | `cullRefine` / `frustumCullRefine` | `boolean` | `false` | **细化**视锥剔除（Issue #25，`frustumCullRefine` 为别名）：开启后视野外瓦片跳过细化，减少转头无效下载与上传。默认 `false`。**它只管请求，不管绘制**——视野外的瓦片不画是默认行为（每帧按宿主 MVP 的正确视锥剔除，Issue #36），与本开关无关 |
-| `calmWhileInteracting` | `boolean` | `true` | **手势期间静默**：用户拖拽 / 缩放 / 旋转进行中时，暂停新瓦片入队并跳过瓦片淡入，松手后自动补齐。拖拽时视野每帧都变、触发的请求最多，而解析与上传都在主线程，正好和拖拽渲染抢线程——开启后拖拽只剩渲染。代价是松手后晚一个 LOD 周期才补精度。**默认 `true`**（0.4.x 起）：动画与交互优先，视野外瓦片晚到看不见，而拖拽掉帧立刻能感觉到；要旧行为显式传 `false`。图层用**容器上的真实输入事件**（wheel / pointerdown / pointermove / touchstart / touchmove / keydown）判定手势，带 260ms 尾窗：`flyTo` / `easeTo` 这类程序驱动的镜头动画不会被误判成用户手势，照常细化 |
+| `calmWhileInteracting` | `boolean` | `true` | **手势期间静默**：用户拖拽 / 缩放 / 旋转进行中时，暂停新瓦片入队并跳过瓦片淡入，松手后自动补齐。拖拽时视野每帧都变、触发的请求最多，而解析与上传都在主线程，正好和拖拽渲染抢线程——开启后拖拽只剩渲染。代价是松手后晚一个 LOD 周期才补精度。**默认 `true`**（0.4.x 起）：动画与交互优先，视野外瓦片晚到看不见，而拖拽掉帧立刻能感觉到；要旧行为显式传 `false`。图层用**容器上的真实输入事件**（wheel / pointerdown / pointermove / touchstart / touchmove / keydown）判定手势，并自动区分 `zoom`（滚轮 / 双指捏合 / `+/-`）与 `pan`（拖拽 / 单指）：`flyTo` / `easeTo` 这类程序驱动的镜头动画不会被误判成用户手势，照常细化 |
+| `adaptiveInteraction` | `boolean \| AdaptiveInteractionOptions` | `false` | **自适应交互细化与 CPU 帧预算保护**（默认 `false`）：配合图层自动识别的 `zoom` / `pan` 手势，在滚轮拉近时保持包围球半径感知的画面中心凹预取并按帧预算软提交高清瓦片（多数据集按 `loadPriority` 优先保障主体建筑），停稳后按帧余量加速清空积压；一旦单帧 CPU 耗时、EMA 或连续帧间隔（`maxFrameIntervalMs`，兜底弱核显/少核机掉帧）超预算立刻自动熔断回落为严格静默。运行态指标见 `layer.getDiagnostics().cpuGuard` |
 | `loadSliceBudgetMs` | `number` | `8` | 加载期主线程每帧切片时间预算（毫秒，0 = 关闭切片） |
 | `movingSliceBudgetMs` | `number` | 同 `loadSliceBudgetMs` | 相机运动（含 `flyTo` / `easeTo`）期间的切片时间预算（典型值 `2~3` ms） |
 | `maxEnqueuePerFrame` | `number` | `Infinity` | 单帧最多新建瓦片请求数（典型值 `3~6`，摊平镜头停稳瞬间的请求峰值） |
@@ -385,6 +386,8 @@ setCullRefine(enabled: boolean): void                     // 细化视锥剔除�
 readonly cullRefine: boolean
 setCalmWhileInteracting(enabled: boolean): void           // 手势期间静默（暂停细化 + 跳过淡入），默认 true
 readonly calmWhileInteracting: boolean
+setAdaptiveInteraction(opt: boolean | AdaptiveInteractionOptions): void // 自适应交互细化与 CPU 帧预算保护，默认 false
+readonly adaptiveInteraction: boolean
 readonly interacting: boolean                             // 用户手势是否进行中（图层自动维护）
 prewarmStyleVariants(modes?: StyleMode[]): Promise<void>  // 预编译演出要用的几种着色模式（遮罩期间调）
 setLodPixelRatioCap(cap: number): void                    // LOD 判定屏幕高度的 DPR 上限，Infinity = 不截断（默认）

@@ -24,6 +24,7 @@ import type { MapTransformLike } from './cameraEnu.js';
 import type {
   S3MViewer,
   HostRendererOptions,
+  InteractionKind,
   PickResult,
   DatasetAlignment,
   DepthMode,
@@ -102,7 +103,7 @@ const VIEWER_METHODS = [
   'setLodRangeScale', 'setCullRefine', 'setLodPixelRatioCap',
   'setMaxImageCache', 'setMaxTriangles', 'setMaxMemory', 'setMaxGlobalConcurrent', 'setTileTimeoutMs', 'setAnisotropyCap', 'setMaxTextureSize',
   'setPickCacheSize', 'invalidatePickCache',
-  'setCalmWhileInteracting',
+  'setCalmWhileInteracting', 'setAdaptiveInteraction',
   'getBounds', 'getDiagnostics', 'clearTileCache', 'evictHidden', 'trimMemory',
 ] as const;
 
@@ -116,7 +117,7 @@ const VIEWER_READONLY_PROPS = [
   'datasets', 'attributeQuery', 'fps', 'stats',
 ] as const;
 
-const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor', 'calmWhileInteracting'] as const;
+const VIEWER_RW_PROPS = ['cullRefine', 'sceneAnchor', 'calmWhileInteracting', 'adaptiveInteraction'] as const;
 
 
 /**
@@ -193,6 +194,7 @@ export class S3MLayer extends HostRenderer {
   /** 「交互中」窗口截止时间：最后一次原始输入 + 150ms（松手事件会立刻归零） */
   private _gestureUntil = 0;
   private _gestureTimer: ReturnType<typeof setTimeout> | null = null;
+  private _interactionKind: InteractionKind = 'idle';
 
   /**
    * 打点：**只有真正的输入才算**。
@@ -203,24 +205,40 @@ export class S3MLayer extends HostRenderer {
    *   ③ 拖拽过程中的 move 事件也不带 originalEvent，长拖拽过半之后「近期输入」会过期。
    * 三条加起来说明：**不能靠地图事件的配对或字段来判断手势**，只能看 DOM 输入本身。
    */
-  private _bumpInput(): void {
+  private _bumpInput(kind: InteractionKind = 'pan'): void {
     this._gestureUntil = performance.now() + 150;
-    this.viewer.setInteracting(true);
+    this._interactionKind = kind;
+    this.viewer.setInteracting(true, kind);
     this.viewer.setCameraMoving(true);
     this._releaseWhenIdle();
   }
 
-  private readonly _onUserInput = (): void => { this._bumpInput(); };
+  private readonly _onZoomInput = (): void => { this._bumpInput('zoom'); };
+  private readonly _onPanInput = (): void => { this._bumpInput('pan'); };
+
+  /** 触摸手势：双指捏合归类为 zoom，单指拖拽归类为 pan */
+  private readonly _onTouchInput = (e: TouchEvent): void => {
+    const fingers = e?.touches?.length ?? 1;
+    this._bumpInput(fingers >= 2 ? 'zoom' : 'pan');
+  };
+
+  /** 键盘缩放（+/-）归类为 zoom，方向键平移归类为 pan */
+  private readonly _onKeyInput = (e: KeyboardEvent): void => {
+    const k = e?.key;
+    const isZoomKey = k === '+' || k === '=' || k === '-' || k === '_';
+    this._bumpInput(isZoomKey ? 'zoom' : 'pan');
+  };
 
   /** 松手 / 触摸结束：立刻结束手势窗口，不再硬等 150ms 才放开细化 */
   private readonly _onUserInputEnd = (): void => {
     this._gestureUntil = 0;
+    this._interactionKind = 'idle';
     this._checkIdle();
   };
 
   /** 指针移动只在「按着」时算输入：单纯鼠标划过画布不能把瓦片闸门关掉 */
   private readonly _onPointerMove = (e: PointerEvent): void => {
-    if (e.pointerType === 'touch' || e.buttons !== 0) this._bumpInput();
+    if (e.pointerType === 'touch' || e.buttons !== 0) this._bumpInput('pan');
   };
 
   /** 相机运动中事件：只用来驱动 cameraMoving（程序飞行也要降预算），不再参与 interacting 判定 */
@@ -243,7 +261,8 @@ export class S3MLayer extends HostRenderer {
     const moving = typeof hostMap?.isMoving === 'function' ? hostMap.isMoving() : false;
     const remaining = this._gestureUntil - now;
     const active = remaining > 0;
-    this.viewer.setInteracting(active);
+    if (!active) this._interactionKind = 'idle';
+    this.viewer.setInteracting(active, active ? this._interactionKind : 'idle');
     this.viewer.setCameraMoving(active || moving);
     if (this._gestureTimer !== null) {
       clearTimeout(this._gestureTimer);
@@ -430,16 +449,16 @@ export class S3MLayer extends HostRenderer {
     const domToggle = on ? container?.addEventListener : container?.removeEventListener;
     if (container && typeof domToggle === 'function') {
       const passive = on ? ({ passive: true } as AddEventListenerOptions) : undefined;
-      domToggle.call(container, 'wheel', this._onUserInput, passive);
-      domToggle.call(container, 'pointerdown', this._onUserInput, passive);
+      domToggle.call(container, 'wheel', this._onZoomInput, passive);
+      domToggle.call(container, 'pointerdown', this._onPanInput, passive);
       domToggle.call(container, 'pointermove', this._onPointerMove as EventListener, passive);
       domToggle.call(container, 'pointerup', this._onUserInputEnd, passive);
       domToggle.call(container, 'pointercancel', this._onUserInputEnd, passive);
-      domToggle.call(container, 'touchstart', this._onUserInput, passive);
-      domToggle.call(container, 'touchmove', this._onUserInput, passive);
+      domToggle.call(container, 'touchstart', this._onTouchInput as EventListener, passive);
+      domToggle.call(container, 'touchmove', this._onTouchInput as EventListener, passive);
       domToggle.call(container, 'touchend', this._onUserInputEnd, passive);
       domToggle.call(container, 'touchcancel', this._onUserInputEnd, passive);
-      domToggle.call(container, 'keydown', this._onUserInput);
+      domToggle.call(container, 'keydown', this._onKeyInput as EventListener);
     }
   }
 

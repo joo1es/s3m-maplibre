@@ -157,6 +157,11 @@ export interface S3MDatasetOptions {
    */
   style?: Partial<S3MStyle>;
   /**
+   * 跨数据集加载与提交优先级（默认 0，数值越大越优先抢占全局并发槽位与软提交名额）。
+   * 适合多要素城市场景：如主体建筑 100、地面/桥梁 35~40、植被/小品 5~10。
+   */
+  loadPriority?: number;
+  /**
    * 本数据集在图层内的绘制顺序（默认 0 = 现状），数值越大越后画。
    *
    * 只在**同一透明度批次内部**有效：three 先画不透明物体再画透明物体，
@@ -379,6 +384,7 @@ export class DatasetManager {
       autoProjectCrs: ds.autoProjectCrs,
       maxTiles: ds.maxTiles ?? maxTiles,
       maxConcurrent: maxConcurrent,
+      loadPriority: ds.loadPriority,
       concurrencyPool: this.concurrencyPool,
       tileCache: ds.tileCache ?? this.tileCache ?? undefined,
       ...(ds.tileTimeoutMs !== undefined

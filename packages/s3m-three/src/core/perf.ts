@@ -35,10 +35,24 @@ export interface PerfSnapshot {
   commitMs: number;
   commitCount: number;
   programCompiles: number;
+  /** renderFrame 自身主线程 CPU 平均耗时（ms，不含等待浏览器 VSync） */
+  renderCostMsAvg: number;
+  /** renderFrame 自身主线程 CPU 峰值耗时（ms） */
+  renderCostMsMax: number;
+  /** 单帧 CPU 耗时超过 16.6ms（掉帧阈值）的次数 */
+  slowFrames: number;
+  /** 相机运动 / 缩放期间通过帧预算软提交上屏的瓦片数 */
+  softMotionCommits: number;
+  /** CPU 保护熔断触发次数（触发后自动回退严格静默） */
+  cpuBackoffCount: number;
+  /** 交互期中心凹预取跳过的边缘瓦片判定次数 */
+  foveatedSkipped: number;
 }
 
 interface MutablePerf extends PerfSnapshot {
   frameMsSum: number;
+  renderCostFrames: number;
+  renderCostMsSum: number;
 }
 
 const p: MutablePerf = {
@@ -60,6 +74,14 @@ const p: MutablePerf = {
   commitMs: 0,
   commitCount: 0,
   programCompiles: 0,
+  renderCostMsAvg: 0,
+  renderCostMsMax: 0,
+  renderCostFrames: 0,
+  renderCostMsSum: 0,
+  slowFrames: 0,
+  softMotionCommits: 0,
+  cpuBackoffCount: 0,
+  foveatedSkipped: 0,
 };
 
 const now = (): number =>
@@ -101,6 +123,22 @@ export const perf = {
     p.frameMsSum += ms;
     if (ms > p.frameMsMax) p.frameMsMax = ms;
   },
+  noteRenderCost(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0 || ms > 10_000) return;
+    p.renderCostFrames++;
+    p.renderCostMsSum += ms;
+    if (ms > p.renderCostMsMax) p.renderCostMsMax = ms;
+    if (ms > 16.6) p.slowFrames++;
+  },
+  noteSoftCommit(n = 1): void {
+    if (n > 0) p.softMotionCommits += n;
+  },
+  noteCpuBackoff(): void {
+    p.cpuBackoffCount++;
+  },
+  noteFoveatedSkip(n = 1): void {
+    if (n > 0) p.foveatedSkipped += n;
+  },
   t0: now,
 };
 
@@ -108,6 +146,7 @@ export function perfSnapshot(): PerfSnapshot {
   return {
     ...p,
     frameMsAvg: p.frames ? p.frameMsSum / p.frames : 0,
+    renderCostMsAvg: p.renderCostFrames ? p.renderCostMsSum / p.renderCostFrames : 0,
   };
 }
 

@@ -177,6 +177,12 @@ export interface S3MTilesetOptions {
   anchorOverride?: AnchorOverride;
   maxTiles?: number;
   maxConcurrent?: number;
+  /**
+   * 跨数据集加载与提交优先级（默认 0，数值越大越优先抢占全局并发槽位与软提交名额）。
+   * 多要素城市场景中可给主体建筑设高权重（如 100）、植被/小品设低权重（如 10），
+   * 防止体积小的装饰图层抢走带宽与提交预算、导致主体地标晚于周边树木出图。
+   */
+  loadPriority?: number;
   /** 可选：跨数据集共享的全局并发调度池（由 DatasetManager 注入；不传则各数据集独立并发） */
   concurrencyPool?: ConcurrencyPool;
   /** 可选：本地持久化瓦片缓存（默认关闭；传 true 或配置启用 IndexedDB + Worker 异步落盘 + Root 保护分层 LRU） */

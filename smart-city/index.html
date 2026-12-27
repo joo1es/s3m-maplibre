@@ -87,6 +87,8 @@
         <button class="telemetry-bar" id="telemetryToggle" type="button" title="展开/收起渲染与内存明细">
           <span class="tm-item"><b id="m-fps">—</b><small>FPS</small></span>
           <span class="tm-sep"></span>
+          <span class="tm-item"><b id="m-cpu">—</b><small>CPU</small></span>
+          <span class="tm-sep"></span>
           <span class="tm-item"><b id="m-tiles">—</b><small>瓦片</small></span>
           <span class="tm-sep"></span>
           <span class="tm-item"><b id="m-tris">—</b><small>面</small></span>
@@ -101,6 +103,10 @@
             <div><span>纹理</span><b id="m-textures">—</b></div>
             <div><span>着色程序</span><b id="m-programs">—</b></div>
             <div><span>网格</span><b id="m-meshes">—</b></div>
+            <div><span>CPU P95</span><b id="m-cpu-p95">—</b></div>
+            <div><span>运动提交</span><b id="m-soft-commits">—</b></div>
+            <div><span>暂缓积压</span><b id="m-held">—</b></div>
+            <div><span>CPU 保护</span><b id="m-backoff">—</b></div>
           </div>
           <canvas id="fpsSpark" width="248" height="42"></canvas>
         </div>
