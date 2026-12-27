@@ -389,6 +389,8 @@ export interface StyledMaterialOptions {
    * 不传 = 与改动前完全一致（走 three 原生的 `texture2D( map, vMapUv )`）。
    */
   texCoordZ?: boolean;
+  /** 第二套纹理（烘焙阴影图 unit1）带压缩图集矩阵 `aSecTexCoordZ`（S3M 3.0 2 分量 TextureCoordMatrix 的 .y） */
+  secTexCoordZ?: boolean;
   /** 图集材质的第二套纹理（官方 BakeTex，光照烘焙），与 base 相乘 */
   secMap?: THREE.Texture | null;
   /**

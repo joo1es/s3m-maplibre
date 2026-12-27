@@ -1,5 +1,5 @@
 {"asset":"SuperMap",
-"crs":"epsg:0",
+"crs":"epsg:4326",
 "dataType":"BIM",
 "extensions":{
 "attachFiles":[],
@@ -31,7 +31,7 @@
 "min":{"x":-264.5320684642847,"y":-93.0217694896310,"z":-138.2751413069156}},
 "url":"./Tile_-14624_42667_0000/Tile_-14624_42667_0000.s3mb"
 }],
-"version":1.0,
+"version":3.0,
 "wDescript":{
 "category":"",
 "range":{"max":335.4868469248145,"min":3.812862395528483}
