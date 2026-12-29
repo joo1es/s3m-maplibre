@@ -81,7 +81,9 @@ function octDecode(x: number, y: number, out: Float32Array, o: number): void {
     py = (1 - Math.abs(px)) * sign(py);
     px = t;
   }
-  const len = Math.hypot(px, py, z) || 1;
+  // 逐顶点热路径：三参 Math.hypot 实测约 15ns/次（比 sqrt 慢 7 倍以上），
+  // 八面体解码分量恒在 [-1,1]，不存在 hypot 要防的上溢/下溢问题
+  const len = Math.sqrt(px * px + py * py + z * z) || 1;
   out[o] = px / len;
   out[o + 1] = py / len;
   out[o + 2] = z / len;

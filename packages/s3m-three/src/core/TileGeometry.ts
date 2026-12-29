@@ -755,7 +755,7 @@ function xformNormal(n: Float32Array, x: number, y: number, z: number, out: numb
   out[0] = n[0] * x + n[3] * y + n[6] * z;
   out[1] = n[1] * x + n[4] * y + n[7] * z;
   out[2] = n[2] * x + n[5] * y + n[8] * z;
-  const len = Math.hypot(out[0], out[1], out[2]) || 1;
+  const len = Math.sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]) || 1;
   out[0] /= len;
   out[1] /= len;
   out[2] /= len;
@@ -1359,7 +1359,8 @@ function expandPipeInstance29(
         const tx = nm[0]! * nx + nm[3]! * ny + nm[6]! * nz;
         const ty = nm[1]! * nx + nm[4]! * ny + nm[7]! * nz;
         const tz = nm[2]! * nx + nm[5]! * ny + nm[8]! * nz;
-        const inv = 1 / (Math.hypot(tx, ty, tz) || 1);
+        // 逐顶点热路径：sqrt 比三参 Math.hypot 快 7 倍以上（法线经矩阵变换后模长在常态量级，无上溢风险）
+        const inv = 1 / (Math.sqrt(tx * tx + ty * ty + tz * tz) || 1);
         outNrm[dstV * 3] = tx * inv;
         outNrm[dstV * 3 + 1] = ty * inv;
         outNrm[dstV * 3 + 2] = tz * inv;
