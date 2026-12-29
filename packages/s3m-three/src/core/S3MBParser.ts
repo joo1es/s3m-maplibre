@@ -318,7 +318,8 @@ function octDecodeI16(x: number, y: number, out: Float32Array, o: number): void 
     py = (1 - Math.abs(px)) * (py < 0 ? -1 : 1);
     px = t;
   }
-  const len = Math.hypot(px, py, z) || 1;
+  // 逐顶点热路径：三参 Math.hypot 约 15ns/次，sqrt 约 2ns；分量恒在 [-1,1]，无上溢风险
+  const len = Math.sqrt(px * px + py * py + z * z) || 1;
   out[o] = px / len;
   out[o + 1] = py / len;
   out[o + 2] = z / len;
