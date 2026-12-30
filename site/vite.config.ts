@@ -70,6 +70,7 @@ const DEV_REDIRECTS: Record<string, string> = {
  */
 const STATIC_PREFIXES: Record<string, string> = {
   '/demo/three.js': 'demo/three.js',
+  '/demo/hero.js': 'demo/hero.js',
   '/demo/vendor/': 'demo/vendor/',
   '/packages/': 'packages/',
 };

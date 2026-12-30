@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from 'solid-js';
 import type { PageData } from '../lib/types';
-import LiveStage from './LiveStage';
+import HeroStage from './HeroStage';
 import ConfigStudio from './ConfigStudio';
 
 const QUICK_ROUTES = [
@@ -112,7 +112,7 @@ export default function HomePage(props: { page: PageData }) {
             </Show>
           </div>
 
-          <LiveStage preset="hero" demoHref={props.page.demoHref} />
+          <HeroStage demoHref={props.page.demoHref} />
         </div>
       </section>
 
