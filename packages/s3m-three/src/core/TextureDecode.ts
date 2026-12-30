@@ -71,9 +71,9 @@ export interface DecodeOptions {
    * 允许 `flipY = true` 的纹理也走压缩直传（图集用）。
    *
    * 关键事实：`DXTTextureDecode.DecompressImage` 写像素时**已经做了一次 flipY**
-   * （`height - 1 - sy`），而 `decodeDXT` 随后又按 `tex.flipY` 翻一次 —— 两次抵消，
-   * 所以「解成 RGBA」的结果与 DXT 块本身的顺序**逐字节一致**。也就是说压缩上传
-   * 与 RGBA 上传是同一个方向，着色器不需要任何镜像。
+   * （`height - 1 - sy`），`decodeDXT` 随后无条件再翻一次 —— 两次抵消，
+   * 所以「解成 RGBA」的结果与 DXT 块本身的顺序**逐字节一致**（与 tex.flipY 无关）。
+   * 也就是说压缩上传与 RGBA 上传是同一个方向，着色器不需要任何镜像。
    * 实测佐证：GPU 直传块的采样结果与旧 RGBA 路径同向差异为 0、镜像差异 200+。
    */
   allowCompressedFlipY?: boolean;
@@ -212,7 +212,11 @@ function decodeDXT(tex: Pick<S3MTexture, 'width' | 'height' | 'pixelFormat' | 'd
   const { width, height, pixelFormat, data } = tex;
   const out = new Uint8Array(width * height * 4);
   DXTTextureDecode.decode(out, width, height, data, pixelFormat);
-  if (tex.flipY) flipRows(out, width, height);
+  // DXTTextureDecode 写像素时内置了一次行翻转（输出相对 DXT 块序上下颠倒），
+  // 而压缩直传上传的是原始块序；RGBA 回退必须再翻回来，两条路才会同向。
+  // 经典 .s3mb（flipY=false）漏这一步时，TextureCoordMatrix 子图集会取错图集行：
+  // 草地采到 alpha=0 被镂空成棋盘、立面贴图上下颠倒。flipY=true 图集原来就走这里。
+  flipRows(out, width, height);
   return { rgba: out, hasAlpha: hasAlphaChannel(pixelFormat) };
 }
 

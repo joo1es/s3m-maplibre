@@ -10,8 +10,8 @@
  *   ② 镂空语义 s3mHasAlpha 有没有跟着走；
  *   ③ 图集分带只碰 RGBA，不碰压缩块；
  *   ④ flipY=true 的 DXT/CRN：块序与 RGBA 上传方向逐像素一致。
- * 另有一条「已知边角」：flipY=false 的 DXT 目前两条路方向相反（现网数据里不存在这种纹理，
- * 但先把它记录成事实，将来真出现时这里会红）。
+ * 另有一条经典 .s3mb 的约束：flipY=false 的 DXT 必须与压缩直传块序同向
+ * （解码器内置翻一次，回退 RGBA 再翻一次；否则草地子图集会取错图集行）。
  */
 import { describe, expect, test, afterEach } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -188,7 +188,7 @@ describe('纹理路径矩阵', () => {
     expect(maxDiff(flipRows(publicDecode, W, H), rgba.rgba!)).toBeLessThanOrEqual(1);
   });
 
-  test('已知边角：flipY=false 的 DXT 两条路方向相反（现网无此数据，出现即需处理）', async () => {
+  test('flipY=false 的 DXT（经典 .s3mb）：RGBA 回退与压缩直传同向', async () => {
     const tex = dxt(33779, PixelFormat.DXT5, false);
     tex.data = dxt5Gradient(W, H);
     const rgba = await decodeTextureData(tex, { compressed: false });
@@ -197,7 +197,7 @@ describe('纹理路径矩阵', () => {
 
     const publicDecode = new Uint8Array(W * H * 4);
     DXTTextureDecode.decode(publicDecode, W, H, compressed.blocks!, PixelFormat.DXT5);
-    // 「块序」与 RGBA 路径不同向 —— 这正是这条边角的风险
-    expect(maxDiff(flipRows(publicDecode, W, H), rgba.rgba!)).toBeGreaterThan(0);
+    // 解码器内置翻一次，回退 RGBA 必须再翻一次才能与上传给 GPU 的块序一致
+    expect(maxDiff(flipRows(publicDecode, W, H), rgba.rgba!)).toBe(0);
   });
 });

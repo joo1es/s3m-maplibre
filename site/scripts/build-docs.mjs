@@ -43,12 +43,16 @@ function injectMeta(template, title, description) {
     );
 }
 
-/** 把 vite 注入的 <link rel="stylesheet"> 换成内联 <style>，零 FOUC 且 file:// 可用 */
+/** 把 vite 注入的本地 <link rel="stylesheet"> 换成内联 <style>，零 FOUC 且 file:// 可用（跳过外链字体） */
 async function inlineStylesheet(html) {
-  const match = html.match(/<link[^>]+rel="stylesheet"[^>]*href="([^"]+)"[^>]*>/);
-  if (!match) return html;
-  const css = await readFile(path.join(DIST, match[1].replace(/^\.\//, '')), 'utf8');
-  return html.replace(match[0], `<style>${css}</style>`);
+  const re = /<link[^>]+rel="stylesheet"[^>]*href="([^"]+)"[^>]*>/g;
+  for (const match of html.matchAll(re)) {
+    const href = match[1];
+    if (/^(https?:)?\/\//.test(href)) continue;
+    const css = await readFile(path.join(DIST, href.replace(/^\.\//, '')), 'utf8');
+    return html.replace(match[0], `<style>${css}</style>`);
+  }
+  return html;
 }
 
 async function main() {

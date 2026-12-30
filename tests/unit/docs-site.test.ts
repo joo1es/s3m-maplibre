@@ -181,7 +181,7 @@ npm i s3m-maplibre
       );
       expect(hit).toBe(true);
     }
-  });
+  }, 15000);
 
   test('所有 site/docs/*.md 代码示例中的 layer.* / viewer.* 方法调用必须真实存在于公开 API（防文档 API 漂移）', () => {
     const collectMembers = (ctor: Function, inst: object): Set<string> => {

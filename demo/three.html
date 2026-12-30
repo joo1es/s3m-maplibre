@@ -7,186 +7,224 @@
     <script type="importmap">
       { "imports": { "three": "./vendor/three.module.js", "s3m-three": "../packages/s3m-three/dist/index.js" } }
     </script>
+    <script>
+      (function () {
+        var params = new URLSearchParams(location.search);
+        if (params.get('inDocs') === '1') {
+          document.documentElement.classList.add('s3m-in-docs');
+          var applyT = function (t) {
+            var light = t === 'light';
+            document.documentElement.classList.toggle('s3m-docs-light', light);
+            document.documentElement.classList.toggle('s3m-docs-dark', !light);
+          };
+          applyT(params.get('theme') || 'light');
+          window.addEventListener('message', function (ev) {
+            if (ev.data && ev.data.type === 's3m:theme') applyT(ev.data.theme);
+          });
+        }
+      })();
+    </script>
     <style>
       :root {
-        --bg-glass: rgba(13, 20, 32, 0.86);
-        --border-glass: rgba(255, 255, 255, 0.08);
-        --accent: #38bdf8;
-        --accent-glow: rgba(56, 189, 248, 0.25);
-        --text-main: #f8fafc;
-        --text-sub: #94a3b8;
-        --text-muted: #64748b;
+        --bg-glass: rgba(11, 21, 48, 0.86);
+        --border-glass: rgba(148, 175, 224, 0.2);
+        --accent: #0876fd;
+        --accent-soft: rgba(59, 158, 255, 0.14);
+        --accent-glow: rgba(8, 118, 253, 0.24);
+        --text-main: #f4f8ff;
+        --text-sub: #9cb2d9;
+        --text-muted: #7e94bc;
       }
       * { box-sizing: border-box; }
       html, body {
-        margin: 0; height: 100%; overflow: hidden; background: #0b101b;
-        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        margin: 0; height: 100%; overflow: hidden; background: #060d1c;
+        font-family: "Inter", "MiSans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, sans-serif;
         color: var(--text-main);
         -webkit-font-smoothing: antialiased;
       }
       canvas { display: block; width: 100%; height: 100%; }
 
-      /* 毛玻璃面板容器 */
       .card {
         background: var(--bg-glass);
         border: 1px solid var(--border-glass);
-        border-radius: 12px;
-        backdrop-filter: blur(16px);
-        -webkit-backdrop-filter: blur(16px);
-        box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.04);
+        border-radius: 16px;
+        -webkit-backdrop-filter: blur(18px);
+        backdrop-filter: blur(18px);
+        box-shadow: 0 22px 44px -12px rgba(0, 0, 0, 0.56), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
       }
 
       #panel {
-        /* 56px 给顶部的演示切换栏让位 */
-        position: absolute; top: 56px; left: 16px; z-index: 5;
-        width: 290px; padding: 14px 16px;
-        display: flex; flex-direction: column; gap: 12px;
+        position: absolute; top: 64px; left: 18px; z-index: 5;
+        width: 300px; padding: 18px;
+        display: flex; flex-direction: column; gap: 14px;
       }
+
       html.s3m-in-docs .demo-tabs { display: none !important; }
       html.s3m-in-docs #panel { top: 14px !important; }
+      html.s3m-in-docs #hint { display: none !important; }
+      html.s3m-in-docs.s3m-docs-light {
+        --bg-glass: rgba(255, 255, 255, 0.92);
+        --border-glass: #e6eaf2;
+        --text-main: #07204c;
+        --text-sub: #5a6b92;
+        --text-muted: #6e7fa3;
+      }
+      html.s3m-in-docs.s3m-docs-light,
+      html.s3m-in-docs.s3m-docs-light body { background: #f3f6fc; color: #07204c; }
+      html.s3m-in-docs.s3m-docs-light .card { box-shadow: 0 8px 24px -10px rgba(7, 32, 76, 0.14); }
+      html.s3m-in-docs.s3m-docs-light .brand-header { border-bottom-color: #edf1f8; }
+      html.s3m-in-docs.s3m-docs-light .brand-badge { background: #f5f0fe; color: #6d28d9; border-color: #d9c8f8; }
+      html.s3m-in-docs.s3m-docs-light .form-select { background: #ffffff; color: #07204c; border-color: #dce4f2; }
+      html.s3m-in-docs.s3m-docs-light .seg { background: #f4f7fc; border-color: #e6eaf2; }
+      html.s3m-in-docs.s3m-docs-light .seg button { color: #5a6b92; }
+      html.s3m-in-docs.s3m-docs-light .seg button.on { color: #ffffff; background: #0876fd; }
+      html.s3m-in-docs.s3m-docs-light .stat-grid { border-top-color: #edf1f8; }
+      html.s3m-in-docs.s3m-docs-light .stat-chip { background: #f5f8fe; border-color: #e6eaf2; }
+      html.s3m-in-docs.s3m-docs-light .stat-chip b { color: #07204c; }
 
-      /* 演示切换栏 —— 与 site/src/shared/demo-tabs.ts 产出的标记 / 样式保持一致。
-         这一页没有构建入口（直接维护产物），所以这里是手写副本，改那边记得同步这里。 */
       .demo-tabs {
         position: fixed;
-        top: 12px;
+        top: 14px;
         left: 50%;
         transform: translateX(-50%);
         z-index: 60;
         display: flex;
+        align-items: center;
         gap: 2px;
-        padding: 3px;
+        padding: 4px;
         border-radius: 999px;
-        background: rgba(15, 23, 42, 0.82);
-        border: 1px solid rgba(148, 163, 184, 0.28);
-        backdrop-filter: blur(8px);
-        font: 12px/1 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        background: rgba(11, 21, 48, 0.84);
+        border: 1px solid rgba(148, 175, 224, 0.24);
+        box-shadow: 0 12px 32px -10px rgba(7, 32, 76, 0.45);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+        font: 600 12.5px/1 "Manrope", "Inter", "MiSans", "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
         white-space: nowrap;
       }
       .demo-tabs a {
-        padding: 6px 12px;
+        padding: 7px 14px;
         border-radius: 999px;
-        color: #cbd5e1;
+        color: #cbd8f0;
         text-decoration: none;
         transition: background 0.15s, color 0.15s;
       }
-      .demo-tabs a:hover { color: #fff; background: rgba(56, 189, 248, 0.16); }
-      .demo-tabs a.on { background: #0ea5e9; color: #04121f; font-weight: 600; }
+      .demo-tabs a:hover { color: #ffffff; background: rgba(59, 158, 255, 0.18); }
+      .demo-tabs a.on { background: #0876fd; color: #ffffff; font-weight: 700; box-shadow: 0 4px 12px -2px rgba(8, 118, 253, 0.5); }
       .demo-tabs a.docs {
-        margin-left: 3px;
-        border-left: 1px solid rgba(148, 163, 184, 0.28);
+        margin-left: 4px;
+        border-left: 1px solid rgba(148, 175, 224, 0.26);
         border-radius: 0 999px 999px 0;
-        padding-left: 14px;
-        color: #94a3b8;
+        padding-left: 15px;
+        color: #9cb2d9;
       }
 
-      /* 头部品牌栏 */
       .brand-header {
         display: flex; align-items: center; justify-content: space-between;
-        padding-bottom: 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        padding-bottom: 12px; border-bottom: 1px solid rgba(148, 175, 224, 0.14);
       }
       .brand-title {
-        display: flex; align-items: center; gap: 7px;
-        font-size: 14px; font-weight: 700; letter-spacing: -0.01em;
-        background: linear-gradient(135deg, #ffffff 40%, #94a3b8 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
+        display: flex; align-items: center; gap: 9px;
+        font-family: "Manrope", "MiSans", "PingFang SC", sans-serif;
+        font-size: 15px; font-weight: 800; letter-spacing: -0.02em;
+        color: var(--text-main);
+      }
+      .brand-mark {
+        width: 26px; height: 26px; border-radius: 8px;
+        background: #7c3aed; color: #fff;
+        display: grid; place-items: center;
       }
       .brand-badge {
-        font-size: 10.5px; font-weight: 600; padding: 2px 7px;
-        background: rgba(56, 189, 248, 0.12); color: var(--accent);
-        border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 12px;
-        font-family: ui-monospace, monospace;
+        font-size: 10.5px; font-weight: 600; padding: 3px 9px;
+        background: rgba(139, 92, 246, 0.16); color: #c4b5fd;
+        border: 1px solid rgba(167, 139, 250, 0.32); border-radius: 999px;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
       }
 
-      /* 顶部跨页导航已经上移到 .demo-tabs，面板里不再有 nav-pills */
+      .desc-text { color: var(--text-sub); font-size: 12.2px; line-height: 1.6; margin: 0; }
 
-      .desc-text {
-        color: var(--text-sub); font-size: 11.5px; line-height: 1.5; margin: 0;
-      }
-
-      /* 表单与分段按钮 */
       .section-title {
-        font-size: 11px; font-weight: 600; color: #cbd5e1;
-        text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px;
+        font-family: "Manrope", "MiSans", "PingFang SC", sans-serif;
+        font-size: 11px; font-weight: 800; color: var(--text-muted);
+        text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 7px;
       }
       .form-select {
-        width: 100%; padding: 6px 8px; font-size: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 6px; background: #0f172a; color: #f8fafc; outline: none;
+        width: 100%; padding: 8px 10px; font-size: 12.5px;
+        border: 1px solid rgba(148, 175, 224, 0.22);
+        border-radius: 8px; background: rgba(6, 13, 28, 0.72); color: #f4f8ff; outline: none;
         transition: border-color 0.15s; cursor: pointer;
       }
-      .form-select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+      .form-select:focus { border-color: #3b9eff; box-shadow: 0 0 0 3px var(--accent-glow); }
 
       .seg {
-        display: flex; background: rgba(0, 0, 0, 0.3);
-        border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px;
-        padding: 2px; gap: 2px;
+        display: flex; background: rgba(6, 13, 28, 0.45);
+        border: 1px solid rgba(148, 175, 224, 0.14); border-radius: 8px;
+        padding: 3px; gap: 3px;
       }
       .seg button {
         flex: 1; background: transparent; border: none;
-        color: var(--text-sub); padding: 5px 0; font-size: 11.5px;
-        border-radius: 4px; cursor: pointer; font-weight: 500;
+        color: var(--text-sub); padding: 6px 0; font-size: 12px;
+        border-radius: 6px; cursor: pointer; font-weight: 600;
         transition: all 0.15s ease; font-family: inherit;
       }
-      .seg button:hover { color: var(--text-main); background: rgba(255, 255, 255, 0.05); }
+      .seg button:hover { color: var(--text-main); background: rgba(255, 255, 255, 0.06); }
       .seg button.on {
-        background: #2563eb; color: #ffffff; font-weight: 600;
-        box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+        background: #0876fd; color: #ffffff; font-weight: 700;
+        box-shadow: 0 4px 12px -2px rgba(8, 118, 253, 0.45);
       }
 
-      /* 底部遥测数据 */
       .stat-grid {
-        border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 10px; margin-top: 4px;
-        display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; font-size: 11px;
+        border-top: 1px solid rgba(148, 175, 224, 0.14); padding-top: 12px;
+        display: grid; grid-template-columns: 1fr 1fr; gap: 7px 8px; font-size: 11.5px;
       }
       .stat-chip {
         display: flex; justify-content: space-between; align-items: center;
-        background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.05);
-        border-radius: 6px; padding: 5px 8px; color: var(--text-muted);
+        background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(148, 175, 224, 0.1);
+        border-radius: 8px; padding: 6px 9px; color: var(--text-muted);
       }
-      .stat-chip b { color: var(--text-main); font-weight: 600; font-family: ui-monospace, monospace; font-size: 11px; }
+      .stat-chip b { color: var(--text-main); font-weight: 600; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11.5px; }
 
-      /* 底部中心提示胶囊 */
       #hint {
         position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 4;
-        color: var(--text-sub); font-size: 11.5px; background: rgba(13, 20, 32, 0.85);
-        border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 20px;
-        padding: 6px 16px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-        backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+        color: var(--text-sub); font-size: 12px; background: rgba(11, 21, 48, 0.84);
+        border: 1px solid rgba(148, 175, 224, 0.2); border-radius: 999px;
+        padding: 7px 18px; box-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.45);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
         white-space: nowrap; pointer-events: none;
       }
 
-      /* 跟随系统的浅色模式 (Light Mode) */
       @media (prefers-color-scheme: light) {
         :root {
-          --bg-glass: rgba(255, 255, 255, 0.88);
-          --border-glass: rgba(0, 0, 0, 0.08);
-          --accent: #0284c7;
-          --accent-glow: rgba(2, 132, 199, 0.25);
-          --text-main: #0f172a;
-          --text-sub: #475569;
-          --text-muted: #64748b;
+          --bg-glass: rgba(255, 255, 255, 0.9);
+          --border-glass: #e6eaf2;
+          --text-main: #07204c;
+          --text-sub: #5a6b92;
+          --text-muted: #6e7fa3;
         }
-        html, body { background: #e2e8f0; color: #0f172a; }
-        .card { box-shadow: 0 16px 36px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.04); }
-        .brand-title { background: linear-gradient(135deg, #0f172a 40%, #475569 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-        .brand-header { border-bottom-color: rgba(0, 0, 0, 0.06); }
-        .form-select { background: #ffffff; color: #0f172a; border-color: #cbd5e1; }
-        .seg { background: rgba(0, 0, 0, 0.05); border-color: rgba(0, 0, 0, 0.08); }
-        .seg button { color: #64748b; }
-        .seg button:hover { color: #0f172a; }
-        .stat-grid { border-top-color: rgba(0, 0, 0, 0.06); }
-        .stat-chip { background: rgba(0, 0, 0, 0.02); border-color: rgba(0, 0, 0, 0.05); }
-        .stat-chip b { color: #0f172a; }
-        #hint { background: rgba(255, 255, 255, 0.92); border-color: rgba(0, 0, 0, 0.1); color: #475569; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1); }
+        html, body { background: #eff3fa; color: #07204c; }
+        .card { box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 18px 40px -16px rgba(7, 32, 76, 0.16); }
+        .demo-tabs { background: rgba(251, 252, 254, 0.9); border-color: rgba(7, 32, 76, 0.12); box-shadow: 0 10px 28px -10px rgba(7, 32, 76, 0.18); }
+        .demo-tabs a { color: #3d4e75; }
+        .demo-tabs a:hover { color: #07204c; background: #ecf3fe; }
+        .demo-tabs a.on { color: #ffffff; background: #0876fd; }
+        .demo-tabs a.docs { border-left-color: rgba(7, 32, 76, 0.12); color: #5a6b92; }
+        .brand-header { border-bottom-color: #edf1f8; }
+        .brand-badge { background: #f5f0fe; color: #6d28d9; border-color: #d9c8f8; }
+        .form-select { background: #ffffff; color: #07204c; border-color: #dce4f2; }
+        .seg { background: #f4f7fc; border-color: #e6eaf2; }
+        .seg button { color: #5a6b92; }
+        .seg button:hover { color: #07204c; }
+        .stat-grid { border-top-color: #edf1f8; }
+        .stat-chip { background: #f5f8fe; border-color: #e6eaf2; }
+        .stat-chip b { color: #07204c; }
+        #hint { background: rgba(255, 255, 255, 0.92); border-color: #e6eaf2; color: #3d4e75; box-shadow: 0 10px 28px -10px rgba(7, 32, 76, 0.16); }
       }
     </style>
   </head>
   <body>
-    <script>if (new URLSearchParams(location.search).get('inDocs') === '1') document.documentElement.classList.add('s3m-in-docs');</script>
     <nav class="demo-tabs" aria-label="演示切换">
       <a href="./index.html">数据集演示</a>
+      <a href="./host.html">宿主切换</a>
       <a class="on" aria-current="page" href="./three.html">three.js</a>
       <a href="./analysis.html">空间分析</a>
       <a class="docs" href="../docs/index.html">文档</a>
@@ -195,8 +233,13 @@
     <div id="panel" class="card">
       <div class="brand-header">
         <div class="brand-title">
-          <span>🏢</span>
-          <span>s3m-maplibre</span>
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+              <path d="M12 2.8 20.4 7.6v8.8L12 21.2 3.6 16.4V7.6L12 2.8z" />
+              <path d="M12 12.2 20.4 7.6M12 12.2 3.6 7.6M12 12.2v9" />
+            </svg>
+          </span>
+          <span>s3m-three</span>
         </div>
         <span class="brand-badge">Three.js</span>
       </div>

@@ -42,43 +42,58 @@ const DOCS_HREF = '../docs/index.html';
 const CSS = `
 .demo-tabs {
   position: fixed;
-  top: 12px;
+  top: 14px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
   display: flex;
+  align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: 4px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.82);
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  backdrop-filter: blur(8px);
-  font: 12px/1 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: rgba(11, 21, 48, 0.84);
+  border: 1px solid rgba(148, 175, 224, 0.24);
+  box-shadow: 0 12px 32px -10px rgba(7, 32, 76, 0.45);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  font: 600 12.5px/1 "Manrope", "Inter", "MiSans", "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
   white-space: nowrap;
 }
 .demo-tabs a {
-  padding: 6px 12px;
+  padding: 7px 14px;
   border-radius: 999px;
-  color: #cbd5e1;
+  color: #cbd8f0;
   text-decoration: none;
   transition: background 0.15s, color 0.15s;
 }
 .demo-tabs a:hover {
-  color: #fff;
-  background: rgba(56, 189, 248, 0.16);
+  color: #ffffff;
+  background: rgba(59, 158, 255, 0.18);
 }
 .demo-tabs a.on {
-  background: #0ea5e9;
-  color: #04121f;
-  font-weight: 600;
+  background: #0876fd;
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 4px 12px -2px rgba(8, 118, 253, 0.5);
 }
 /* 文档不是演示，用分隔线和弱一档的样式区分 */
 .demo-tabs a.docs {
-  margin-left: 3px;
-  border-left: 1px solid rgba(148, 163, 184, 0.28);
+  margin-left: 4px;
+  border-left: 1px solid rgba(148, 175, 224, 0.26);
   border-radius: 0 999px 999px 0;
-  padding-left: 14px;
-  color: #94a3b8;
+  padding-left: 15px;
+  color: #9cb2d9;
+}
+@media (prefers-color-scheme: light) {
+  .demo-tabs {
+    background: rgba(251, 252, 254, 0.9);
+    border-color: rgba(7, 32, 76, 0.12);
+    box-shadow: 0 10px 28px -10px rgba(7, 32, 76, 0.18);
+  }
+  .demo-tabs a { color: #3d4e75; }
+  .demo-tabs a:hover { color: #07204c; background: #ecf3fe; }
+  .demo-tabs a.on { color: #ffffff; background: #0876fd; }
+  .demo-tabs a.docs { border-left-color: rgba(7, 32, 76, 0.12); color: #5a6b92; }
 }
 `;
 
@@ -90,16 +105,73 @@ const CSS = `
  */
 export function mountDemoTabs(current: DemoPageId): void {
   if (typeof document === 'undefined') return;
-  // 嵌入文档站「演示中心」时隐藏独立顶栏，并把各页左侧面板上移对齐，避免双层导航打架
+  // 嵌入文档站时隐藏独立顶栏，把面板上移对齐并跟随文档站明暗主题，消除双层导航与割裂感
   if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('inDocs') === '1') {
+    const params = new URLSearchParams(window.location.search);
+    const applyDocsTheme = (t: string | null | undefined) => {
+      const light = t === 'light';
+      document.documentElement.classList.toggle('s3m-docs-light', light);
+      document.documentElement.classList.toggle('s3m-docs-dark', !light);
+    };
     document.documentElement.classList.add('s3m-in-docs');
+    applyDocsTheme(params.get('theme') ?? 'light');
+    window.addEventListener('message', (ev) => {
+      if (ev.data && typeof ev.data === 'object' && ev.data.type === 's3m:theme') {
+        applyDocsTheme(ev.data.theme);
+      }
+    });
     if (!document.getElementById('demo-indocs-style')) {
       const style = document.createElement('style');
       style.id = 'demo-indocs-style';
       style.textContent = `
         html.s3m-in-docs .demo-tabs { display: none !important; }
         html.s3m-in-docs #panel,
-        html.s3m-in-docs .panel { top: 14px !important; max-height: calc(100% - 28px) !important; }
+        html.s3m-in-docs .panel,
+        html.s3m-in-docs #toolbar,
+        html.s3m-in-docs #bar,
+        html.s3m-in-docs #sky { top: 14px !important; }
+        html.s3m-in-docs #toolbar { max-width: calc(100% - 74px) !important; }
+        html.s3m-in-docs #panel,
+        html.s3m-in-docs .panel { max-height: calc(100% - 28px) !important; }
+        html.s3m-in-docs #hint { display: none !important; }
+        html.s3m-in-docs.s3m-docs-light #toolbar,
+        html.s3m-in-docs.s3m-docs-light #hud,
+        html.s3m-in-docs.s3m-docs-light #bar,
+        html.s3m-in-docs.s3m-docs-light #sky,
+        html.s3m-in-docs.s3m-docs-light .card {
+          background: rgba(255, 255, 255, 0.92) !important;
+          border-color: #e6eaf2 !important;
+          color: #1a2748 !important;
+          box-shadow: 0 8px 24px -10px rgba(7, 32, 76, 0.14) !important;
+        }
+        html.s3m-in-docs.s3m-docs-light #toolbar button {
+          background: #f5f8fe !important;
+          border-color: #dce4f2 !important;
+          color: #1a2748 !important;
+        }
+        html.s3m-in-docs.s3m-docs-light #toolbar button.on {
+          background: #0876fd !important;
+          border-color: #0876fd !important;
+          color: #ffffff !important;
+        }
+        html.s3m-in-docs.s3m-docs-light #bar h1,
+        html.s3m-in-docs.s3m-docs-light #hud b { color: #0758b8 !important; }
+        html.s3m-in-docs.s3m-docs-light #bar select,
+        html.s3m-in-docs.s3m-docs-light #bar input {
+          background: #ffffff !important;
+          border-color: #dce4f2 !important;
+          color: #07204c !important;
+        }
+        html.s3m-in-docs.s3m-docs-light #bar .presets button {
+          background: #f5f8fe !important;
+          border-color: #dce4f2 !important;
+          color: #3d4e75 !important;
+        }
+        html.s3m-in-docs.s3m-docs-light #bar .presets button.active {
+          background: #0876fd !important;
+          border-color: #0876fd !important;
+          color: #ffffff !important;
+        }
       `;
       document.head.appendChild(style);
     }

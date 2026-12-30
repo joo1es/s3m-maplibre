@@ -1,4 +1,4 @@
-import { Show, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { PageData } from './lib/types';
 import Header from './components/Header';
 import Sidebar from './components/Sidebar';
@@ -10,6 +10,40 @@ import ArchDiagram from './components/ArchDiagram';
 import TroubleshootWizard from './components/TroubleshootWizard';
 import DemoTheater from './components/DemoTheater';
 import ApiReferenceView from './components/ApiReferenceView';
+import EmbeddedDemo, { type EmbeddedDemoId } from './components/EmbeddedDemo';
+
+type BodySegment =
+  | { kind: 'html'; html: string }
+  | { kind: 'demo'; id: EmbeddedDemoId; query: string; title: string; desc: string };
+
+function unescapeAttr(s: string): string {
+  return s
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function splitDemoSlots(html: string): BodySegment[] {
+  const re =
+    /<div class="doc-demo-slot" data-demo-id="([^"]+)"(?: data-demo-query="([^"]*)")? data-demo-title="([^"]*)" data-demo-desc="([^"]*)"><\/div>/g;
+  const segments: BodySegment[] = [];
+  let cursor = 0;
+  for (const m of html.matchAll(re)) {
+    const idx = m.index ?? 0;
+    if (idx > cursor) segments.push({ kind: 'html', html: html.slice(cursor, idx) });
+    segments.push({
+      kind: 'demo',
+      id: m[1]! as EmbeddedDemoId,
+      query: unescapeAttr(m[2] ?? ''),
+      title: unescapeAttr(m[3] ?? ''),
+      desc: unescapeAttr(m[4] ?? ''),
+    });
+    cursor = idx + m[0].length;
+  }
+  if (cursor < html.length) segments.push({ kind: 'html', html: html.slice(cursor) });
+  return segments;
+}
 
 const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
 
@@ -136,6 +170,7 @@ export default function DocApp(props: { page: PageData }) {
               <Sidebar
                 sections={props.page.nav}
                 currentEntry={props.page.entry}
+                currentSection="起步"
                 mobileOpen={mobileNavOpen()}
                 onCloseMobile={() => setMobileNavOpen(false)}
               />
@@ -144,16 +179,58 @@ export default function DocApp(props: { page: PageData }) {
           </>
         }
       >
+        <Show
+          when={props.page.entry !== 'smart-city.html'}
+          fallback={
+            <>
+              <div class="home-mobile-drawer">
+                <Sidebar
+                  sections={props.page.nav}
+                  currentEntry={props.page.entry}
+                  currentSection="起步"
+                  mobileOpen={mobileNavOpen()}
+                  onCloseMobile={() => setMobileNavOpen(false)}
+                />
+              </div>
+              <main class="smart-city-shell">
+                <iframe
+                  class="smart-city-iframe"
+                  src={`${props.page.smartCityHref}?inDocs=1`}
+                  title="智慧城市 CBD 三维数字孪生"
+                  loading="eager"
+                />
+              </main>
+            </>
+          }
+        >
         <div
           class="layout"
-          classList={{ 'layout-wide': props.page.entry === 'guide-demos.html' || props.page.entry === 'api-reference.html' }}
+          classList={{
+            'layout-wide':
+              props.page.entry === 'guide-demos.html' || props.page.entry === 'api-reference.html',
+            'layout-single': props.page.entry === 'changelog.html',
+          }}
         >
-          <Sidebar
-            sections={props.page.nav}
-            currentEntry={props.page.entry}
-            mobileOpen={mobileNavOpen()}
-            onCloseMobile={() => setMobileNavOpen(false)}
-          />
+          <Show when={props.page.entry !== 'changelog.html'}>
+            <Sidebar
+              sections={props.page.nav}
+              currentEntry={props.page.entry}
+              currentSection={props.page.section}
+              mobileOpen={mobileNavOpen()}
+              onCloseMobile={() => setMobileNavOpen(false)}
+            />
+          </Show>
+          <Show when={props.page.entry === 'changelog.html'}>
+            <div class="home-mobile-drawer">
+              <Sidebar
+                sections={props.page.nav}
+                currentEntry={props.page.entry}
+                currentSection="起步"
+                mobileOpen={mobileNavOpen()}
+                onCloseMobile={() => setMobileNavOpen(false)}
+              />
+            </div>
+          </Show>
 
           <div class="content-col">
             <div class="doc-meta-bar">
@@ -180,9 +257,6 @@ export default function DocApp(props: { page: PageData }) {
               <Show when={props.page.entry === 'guide-animation.html'}>
                 <LiveStage preset="animation" demoHref={props.page.demoHref} />
               </Show>
-              <Show when={props.page.entry === 'guide-analysis-overlays.html'}>
-                <LiveStage preset="analysis" demoHref={props.page.demoHref} />
-              </Show>
               <Show when={props.page.entry === 'guide-projection-camera.html'}>
                 <LiveStage preset="projection" demoHref={props.page.demoHref} />
               </Show>
@@ -201,7 +275,23 @@ export default function DocApp(props: { page: PageData }) {
                 {(ref) => <ApiReferenceView data={ref()} repo={props.page.repo} />}
               </Show>
 
-              <div innerHTML={splitContent().rest} />
+              <For each={splitDemoSlots(splitContent().rest)}>
+                {(seg) =>
+                  seg.kind === 'html' ? (
+                    <div innerHTML={seg.html} />
+                  ) : (
+                    <EmbeddedDemo
+                      id={seg.id}
+                      query={seg.query}
+                      title={seg.title}
+                      desc={seg.desc}
+                      demoHref={props.page.demoHref}
+                      analysisHref={props.page.analysisHref}
+                      threeDemoHref={props.page.threeDemoHref}
+                    />
+                  )
+                }
+              </For>
             </main>
 
             {/* 上一篇 / 下一篇 渐进阅读导航 */}
@@ -250,10 +340,17 @@ export default function DocApp(props: { page: PageData }) {
             </footer>
           </div>
 
-          <Show when={props.page.entry !== 'guide-demos.html' && props.page.entry !== 'api-reference.html'}>
+          <Show
+            when={
+              props.page.entry !== 'guide-demos.html' &&
+              props.page.entry !== 'api-reference.html' &&
+              props.page.entry !== 'changelog.html'
+            }
+          >
             <Toc items={props.page.toc} activeId={activeId()} />
           </Show>
         </div>
+        </Show>
       </Show>
 
       <SearchModal

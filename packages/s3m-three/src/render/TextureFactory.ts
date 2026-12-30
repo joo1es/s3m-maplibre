@@ -107,6 +107,84 @@ export function setAstcTexturesSupported(v: boolean): void {
   astcTexturesSupported = v;
 }
 
+/** `syncRendererTextureCapabilities` 需要的最小 renderer 结构（three WebGLRenderer 直接满足） */
+export interface TextureCapabilityRenderer {
+  getContext?: () => WebGLRenderingContext | WebGL2RenderingContext | null | undefined;
+  capabilities?: { getMaxAnisotropy?: () => number };
+  extensions?: { has?: (name: string) => boolean };
+}
+
+export interface SyncTextureCapabilitiesOptions {
+  /** 各向异性上限；默认 Infinity = 取 GPU 最大值 */
+  anisotropyCap?: number;
+  /** 宿主已缓存 GL 上下文时直接传入，省一次 getContext 调用 */
+  gl?: WebGLRenderingContext | WebGL2RenderingContext | null;
+}
+
+export interface SyncedTextureCapabilities {
+  s3tcSupported: boolean;
+  astcSupported: boolean;
+  maxAnisotropy: number;
+}
+
+function probeExtension(
+  renderer: TextureCapabilityRenderer | null | undefined,
+  gl: WebGLRenderingContext | WebGL2RenderingContext | null | undefined,
+  name: string,
+): boolean {
+  try {
+    if (gl && typeof gl.getExtension === 'function') return !!gl.getExtension(name);
+    if (typeof renderer?.extensions?.has === 'function') return !!renderer.extensions.has(name);
+  } catch {
+    // 上下文丢失 / 测试桩未实现：按不支持处理，绝不阻断渲染初始化
+  }
+  return false;
+}
+
+/**
+ * 一键同步宿主渲染器的纹理能力：S3TC / ASTC 压缩直传开关 + 各向异性上限。
+ *
+ * 纯 Three.js 宿主自己创建 `WebGLRenderer` 时，`S3MTileset` 拿不到 GL 上下文，
+ * 必须在 renderer 就绪后调用一次；`S3MViewer` 内部也走这条口径。
+ * 判断与旧逻辑一致：S3TC 必须 `s3tc` 与 `s3tc_srgb` 两个扩展同时可用（缺 srgb 会颜色失配）。
+ * 传 `gl` 可复用已有上下文；非法 / 缺失输入安全回退为「不支持 + anisotropy = 1」。
+ */
+export function syncRendererTextureCapabilities(
+  renderer: TextureCapabilityRenderer | null | undefined,
+  options: SyncTextureCapabilitiesOptions = {},
+): SyncedTextureCapabilities {
+  let gl = options.gl ?? null;
+  if (!gl) {
+    try {
+      gl = renderer?.getContext?.() ?? null;
+    } catch {
+      gl = null;
+    }
+  }
+
+  const s3tcSupported =
+    probeExtension(renderer, gl, 'WEBGL_compressed_texture_s3tc') &&
+    probeExtension(renderer, gl, 'WEBGL_compressed_texture_s3tc_srgb');
+  const astcSupported = probeExtension(renderer, gl, 'WEBGL_compressed_texture_astc');
+
+  let reportedAnisotropy = 1;
+  try {
+    reportedAnisotropy = renderer?.capabilities?.getMaxAnisotropy?.() ?? 1;
+  } catch {
+    reportedAnisotropy = 1;
+  }
+  const maxAnisotropy =
+    Number.isFinite(reportedAnisotropy) && reportedAnisotropy >= 1
+      ? Math.max(1, Math.floor(reportedAnisotropy))
+      : 1;
+
+  setCompressedTexturesSupported(s3tcSupported);
+  setAstcTexturesSupported(astcSupported);
+  setMaxAnisotropy(maxAnisotropy, options.anisotropyCap ?? Infinity);
+
+  return { s3tcSupported, astcSupported, maxAnisotropy };
+}
+
 export interface DecodedTexture {
   texture: THREE.Texture | null;
   /** 实际走的解码路径，`unsupported(26)` 这类值会进 stats.skipped */
@@ -332,8 +410,8 @@ export async function createTexture(
   texture.needsUpdate = true;
   // 原始图集走压缩直传：**不需要任何行序修正**。
   //
-  // DXTTextureDecode 解块时内置了一次 flipY，TextureDecode 又按 tex.flipY 翻一次，
-  // 两次抵消 —— 解成 RGBA 的结果与块序逐字节相同，所以压缩上传与旧的 RGBA 上传同向。
+  // DXTTextureDecode 解块时内置了一次 flipY，TextureDecode.decodeDXT 再无条件翻一次，
+  // 两次抵消 —— 解成 RGBA 的结果与块序逐字节相同（无论 flipY 取值），压缩上传与 RGBA 同向。
   // （曾按「块是底朝上」在着色器里镜像 v，结果桥面整片错位；GPU 实测同向差 0、镜像差 200+。）
   // 镂空语义：解成 RGBA 时 DataTexture 会置 s3mHasAlpha（DXT5 才有 alpha），压缩直传
   // 后必须一致，否则 alphaTest 静默消失。这条对**非图集**的单张 DXT5 同样成立 ——

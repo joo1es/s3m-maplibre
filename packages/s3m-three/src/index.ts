@@ -208,7 +208,8 @@ export type { LightingPreset, PresetLightIntensities } from './render/lightingPr
 export { buildTileObjects, setSplatViewport } from './render/GeometryBuilder.js';
 export type { BuildTileOptions, BuildTileResult, TileBuildStats } from './render/GeometryBuilder.js';
 
-export { createTexture, PixelFormat, setMaxAnisotropy, setMaxTextureSize, setSrgbTextureDecode } from './render/TextureFactory.js';
+export { createTexture, PixelFormat, setMaxAnisotropy, setMaxTextureSize, setSrgbTextureDecode, setCompressedTexturesSupported, setAstcTexturesSupported, syncRendererTextureCapabilities } from './render/TextureFactory.js';
+export type { TextureCapabilityRenderer, SyncTextureCapabilitiesOptions, SyncedTextureCapabilities } from './render/TextureFactory.js';
 export { setColorPipeline, getColorPipeline } from './render/StyleMaterial.js';
 export type { ColorPipeline } from './render/StyleMaterial.js';
 export type { DecodedTexture } from './render/TextureFactory.js';

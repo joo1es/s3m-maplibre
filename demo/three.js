@@ -12,7 +12,7 @@
  * 所以根节点绕 X 轴转 -90°，相机位置要反算回 ENU 才能喂给 LOD 调度。
  */
 import * as THREE from 'three';
-import { S3MTileset, createSharedUniforms, STYLE, setMaxAnisotropy } from '../packages/s3m-three/dist/index.js';
+import { S3MTileset, createSharedUniforms, STYLE, syncRendererTextureCapabilities } from '../packages/s3m-three/dist/index.js';
 
 const DATASETS = {
   cbd: { url: './data/CBD/cbd.scp', name: '北京CBD (CCTV)' },
@@ -36,46 +36,71 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 document.body.appendChild(renderer.domElement);
-setMaxAnisotropy(renderer.capabilities.getMaxAnisotropy());
+// 一次性同步 S3TC / ASTC 压缩纹理直传与各向异性上限（等价于 S3MViewer 内部口径）。
+// 不开 S3TC 时经典 .s3mb 的 DXT 纹理走 CPU 解码，行序与块序相反，
+// TextureCoordMatrix 子图集会取错图集行（草地被 alphaTest 镂空成棋盘、立面贴图上下颠倒）。
+syncRendererTextureCapabilities(renderer);
 
 const scene = new THREE.Scene();
 const isLight = window.matchMedia('(prefers-color-scheme: light)').matches;
-scene.background = new THREE.Color(isLight ? '#e2e8f0' : '#0d1420');
-window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', (e) => {
-  scene.background.set(e.matches ? '#e2e8f0' : '#0d1420');
-});
+const bgColor = (light) => (light ? '#e9eff8' : '#060d1c');
+scene.background = new THREE.Color(bgColor(isLight));
 
-const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 1, 60000);
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 1, 60000);
 
 // ENU（z 朝上）→ three（y 朝上）
 const root = new THREE.Group();
 root.rotation.x = -Math.PI / 2;
 scene.add(root);
 
-scene.add(new THREE.HemisphereLight(0xdbe7f5, 0x27303c, 2.1));
-const sun = new THREE.DirectionalLight(0xffffff, 2.3);
-sun.position.set(0.45, 1, 0.3);
+scene.add(new THREE.HemisphereLight(0xdbe7f5, 0x27303c, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.position.set(0.45, 1, 0.35);
 scene.add(sun);
 
 const groundGroup = new THREE.Group();
-const grid = new THREE.GridHelper(6000, 60, 0x38bdf8, 0x1e293b);
+let grid = new THREE.GridHelper(4000, 40, isLight ? 0xbfd0ea : 0x27406b, isLight ? 0xd9e3f2 : 0x13203d);
 grid.material.transparent = true;
-grid.material.opacity = 0.65;
+grid.material.opacity = isLight ? 0.72 : 0.6;
 groundGroup.add(grid);
 
-const groundGeo = new THREE.PlaneGeometry(6000, 6000);
+const groundGeo = new THREE.PlaneGeometry(4000, 4000);
 const groundMat = new THREE.MeshBasicMaterial({
-  color: 0x0f172a,
+  color: isLight ? 0xdfe7f3 : 0x0a1429,
   transparent: true,
-  opacity: 0.55,
+  opacity: isLight ? 0.55 : 0.75,
   depthWrite: false,
   side: THREE.DoubleSide,
 });
 const groundMesh = new THREE.Mesh(groundGeo, groundMat);
 groundMesh.rotation.x = -Math.PI / 2;
-groundMesh.renderOrder = 200;
+groundMesh.position.y = -0.5;
+groundMesh.renderOrder = -1;
 groundGroup.add(groundMesh);
 scene.add(groundGroup);
+
+function syncSceneTheme(light) {
+  scene.background.set(bgColor(light));
+  groundMat.color.set(light ? 0xdfe7f3 : 0x0a1429);
+  groundMat.opacity = light ? 0.55 : 0.75;
+  groundGroup.remove(grid);
+  grid.geometry.dispose();
+  grid.material.dispose();
+  grid = new THREE.GridHelper(4000, 40, light ? 0xbfd0ea : 0x27406b, light ? 0xd9e3f2 : 0x13203d);
+  grid.material.transparent = true;
+  grid.material.opacity = light ? 0.72 : 0.6;
+  groundGroup.add(grid);
+}
+
+window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', (e) => {
+  if (!document.documentElement.classList.contains('s3m-in-docs')) syncSceneTheme(e.matches);
+});
+window.addEventListener('message', (ev) => {
+  if (ev.data && ev.data.type === 's3m:theme') syncSceneTheme(ev.data.theme === 'light');
+});
+if (document.documentElement.classList.contains('s3m-in-docs')) {
+  syncSceneTheme(document.documentElement.classList.contains('s3m-docs-light'));
+}
 
 // 样式 uniform 全局共享：切「原色 / 白膜 / 按单体」只是改一个 int
 const uniforms = createSharedUniforms();
@@ -152,14 +177,24 @@ function clearRoot() {
   }
 }
 
-/** 按根节点的包围盒把镜头抬到能看全的位置 */
-function frameCamera() {
+/** 按数据集包围盒把镜头摆到能立刻细化主建筑且构图居中的位置 */
+function frameCamera(presetKey) {
+  if (presetKey === 'cbd') {
+    // 本地 7 块 v3.0 CBD 树真实包围盒中心 ENU (-40.2, 131.6, 120.3) → three (-40.2, 120.3, -131.6)
+    target.set(-40, 110, -132);
+    dist = 460;
+    theta = -0.95;
+    phi = 1.12;
+    groundGroup.position.y = 0;
+    applyOrbit();
+    framed = true;
+    return;
+  }
   const box = new THREE.Box3().setFromObject(root);
   if (box.isEmpty()) return;
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   target.copy(sphere.center);
-  dist = Math.max(sphere.radius * 2.4, 60);
-  // 地面网格与地表面固定在 y=0 作为地表绝对基准（地下部分沉在网格下方，地上出入口露出网格上方）
+  dist = Math.max(sphere.radius * 2.0, 60);
   groundGroup.position.y = 0;
   applyOrbit();
   framed = true;
@@ -178,13 +213,19 @@ async function load(key) {
 
   const ts = new S3MTileset({
     configUrl: ds.url,
-    maxTiles: 64,
+    maxTiles: 256,
     maxConcurrent: 4,
+    // 单栋 7 块 v3.0 树：SSE 与画布像素高成正比，内嵌小窗（100% 缩放 ~600px 高）在默认阈值下会卡在
+    // LOD3 粗模（4 块 / 1.5 万面，近看像缺墙）。这里把阈值压到 6*0.25=1.5px，确保小窗也细化到 3 块叶子瓦。
+    ...(key === 'cbd' ? { lodRangeScale: 0.25 } : {}),
     uniforms,
     onTile: (node) => {
-      if (token !== loadToken) return; // 切换数据集后，旧瓦片的回调直接丢掉
-      root.add(node.group); // 瓦片 Group 就在数据集的局部 ENU 米制坐标里
-      if (!framed) frameCamera();
+      if (token !== loadToken) return;
+      root.add(node.group);
+      if (!framed) frameCamera(key);
+    },
+    onTileRemoved: (node) => {
+      if (node.group?.parent) node.group.parent.remove(node.group);
     },
     onError: (e) => console.warn('[s3m]', e),
   });
@@ -193,7 +234,6 @@ async function load(key) {
   try {
     await ts.init();
     if (token === loadToken) {
-      // 计算垂直对齐偏移（在 three 场景中，root.rotation.x = -PI/2，ENU 的 Z 对应 three 的 Y）
       const hr = ts.heightRange;
       let offsetY = 0;
       if (ds.align === 'top' && hr) {
@@ -204,7 +244,7 @@ async function load(key) {
         offsetY = ds.heightOffset;
       }
       root.position.y = offsetY;
-      if (!framed) frameCamera();
+      if (!framed) frameCamera(key);
     }
   } catch (e) {
     console.error(e);
@@ -227,11 +267,24 @@ for (const [id, mode] of MODE_BUTTONS) {
   });
 }
 
+/** 控制面板固定在左上角，窄屏（文档内嵌 iframe）会挡住模型左半边：用视锥偏移把画面整体右移，让模型在可见区域居中 */
+function syncViewOffset() {
+  const panel = $('panel');
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const rect = panel?.getBoundingClientRect();
+  const shift = rect && rect.width > 0 ? Math.min(rect.right / 2, w * 0.24) : 0;
+  if (shift > 0) camera.setViewOffset(w, h, -shift, 0, w, h);
+  else camera.clearViewOffset();
+}
+
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  syncViewOffset();
 });
+syncViewOffset();
 
 /* ---------------------------------------------------------------- 主循环 */
 

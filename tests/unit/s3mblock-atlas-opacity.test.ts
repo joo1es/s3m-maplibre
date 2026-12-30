@@ -98,12 +98,21 @@ async function loadFixture(): Promise<{
   return { tile, tp };
 }
 
-/** 把每张图集解成 RGBA（按 flipY 决定行序），拼成「每个精灵一项」的加权统计 */
+function flipRowsInPlace(rgba: Uint8Array, width: number, height: number): Uint8Array {
+  const row = width * 4;
+  const out = new Uint8Array(rgba.length);
+  for (let y = 0; y < height; y++) {
+    out.set(rgba.subarray(y * row, (y + 1) * row), (height - 1 - y) * row);
+  }
+  return out;
+}
+
+/** 把每张图集解成 RGBA，拼成「每个精灵一项」的加权统计 */
 async function measure(
   tile: Awaited<ReturnType<typeof parseS3MBlock>>,
   tp: Record<string, any>,
-  /** 覆盖 tex.flipY（不传 = 用文件里的值）；false = 故意不翻行，复现整行错位 */
-  flipYOverride?: boolean
+  /** true = 故意把解码后的行序翻错，用于阴性对照 */
+  flipOutput?: boolean
 ): Promise<Metric> {
   let wZero = 0;
   let wAll = 0;
@@ -112,10 +121,10 @@ async function measure(
   for (const [id, tex] of Object.entries(tile.textures)) {
     const src = tp[id];
     if (!src?.subTexInfos?.length) continue;
-    const t = flipYOverride === undefined ? tex : ({ ...(tex as S3MTexture), flipY: flipYOverride } as S3MTexture);
-    const decoded = await decodeTextureData(t, { compressed: false });
+    const decoded = await decodeTextureData(tex as S3MTexture, { compressed: false });
     if (!decoded.rgba) continue;
-    const m = transparentRatio(decoded.rgba, decoded.width, decoded.height, tile as any, { [id]: src });
+    const pixels = flipOutput ? flipRowsInPlace(decoded.rgba, decoded.width, decoded.height) : decoded.rgba;
+    const m = transparentRatio(pixels, decoded.width, decoded.height, tile as any, { [id]: src });
     // 用顶点数还原加权（transparentRatio 返回的是比值，这里按精灵重新加权）
     const verts = (src.subTexInfos as any[]).reduce(
       (n, sub) =>
@@ -149,8 +158,8 @@ describe('真实图集：几何绑定的精灵不能整块透明', () => {
 
   test('阴性对照：行序翻错时，同一口径必须明显变差（>15%）', async () => {
     const { tile, tp } = await loadFixture();
-    // 文件里的纹理本来就是 flipY: true（已翻行）。这里关掉它 = 回到修复前的行序。
-    const bad = await measure(tile, tp, false);
+    // 把解码结果强制上下翻转 = 模拟修复前的行序错位，验证上面的阈值不是空转。
+    const bad = await measure(tile, tp, true);
     expect(bad.ratio).toBeGreaterThan(0.15);
   });
 });

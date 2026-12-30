@@ -136,7 +136,7 @@ layer.stopPath(2048);
 ```
 
 > [!TIP]
-> 如果要驱动的是外部自定义 `THREE.Object3D`（例如 glTF 无人机/车辆）沿经纬度飞行，推荐使用 **[三维覆盖物 `layer.overlay.add()`](./guide-analysis-overlays.md#3-三维覆盖物overlay)** 配合 `Path.sampleAt()` + `Path.tangentAt()` 在 `update` 回调中逐帧更新位置与朝向。
+> 如果要驱动的是外部自定义 `THREE.Object3D`（例如 glTF 无人机/车辆）沿经纬度飞行，推荐使用 **[三维覆盖物 `layer.overlay.add()`](./guide-analysis-overlays.md#7-三维覆盖物飞线与范围罩)** 配合 `Path.sampleAt()` + `Path.tangentAt()` 在 `update` 回调中逐帧更新位置与朝向。
 
 ---
 

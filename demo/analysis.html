@@ -8,12 +8,12 @@
       name="description"
       content="s3m-maplibre 的三维空间分析演示：距离面积量算、通视、Box/十字剖切、天际线、360° 可视域。"
     />
-    <style>html,body{color:#e2e8f0;background:#0b101b;height:100%;margin:0;font:13px/1.5 -apple-system,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif;overflow:hidden}#map{position:absolute;inset:0}#overlay{pointer-events:none;position:absolute;inset:0}#toolbar{z-index:5;flex-wrap:wrap;gap:6px;max-width:calc(100% - 24px);display:flex;position:absolute;top:52px;left:12px}#toolbar button{color:#e2e8f0;cursor:pointer;-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);background:#0f172ad9;border:1px solid #94a3b859;border-radius:6px;padding:6px 10px;font-size:12px}#toolbar button:hover{border-color:#38bdf8}#toolbar button.on{color:#04121f;background:#0ea5e9;border-color:#0ea5e9;font-weight:600}#hud{white-space:pre-line;-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);z-index:5;background:#0f172ad9;border:1px solid #94a3b840;border-radius:8px;max-width:min(560px,100% - 24px);padding:8px 12px;position:absolute;bottom:12px;left:12px}#hud b{color:#38bdf8}#sky{z-index:5;background:#0f172ad9;border:1px solid #94a3b840;border-radius:8px;width:280px;height:160px;display:none;position:absolute;top:52px;right:12px}#sky.on{display:block}</style>
-    <script type="module" crossorigin src="./assets/analysis-Cc4E2Gzz.js"></script>
-    <link rel="modulepreload" crossorigin href="./assets/preload-helper-CJbAfTn4.js">
+    <style>*{box-sizing:border-box}html,body{color:#dce6f7;-webkit-font-smoothing:antialiased;background:#060d1c;height:100%;margin:0;font:13px/1.55 Inter,MiSans,PingFang SC,Microsoft YaHei,-apple-system,sans-serif;overflow:hidden}#map{position:absolute;inset:0}#overlay{pointer-events:none;position:absolute;inset:0}#toolbar{z-index:5;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);background:#0b1530d6;border:1px solid #94afe033;border-radius:14px;flex-wrap:wrap;gap:6px;max-width:calc(100% - 32px);padding:8px;display:flex;position:absolute;top:62px;left:16px;box-shadow:0 18px 36px -12px #00000080}#toolbar button{color:#dce6f7;cursor:pointer;background:#ffffff0d;border:1px solid #94afe038;border-radius:8px;padding:7px 12px;font-family:Manrope,Inter,MiSans,PingFang SC,sans-serif;font-size:12.2px;font-weight:600;transition:all .14s}#toolbar button:hover{color:#fff;background:#3b9eff24;border-color:#3b9eff}#toolbar button.on{color:#fff;background:#0876fd;border-color:#0876fd;font-weight:700;box-shadow:0 4px 12px -2px #0876fd80}#hud{white-space:pre-line;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);z-index:5;background:#0b1530db;border:1px solid #94afe033;border-radius:12px;max-width:min(560px,100% - 32px);padding:11px 15px;font-size:12.5px;line-height:1.65;position:absolute;bottom:16px;left:16px;box-shadow:0 14px 32px -10px #00000080}#hud b{color:#7cc4ff}#sky{z-index:5;background:#0b1530e0;border:1px solid #94afe038;border-radius:12px;width:280px;height:160px;display:none;position:absolute;top:62px;right:16px;box-shadow:0 16px 34px -10px #00000080}#sky.on{display:block}@media (prefers-color-scheme:light){html,body{color:#1a2748;background:#fbfcfe}#toolbar,#hud,#sky{color:#1a2748;background:#ffffffe6;border-color:#e6eaf2;box-shadow:0 14px 32px -12px #07204c29}#toolbar button{color:#1a2748;background:#f5f8fe;border-color:#dce4f2}#toolbar button:hover{color:#0758b8;background:#ecf3fe;border-color:#0876fd}#hud b{color:#0758b8}}</style>
+    <script type="module" crossorigin src="./assets/analysis-PtxbIBRl.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/preload-helper-C0AcQ82O.js">
     <link rel="modulepreload" crossorigin href="./assets/three-3tciyLdc.js">
-    <link rel="modulepreload" crossorigin href="./assets/openmaptiles-Z2_LDBwg.js">
-    <link rel="modulepreload" crossorigin href="./assets/maplibre-CDYOUUdh.js">
+    <link rel="modulepreload" crossorigin href="./assets/openmaptiles-Yrh45itI.js">
+    <link rel="modulepreload" crossorigin href="./assets/maplibre-B_UWrKwP.js">
     <link rel="stylesheet" crossorigin href="./assets/maplibre-gl-B2k4QVOw.css">
   </head>
   <body>
@@ -21,6 +21,6 @@
     <canvas id="overlay"></canvas>
     <canvas id="sky" width="280" height="160"></canvas>
     <div id="toolbar"></div>
-    <div id="hud">正在加载 CBD 数据集…</div>
+    <div id="hud">正在加载 CBD 数据集…</div>
   </body>
 </html>

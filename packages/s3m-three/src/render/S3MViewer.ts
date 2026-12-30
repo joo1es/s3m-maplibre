@@ -27,7 +27,7 @@ import { createDatasetUniforms } from './DatasetStyle.js';
 import type { TileNode, TileVisibilityTest } from '../tileset/S3MTileset.js';
 import type { AuthenticateFn } from '../core/AuthFetch.js';
 import { setSplatViewport } from './GeometryBuilder.js';
-import { setMaxAnisotropy, setCompressedTexturesSupported, setAstcTexturesSupported, setTextureOffThreadDecode, setMaxTextureSize as setTextureSizeCap } from './TextureFactory.js';
+import { syncRendererTextureCapabilities, setMaxAnisotropy, setTextureOffThreadDecode, setMaxTextureSize as setTextureSizeCap } from './TextureFactory.js';
 import { flushBandedUploads, hasPendingBandedUploads, pumpBandedUploads } from './AtlasUpload.js';
 import { IdleWaiter } from './viewer/IdleWaiter.js';
 import type {
@@ -831,13 +831,13 @@ export class S3MViewer {
     return r;
   }
 
-  /** 按 GL 能力开/关 DXT 压缩直传：两个 s3tc 扩展都要在（srgb 缺了贴图会发白失配） */
+  /** 按 GL 能力开/关 DXT 压缩直传（两个 s3tc 扩展都要在）与各向异性，口径同纯 three 便捷函数 */
   private _syncTextureCapabilities(gl: WebGLRenderingContext | WebGL2RenderingContext): void {
-    const s3tc = !!gl.getExtension('WEBGL_compressed_texture_s3tc');
-    const s3tcSrgb = !!gl.getExtension('WEBGL_compressed_texture_s3tc_srgb');
-    this._s3tcSupported = s3tc && s3tcSrgb;
-    setCompressedTexturesSupported(this._s3tcSupported);
-    setAstcTexturesSupported(!!gl.getExtension('WEBGL_compressed_texture_astc'));
+    const caps = syncRendererTextureCapabilities(this.renderer, {
+      gl,
+      anisotropyCap: this.options.anisotropyCap ?? Infinity,
+    });
+    this._s3tcSupported = caps.s3tcSupported;
     // GPU 路径纹理是 FloatType + LinearFilter：缺 OES_texture_float_linear 时采样不完整，
     // 路径动画会整条消失 —— 探测到就退回最近邻（轨迹变折线，但画得出来）
     this.gpuPathManager.setLinearFilterSupported(!!gl.getExtension('OES_texture_float_linear'));
@@ -854,7 +854,6 @@ export class S3MViewer {
     this._observeCanvasResize(canvas);
 
     this.renderer = this._createRenderer(canvas, gl);
-    setMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy(), this.options.anisotropyCap ?? Infinity);
     this._syncTextureCapabilities(gl);
     // 裁剪是构造期就能设的（还没 mount 时 `_applyClipping` 会先跳过），这里补挂一次
     this._analysis.applyClipping();
@@ -902,7 +901,6 @@ export class S3MViewer {
       /* noop */
     }
     this.renderer = this._createRenderer(this.canvas, gl);
-    setMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy(), this.options.anisotropyCap ?? Infinity);
     this._syncTextureCapabilities(gl);
     // 新 renderer 的 clippingPlanes 是空的，裁剪状态要重新挂上去
     this._analysis.applyClipping();

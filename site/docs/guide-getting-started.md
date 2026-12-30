@@ -115,60 +115,7 @@ map.on('click', (e) => {
 
 ## 4. 纯 Three.js 使用（无地图）
 
-如果你在做数字孪生展厅、室内 BIM 或不依赖底图的 3D 页面，直接使用 `s3m-three` 的 `S3MViewer`（完整可运行示例见 **[纯 Three.js 演示](../demo/three.html)**）：
-
-```ts [three-app.ts]
-import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { S3MViewer, STYLE } from 's3m-three';
-
-const canvas = document.createElement('canvas');
-canvas.width = window.innerWidth;
-canvas.height = window.innerHeight;
-document.body.appendChild(canvas);
-
-const gl = canvas.getContext('webgl2', { antialias: true })!;
-const camera = new THREE.PerspectiveCamera(45, canvas.width / canvas.height, 1, 50000);
-camera.position.set(0, -400, 300);
-camera.up.set(0, 0, 1); // S3M 局部坐标系为 ENU（Z 轴朝上）
-const controls = new OrbitControls(camera, canvas);
-
-const viewer = new S3MViewer({
-  style: { mode: STYLE.TEXTURE, shading: 'flat' },
-});
-viewer.mount(canvas, gl);
-
-await viewer.addDataset({
-  id: 'cbd',
-  configUrl:
-    'https://www.supermapol.com/realspace/services/3D-CBD-2/rest/realspace/datas/Building@CBD/config',
-});
-
-const mvp = new THREE.Matrix4();
-const invEnu = new THREE.Matrix4();
-
-function tick() {
-  requestAnimationFrame(tick);
-  controls.update();
-  const anchor = viewer.sceneAnchor;
-  if (!anchor) return;
-  // 纯 Three.js 宿主把 ENU 视图投影矩阵转成宿主 world→clip 矩阵喂给内核
-  const sE = anchor.meterInMercatorEast ?? anchor.meterInMercator;
-  const sN = anchor.meterInMercatorNorth ?? anchor.meterInMercator;
-  const sU = anchor.meterInMercatorUp ?? sE;
-  invEnu.makeScale(1 / sE, -1 / sN, 1 / sU).multiply(
-    new THREE.Matrix4().makeTranslation(-anchor.x, -anchor.y, -anchor.z),
-  );
-  mvp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(invEnu);
-  viewer.renderFrame({
-    mvp: mvp.elements,
-    cameraEnu: [camera.position.x, camera.position.y, camera.position.z],
-    fovRad: THREE.MathUtils.degToRad(camera.fov),
-    canvasHeight: canvas.height,
-  });
-}
-tick();
-```
+如果你在做数字孪生展厅、室内 BIM 或不依赖底图的 3D 页面，无需安装地图库，直接用 `s3m-three` 的 `S3MViewer` 驱动瓦片树。完整代码、ENU/MVP 换算说明与独立实时演示已拆分至专章：**[纯 Three.js 无地图接入 →](./guide-three.md)**。
 
 ---
 
