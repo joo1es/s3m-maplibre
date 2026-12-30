@@ -5,15 +5,30 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!-- 首帧底色：样式表到达之前也不出现白底/无样式闪现 -->
     <style>
-      html { background: #ffffff; }
-      html.dark { background: #090d16; }
+      html { background: #fbfcfe; }
+      html.dark { background: #060d1c; }
       body { margin: 0; background: inherit; }
     </style>
     <title>S3M for MapLibre &amp; Three.js</title>
     <meta name="description" content="SuperMap S3M/S3MB 三维瓦片格式原生浏览器渲染引擎文档与 API 参考" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@600;700;800&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link
+        rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@600;700;800&display=swap"
+      />
+    </noscript>
     <link
       rel="icon"
-      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏢</text></svg>"
+      type="image/svg+xml"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230876fd'/><path d='M16 7l8 4.6v9.2L16 25.4 8 20.8v-9.2L16 7z' fill='none' stroke='%23fff' stroke-width='2' stroke-linejoin='round'/><path d='M16 16.2l8-4.6M16 16.2l-8-4.6M16 16.2v9.2' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linejoin='round' opacity='.85'/></svg>"
     />
     <script>
       (function () {

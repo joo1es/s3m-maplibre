@@ -31,7 +31,6 @@ const FLOW_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uSpeed;
   uniform float uTrail;
-  varying float vAlong;
 
   void main() {
     float head = fract(uTime * uSpeed);

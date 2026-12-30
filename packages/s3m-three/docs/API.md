@@ -1654,10 +1654,11 @@ gl_FragDepth = d;                  // 深度必须回到宿主 framebuffer
 
 ```ts
 import * as THREE from 'three';
-import { S3MTileset, createSharedUniforms, STYLE, setMaxAnisotropy } from 's3m-three';
+import { S3MTileset, createSharedUniforms, STYLE, syncRendererTextureCapabilities } from 's3m-three';
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-setMaxAnisotropy(renderer.capabilities.getMaxAnisotropy()); // 纹理各向异性，越早调用越好
+// 同步 S3TC / ASTC 压缩纹理直传与各向异性上限（等价于 S3MViewer 内部口径），越早调用越好
+syncRendererTextureCapabilities(renderer);
 
 const uniforms = createSharedUniforms();
 uniforms.uMode.value = STYLE.TEXTURE;  // 切样式就是改这个 int

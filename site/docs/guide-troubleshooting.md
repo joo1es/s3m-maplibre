@@ -174,6 +174,28 @@ const layer = new S3MLayer({
 
 ---
 
+## 9. 纯 Three.js 接入后草地棋盘格 / 贴图上下颠倒
+
+**现象**：不用 `S3MViewer`、直接用 `S3MTileset` + `THREE.WebGLRenderer` 渲染时，地面出现棋盘格白洞，建筑立面纹理模糊或上下颠倒；同一份数据在 MapLibre / `S3MViewer` 中却正常。
+
+**原因**：经典 `.s3mb`（v3.0）的 DXT 纹理没有 `flipY` 标记。`<= 0.4.73` 的 CPU 软解回退路径比压缩直传少翻一次行，`TextureCoordMatrix` 子图集会取错图集行，采到 alpha 为 0 的区域被 `alphaTest` 镂空。同时 `S3MTileset` 不会自动探测 GPU 纹理能力，纯 Three 宿主若不注入能力，支持 S3TC 的机器也会一直走那条回退路径。
+
+**解法**：
+
+1. 升级 `s3m-three >= 0.4.74`：CPU 回退路径已与压缩直传逐像素同向，不再出现错位；
+2. 推荐在创建 `WebGLRenderer` 后调用一次 `syncRendererTextureCapabilities(renderer)`，同步 S3TC / ASTC 压缩直传与各向异性（省显存与上传带宽，避免回退）：
+
+```ts [sync-texture-caps.ts]
+import { syncRendererTextureCapabilities } from 's3m-three';
+
+syncRendererTextureCapabilities(renderer);
+// 可选：syncRendererTextureCapabilities(renderer, { anisotropyCap: 8 });
+```
+
+详细说明见 **[纯 Three.js 无地图接入 §4](./guide-three.md#4-直接驱动-s3mtileset-时同步纹理能力)**。
+
+---
+
 ## 还没解决？
 
 - 在浏览器打开 **[综合演示工作台](../demo/index.html)**，用 `?url=<你的服务地址>&basemap=none` 隔离验证是否是业务代码还是数据本身问题；

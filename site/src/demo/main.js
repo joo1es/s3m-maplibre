@@ -11,6 +11,7 @@ import {
   OPENMAPTILES_SPRITE,
   OPENMAPTILES_STYLE_URL,
   mountOpenMapTiles,
+  setOpenMapTilesTheme,
   setOpenMapTilesVisibility,
   unmountOpenMapTiles,
 } from '../shared/openmaptiles';
@@ -26,6 +27,8 @@ import {
 export function initDemo(host) {
 const urlParams = new URLSearchParams(window.location.search);
 const embedMode = urlParams.get('embed') === '1';
+const transparentMode = urlParams.get('transparent') === '1';
+const initialModeParam = urlParams.get('mode');
 const embedZoom = (() => {
   const v = Number(urlParams.get('zoom'));
   return Number.isFinite(v) && v >= 10 && v <= 22 ? v : 15.5;
@@ -35,7 +38,14 @@ const embedPadTop = (() => {
   return Number.isFinite(v) && v >= 0 && v <= 300 ? v : 136;
 })();
 const initialTheme = urlParams.get('theme') === 'dark' ? 'dark' : 'light';
-const embedBgColor = (theme) => (theme === 'dark' ? '#111318' : '#f5f5f2');
+let currentTheme = initialTheme;
+const embedBgColor = (theme) => (theme === 'dark' ? '#060d1c' : '#f4f7fc');
+if (transparentMode) {
+  document.documentElement.classList.add('s3m-transparent');
+  document.documentElement.style.background = 'transparent';
+  document.documentElement.style.colorScheme = initialTheme;
+  document.body.style.background = 'transparent';
+}
 
 /** 常用预设快捷方式 */
 const PRESETS = [
@@ -48,10 +58,10 @@ const PRESETS = [
     align: 'origin',
     heightOffset: 0,
     underground: false,
-    // cbd.scp 声明的 geoBounds 约 2.3×2.1km，但实际建筑群集中在中央约 448×448m；
+    // cbd.scp 真实瓦片包围盒中心在 ENU (-40.2, +131.3)m → [116.45764, 39.91348]；
     // 嵌入小窗给 top padding 把地面锚点略下移，让 234m 高楼悬挑顶部留出舒适空间不裁顶。
     camera: {
-      center: [116.4582, 39.9140],
+      center: [116.4576, 39.9135],
       zoom: embedMode ? embedZoom : 16.2,
       pitch: 55,
       bearing: -30,
@@ -359,9 +369,11 @@ function baseStyle() {
       attribution: 'Elevation: AWS Terrain Tiles',
     },
   };
-  const layers = [
-    { id: 'bg', type: 'background', paint: { 'background-color': embedMode ? embedBgColor(initialTheme) : '#e9edf2' } },
-  ];
+  const layers = transparentMode
+    ? []
+    : [
+        { id: 'bg', type: 'background', paint: { 'background-color': embedMode ? embedBgColor(initialTheme) : '#e9edf2' } },
+      ];
 
   if (!noBasemap) {
     sources.osm = {
@@ -490,6 +502,7 @@ async function mountVectorBasemap(bm) {
   });
   if (!mounted || signal.cancelled) return;
   mountedVectorBasemap = mounted;
+  if (currentTheme === 'dark') setOpenMapTilesTheme(map, mounted, 'dark');
   updateBasemapVisibility();
 }
 
@@ -591,13 +604,13 @@ function initBasemapControls() {
 const map = new maplibregl.Map({
   container: host,
   style: baseStyle(),
-  center: [116.4582, 39.9140],
+  center: [116.4576, 39.9135],
   zoom: embedMode ? embedZoom : 16.2,
   pitch: 55,
   bearing: -30,
   maxPitch: 85,
-  antialias: true,
-  attributionControl: { compact: true },
+  canvasContextAttributes: { antialias: true, alpha: transparentMode },
+  attributionControl: embedMode ? false : { compact: true },
 });
 if (embedMode) map.setPadding({ top: embedPadTop, bottom: 0, left: 0, right: 0 });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
@@ -660,19 +673,36 @@ const layer = new S3MLayer({
   lodPixelRatioCap: 2,
   movingSliceBudgetMs: 2,
   style: {
-    mode: STYLE.TEXTURE,
-    colorA: '#ffffff', // 顶面高亮暖白
-    colorB: '#1d4ed8', // 侧立面科技蓝
+    mode: initialModeParam === 'white' ? STYLE.WHITE : STYLE.TEXTURE,
+    colorA:
+      initialModeParam === 'white'
+        ? initialTheme === 'dark'
+          ? '#d6e2f7'
+          : '#f6f8fd'
+        : '#ffffff',
+    colorB:
+      initialModeParam === 'white'
+        ? initialTheme === 'dark'
+          ? '#6f8ec2'
+          : '#c9d7ee'
+        : '#1d4ed8',
     colorC: '#fbbf24', // 扫描金黄
     selectColor: '#22d3ee',
-    outline: true,
+    outline: initialModeParam === 'white' ? false : true,
     outlineStyle: 'edges', // 'edges' 单体棱线 | 'hull' 外扩轮廓
     outlineColor: '#22d3ee',
     outlineWidthPx: 3, // 选中棱线粗细（像素）
     outlineWidth: 0.9, // 外扩轮廓粗细（米）
     dimOthers: true,
-    edgeWidth: 1.2, // 全局棱线粗细（像素）
-    edgeOpacity: 0.45,
+    edgeColor:
+      initialModeParam === 'white'
+        ? initialTheme === 'dark'
+          ? '#7ec8ff'
+          : '#133168'
+        : undefined,
+    edgeWidth: initialModeParam === 'white' ? 1.35 : 1.2, // 全局棱线粗细（像素）
+    edgeOpacity: initialModeParam === 'white' ? (initialTheme === 'dark' ? 0.78 : 0.72) : 0.45,
+    edgeThreshold: initialModeParam === 'white' ? 28 : 55,
     fadeIn: 200, // Bayer 4×4 屏幕空间抖动交叉过渡（不透明通道，无露白闪烁）
   },
   onStats: (s) => {
@@ -2961,10 +2991,52 @@ const onEmbedMessage = (ev) => {
         });
       }
     } else if (msg.cmd === 'setTheme' && (msg.theme === 'dark' || msg.theme === 'light')) {
+      currentTheme = msg.theme;
+      if (transparentMode) {
+        document.documentElement.style.colorScheme = msg.theme;
+        document.documentElement.style.background = 'transparent';
+        document.body.style.background = 'transparent';
+        if (initialModeParam === 'white') {
+          layer.setStyle(
+            msg.theme === 'dark'
+              ? {
+                  mode: STYLE.WHITE,
+                  colorA: '#d6e2f7',
+                  colorB: '#6f8ec2',
+                  colorC: '#7dd3fc',
+                  edgeColor: '#7ec8ff',
+                  edgeWidth: 1.35,
+                  edgeOpacity: 0.78,
+                  edgeThreshold: 28,
+                }
+              : {
+                  mode: STYLE.WHITE,
+                  colorA: '#f6f8fd',
+                  colorB: '#c9d7ee',
+                  colorC: '#60a5fa',
+                  edgeColor: '#133168',
+                  edgeWidth: 1.35,
+                  edgeOpacity: 0.72,
+                  edgeThreshold: 28,
+                },
+          );
+          layer.setLight(
+            msg.theme === 'dark'
+              ? { mode: 'fixed', mainIntensity: 1.55, ambientIntensity: 0.95, mainColor: '#e0eeff', ambientColor: '#5a78b0', altitude: 48, azimuth: 138 }
+              : { mode: 'fixed', mainIntensity: 1.45, ambientIntensity: 0.92, mainColor: '#ffffff', ambientColor: '#a6bee0', altitude: 48, azimuth: 138 },
+          );
+        }
+        return;
+      }
       const col = embedBgColor(msg.theme);
       if (map.getLayer('bg')) map.setPaintProperty('bg', 'background-color', col);
+      setOpenMapTilesTheme(map, mountedVectorBasemap, msg.theme);
       document.documentElement.style.background = col;
       document.body.style.background = col;
+    } else if (msg.cmd === 'setPreset' && typeof msg.id === 'string') {
+      stopEmbedOrbit();
+      const target = PRESETS.find((p) => p.id === msg.id);
+      if (target) loadSource(target.url);
     } else if (msg.cmd === 'resetCamera') {
       stopEmbedOrbit();
       const cbdCam = PRESETS[0].camera;

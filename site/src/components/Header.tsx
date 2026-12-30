@@ -31,15 +31,23 @@ export default function Header(props: {
 
         <nav class="top-nav" aria-label="主导航">
           <For each={props.page.topNav}>
-            {(item) => (
-              <a
-                class="top-nav-link"
-                classList={{ active: props.page.section === item.section }}
-                href={item.href}
-              >
-                {item.label}
-              </a>
-            )}
+            {(item) => {
+              const isActive = () =>
+                item.section === '指南'
+                  ? props.page.section === '起步' ||
+                    props.page.section === '核心概念' ||
+                    props.page.section === '进阶能力'
+                  : props.page.section === item.section;
+              return (
+                <a
+                  class="top-nav-link"
+                  classList={{ active: isActive() }}
+                  href={item.href}
+                >
+                  {item.label}
+                </a>
+              );
+            }}
           </For>
         </nav>
 

@@ -42,11 +42,18 @@ const ANIM_MODES = [
  * - styling / picking / animation / analysis / projection：
  *   304px 左右分栏（左 3D 视口 + 右「调节 / 代码」切换面板），实时双向 postMessage 驱动真实引擎能力。
  */
+const HERO_DATASETS = [
+  { id: 'cbd', label: '北京 CBD' },
+  { id: 'comModel', label: '实例化白模' },
+  { id: 'sculpture', label: '3DGS 雕塑' },
+  { id: 'subwayCrn', label: '地下地铁' },
+] as const;
+
 export default function LiveStage(props: {
   preset: LiveStagePreset;
   demoHref: string;
 }) {
-  const [heroTab, setHeroTab] = createSignal<'live' | 'code'>('live');
+  const [heroDataset, setHeroDataset] = createSignal<string>('cbd');
   const [sideTab, setSideTab] = createSignal<'ctrl' | 'code'>('ctrl');
   const [mode, setMode] = createSignal<number>(1);
   const [edges, setEdges] = createSignal<false | 'gpu' | 'line' | 'hull'>(false);
@@ -79,8 +86,10 @@ export default function LiveStage(props: {
     isBrowser && document.documentElement.classList.contains('dark') ? 'dark' : 'light';
 
   const embedSrc = () => {
-    const cam = props.preset === 'hero' ? 'zoom=15.55&padTop=136' : 'zoom=15.25&padTop=108';
-    return `${props.demoHref}?embed=1&basemap=openmaptiles&compressAttrs=1&pickCache=32&${cam}&theme=${getTheme()}`;
+    if (props.preset === 'hero') {
+      return `${props.demoHref}?embed=1&transparent=1&basemap=none&mode=white&compressAttrs=1&pickCache=32&zoom=15.65&padTop=100&theme=${getTheme()}`;
+    }
+    return `${props.demoHref}?embed=1&basemap=openmaptiles&compressAttrs=1&pickCache=32&zoom=15.25&padTop=108&theme=${getTheme()}`;
   };
 
   const sendCmd = (payload: Record<string, unknown>) => {
@@ -116,6 +125,11 @@ export default function LiveStage(props: {
       });
     });
   }
+
+  const applyPreset = (id: string) => {
+    setHeroDataset(id);
+    sendCmd({ cmd: 'setPreset', id });
+  };
 
   const applyMode = (nextMode: number, fade = false) => {
     setMode(nextMode);
@@ -354,7 +368,7 @@ ${extra.length ? extra.join('\n') + '\n' : ''}  await layer.addDataset({
   return (
     <div class={`live-stage live-stage-${props.preset}`} classList={{ 'live-stage-split': isDocSplit() }}>
       <div class="live-stage-canvas-col">
-        <div class="live-viewport-wrap" classList={{ hidden: props.preset === 'hero' && heroTab() === 'code' }}>
+        <div class="live-viewport-wrap">
           <iframe
             ref={frameRef}
             class="live-iframe"
@@ -364,11 +378,6 @@ ${extra.length ? extra.join('\n') + '\n' : ''}  await layer.addDataset({
           />
 
           <div class="live-float-tools">
-            <Show when={props.preset === 'hero'}>
-              <button type="button" class="live-float-btn" onClick={() => setHeroTab('code')}>
-                代码
-              </button>
-            </Show>
             <button
               type="button"
               class="live-float-btn"
@@ -400,65 +409,6 @@ ${extra.length ? extra.join('\n') + '\n' : ''}  await layer.addDataset({
             )}
           </Show>
         </div>
-
-        <Show when={props.preset === 'hero' && heroTab() === 'code'}>
-          <div class="live-code-panel">
-            <div class="live-code-bar">
-              <span>quick-start.ts</span>
-              <div class="live-code-bar-actions">
-                <button type="button" class="live-copy-btn" onClick={copyCode}>
-                  {copied() ? '已复制' : '复制'}
-                </button>
-                <button type="button" class="live-copy-btn" onClick={() => setHeroTab('live')}>
-                  返回 3D
-                </button>
-              </div>
-            </div>
-            <pre class="live-code-pre"><code innerHTML={highlightedHtml()} /></pre>
-          </div>
-        </Show>
-
-        <Show when={props.preset === 'hero'}>
-          <div class="live-hero-bar">
-            <div class="live-btn-group">
-              <button
-                type="button"
-                class="seg-btn"
-                classList={{ active: mode() === 1 && !edges() && projection() === 'perspective' }}
-                onClick={() => {
-                  applyMode(1);
-                  applyEdges(false);
-                  applyProjection('perspective');
-                }}
-              >
-                原色
-              </button>
-              <button type="button" class="seg-btn" classList={{ active: mode() === 0 }} onClick={() => applyMode(0)}>
-                白模
-              </button>
-              <button type="button" class="seg-btn" classList={{ active: mode() === 3 }} onClick={() => applyMode(3)}>
-                高度
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                classList={{ active: edges() === 'gpu' }}
-                onClick={() => applyEdges(edges() === 'gpu' ? false : 'gpu')}
-              >
-                描边
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                classList={{ active: projection() === 'orthographic' }}
-                onClick={() => applyProjection(projection() === 'orthographic' ? 'perspective' : 'orthographic')}
-              >
-                正交
-              </button>
-            </div>
-            <span class="live-hero-hint">拖拽旋转 · 点击拾取</span>
-          </div>
-        </Show>
       </div>
 
       {/* 专题页右侧紧凑检查器 */}

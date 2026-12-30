@@ -71,6 +71,9 @@ export default function HomePage(props: { page: PageData }) {
               <a class="btn btn-secondary" href="./guide-demos.html">
                 演示中心
               </a>
+              <a class="btn btn-secondary" href="./smart-city.html">
+                智慧城市
+              </a>
               <a class="btn btn-ghost" href="./changelog.html">
                 v{props.page.version}
               </a>
@@ -182,28 +185,28 @@ export default function HomePage(props: { page: PageData }) {
           </div>
 
           <div class="demo-grid">
-            <a class="demo-card" href="./guide-demos.html?demo=workbench">
-              <span class="demo-card-badge">MapLibre</span>
+            <a class="demo-card" href="./guide-demos.html">
+              <span class="demo-card-badge">演示中心</span>
               <h3>综合数据集工作台</h3>
               <p>多数据集叠加、着色、棱线、单体拾取缓存与任意公有服务直连。</p>
             </a>
 
-            <a class="demo-card" href="./guide-demos.html?demo=analysis">
-              <span class="demo-card-badge">Analysis</span>
+            <a class="demo-card" href="./guide-analysis-overlays.html">
+              <span class="demo-card-badge">指南 · 分析</span>
               <h3>空间分析与覆盖物</h3>
-              <p>量算、通视、剖切、天际线、可视域及飞线/范围罩实战。</p>
+              <p>逐项讲解量算、通视、剖切、天际线、可视域及飞线/范围罩。</p>
             </a>
 
-            <a class="demo-card" href="./guide-demos.html?demo=three">
-              <span class="demo-card-badge">Three.js</span>
+            <a class="demo-card" href="./guide-three.html">
+              <span class="demo-card-badge">指南 · Three.js</span>
               <h3>纯 Three.js 无地图</h3>
               <p>直接用 <code>S3MViewer</code> 驱动瓦片树，无地图引擎依赖。</p>
             </a>
 
-            <a class="demo-card" href="./guide-demos.html?demo=host">
-              <span class="demo-card-badge">Host</span>
-              <h3>MapLibre / Mapbox 对照</h3>
-              <p>固定同一份 CBD 模型与机位，实时对比双地图引擎宿主表现。</p>
+            <a class="demo-card" href="./smart-city.html">
+              <span class="demo-card-badge">Showcase</span>
+              <h3>智慧城市 CBD</h3>
+              <p>7 图层全量叠加、机位巡游、限高剖切与实时显存遥测。</p>
             </a>
           </div>
         </div>

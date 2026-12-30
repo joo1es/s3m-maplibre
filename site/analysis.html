@@ -9,86 +9,111 @@
       content="s3m-maplibre 的三维空间分析演示：距离面积量算、通视、Box/十字剖切、天际线、360° 可视域。"
     />
     <style>
+      * { box-sizing: border-box; }
       html,
       body {
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: #0b101b;
-        font: 13px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-        color: #e2e8f0;
+        background: #060d1c;
+        font: 13px/1.55 "Inter", "MiSans", "PingFang SC", "Microsoft YaHei", -apple-system, sans-serif;
+        color: #dce6f7;
+        -webkit-font-smoothing: antialiased;
       }
-      #map {
-        position: absolute;
-        inset: 0;
-      }
-      /* 量算 / 可视域的绘制层：盖在画布上，pointer-events 关掉，点击仍然进地图 */
-      #overlay {
-        position: absolute;
-        inset: 0;
-        pointer-events: none;
-      }
+      #map { position: absolute; inset: 0; }
+      #overlay { position: absolute; inset: 0; pointer-events: none; }
       #toolbar {
         position: absolute;
-        /* 52px 给顶部的演示切换栏让位，否则两排按钮会压在一起 */
-        top: 52px;
-        left: 12px;
+        top: 62px;
+        left: 16px;
         display: flex;
         flex-wrap: wrap;
         gap: 6px;
-        max-width: calc(100% - 24px);
+        max-width: calc(100% - 32px);
         z-index: 5;
+        padding: 8px;
+        border-radius: 14px;
+        background: rgba(11, 21, 48, 0.84);
+        border: 1px solid rgba(148, 175, 224, 0.2);
+        box-shadow: 0 18px 36px -12px rgba(0, 0, 0, 0.5);
+        -webkit-backdrop-filter: blur(14px);
+        backdrop-filter: blur(14px);
       }
       #toolbar button {
-        padding: 6px 10px;
-        border-radius: 6px;
-        border: 1px solid rgba(148, 163, 184, 0.35);
-        background: rgba(15, 23, 42, 0.85);
-        color: #e2e8f0;
+        padding: 7px 12px;
+        border-radius: 8px;
+        border: 1px solid rgba(148, 175, 224, 0.22);
+        background: rgba(255, 255, 255, 0.05);
+        color: #dce6f7;
         cursor: pointer;
-        font-size: 12px;
-        backdrop-filter: blur(6px);
+        font-family: "Manrope", "Inter", "MiSans", "PingFang SC", sans-serif;
+        font-size: 12.2px;
+        font-weight: 600;
+        transition: all 0.14s;
       }
       #toolbar button:hover {
-        border-color: #38bdf8;
+        border-color: #3b9eff;
+        background: rgba(59, 158, 255, 0.14);
+        color: #ffffff;
       }
       #toolbar button.on {
-        background: #0ea5e9;
-        border-color: #0ea5e9;
-        color: #04121f;
-        font-weight: 600;
+        background: #0876fd;
+        border-color: #0876fd;
+        color: #ffffff;
+        font-weight: 700;
+        box-shadow: 0 4px 12px -2px rgba(8, 118, 253, 0.5);
       }
       #hud {
         position: absolute;
-        bottom: 12px;
-        left: 12px;
-        padding: 8px 12px;
-        border-radius: 8px;
-        background: rgba(15, 23, 42, 0.85);
-        border: 1px solid rgba(148, 163, 184, 0.25);
+        bottom: 16px;
+        left: 16px;
+        padding: 11px 15px;
+        border-radius: 12px;
+        background: rgba(11, 21, 48, 0.86);
+        border: 1px solid rgba(148, 175, 224, 0.2);
+        box-shadow: 0 14px 32px -10px rgba(0, 0, 0, 0.5);
         white-space: pre-line;
-        max-width: min(560px, calc(100% - 24px));
-        backdrop-filter: blur(6px);
+        max-width: min(560px, calc(100% - 32px));
+        font-size: 12.5px;
+        line-height: 1.65;
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
         z-index: 5;
       }
-      #hud b {
-        color: #38bdf8;
-      }
+      #hud b { color: #7cc4ff; }
       #sky {
         position: absolute;
-        /* 52px 给顶部切换栏让位 */
-        top: 52px;
-        right: 12px;
+        top: 62px;
+        right: 16px;
         width: 280px;
         height: 160px;
-        border-radius: 8px;
-        background: rgba(15, 23, 42, 0.85);
-        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 12px;
+        background: rgba(11, 21, 48, 0.88);
+        border: 1px solid rgba(148, 175, 224, 0.22);
+        box-shadow: 0 16px 34px -10px rgba(0, 0, 0, 0.5);
         display: none;
         z-index: 5;
       }
-      #sky.on {
-        display: block;
+      #sky.on { display: block; }
+      @media (prefers-color-scheme: light) {
+        html, body { background: #fbfcfe; color: #1a2748; }
+        #toolbar, #hud, #sky {
+          background: rgba(255, 255, 255, 0.9);
+          border-color: #e6eaf2;
+          box-shadow: 0 14px 32px -12px rgba(7, 32, 76, 0.16);
+          color: #1a2748;
+        }
+        #toolbar button {
+          background: #f5f8fe;
+          border-color: #dce4f2;
+          color: #1a2748;
+        }
+        #toolbar button:hover {
+          background: #ecf3fe;
+          border-color: #0876fd;
+          color: #0758b8;
+        }
+        #hud b { color: #0758b8; }
       }
     </style>
   </head>

@@ -74,12 +74,58 @@ async function boot(): Promise<void> {
   void mountOpenMapTiles(map, {
     beforeId: () => (map.getLayersOrder().includes('s3m') ? 's3m' : undefined),
   });
-  // 相对路径：构建产物是 demo/analysis.html，数据在同级的 demo/data/
-  // （dev 下页面挂在站点根 /analysis.html，`./data` 同样命中 dev 中间件的 /data 映射）
   await layer.addDataset({ id: 'cbd', name: 'CBD', configUrl: './data/CBD/cbd.scp' });
   const b = layer.getBounds();
   if (b) map.fitBounds(b as [[number, number], [number, number]], { padding: 80, duration: 0 });
-  hud('数据集就绪。选一个工具，然后在地图上点击。');
+  const params = new URLSearchParams(window.location.search);
+  const presetTool = params.get('tool');
+  const compact = params.get('compact') === '1';
+  if (compact) {
+    // 精简内嵌模式：隐藏其余工具按钮，只保留当前章节讲解的单一能力与重置按钮
+    Array.from(bar.querySelectorAll('button')).forEach((el) => {
+      if (el !== clearBtn) el.style.display = 'none';
+    });
+    clearBtn.textContent = '重置 / 重来';
+  }
+  if (presetTool === 'distance' || presetTool === 'area' || presetTool === 'los' || presetTool === 'viewshed') {
+    setTool(presetTool);
+  } else if (presetTool === 'box' || presetTool === 'cross') {
+    if (presetTool === 'cross') {
+      map.jumpTo({ center: [116.4576, 39.9134], zoom: 16.0, pitch: 58, bearing: -30 });
+    }
+    setTimeout(() => clipAroundCenter(presetTool), 900);
+  } else if (presetTool === 'skyline') {
+    map.jumpTo({ center: [116.4576, 39.9134], zoom: 15.9, pitch: 72, bearing: -25 });
+    setTimeout(() => runSkyline(), 1100);
+  } else if (presetTool === 'flow') {
+    flowBtn.click();
+  } else if (presetTool === 'canopy') {
+    canopyBtn.click();
+  } else {
+    hud('数据集就绪。选一个工具，然后在地图上点击。');
+  }
+
+  window.addEventListener('message', (ev) => {
+    const data = ev.data;
+    if (!data || typeof data !== 'object' || data.type !== 's3m:tool') return;
+    const t = String(data.tool ?? '');
+    clearBtn.click();
+    if (t === 'distance' || t === 'area' || t === 'los' || t === 'viewshed') {
+      setTool(t);
+    } else if (t === 'box' || t === 'cross') {
+      if (t === 'cross') {
+        map.jumpTo({ center: [116.4576, 39.9134], zoom: 16.0, pitch: 58, bearing: -30 });
+      }
+      setTimeout(() => clipAroundCenter(t), 120);
+    } else if (t === 'skyline') {
+      map.jumpTo({ center: [116.4576, 39.9134], zoom: 15.9, pitch: 72, bearing: -25 });
+      setTimeout(() => runSkyline(), 220);
+    } else if (t === 'flow') {
+      flowBtn.click();
+    } else if (t === 'canopy') {
+      canopyBtn.click();
+    }
+  });
 }
 
 /* ---------------------------------------------------------------- 绘制层 */
@@ -392,11 +438,10 @@ function clipAroundCenter(kind: 'box' | 'cross'): void {
   } else {
     layer.setClipping({
       type: 'cross',
-      center: [origin[0], origin[1], origin[2] - half],
+      center: [origin[0], origin[1], origin[2]],
       keepX: -1,
       keepY: -1,
-      horizontal: true,
-      keepZ: -1,
+      horizontal: false,
     });
   }
   hud(kind === 'box' ? 'Box 裁剪已应用（切掉盒外部分）。' : '十字剖切已应用（切掉一个角）。');

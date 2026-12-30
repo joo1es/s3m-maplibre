@@ -15,7 +15,7 @@ import { createHighlighter } from 'shiki';
 import { buildChangelogPage } from './changelog.mjs';
 import { extractApiReference } from './extract-api.mjs';
 
-export const SHIKI_THEMES = { light: 'github-light', dark: 'github-dark' };
+export const SHIKI_THEMES = { light: 'github-dark', dark: 'github-dark' };
 
 const HIGHLIGHT_LANGS = [
   'ts',
@@ -36,13 +36,12 @@ const HIGHLIGHT_LANGS = [
 
 export const REPO_URL = 'https://github.com/joo1es/s3m-maplibre';
 
-/** 顶栏主导航 */
+/** 顶栏主导航：每个大模块独立拥有自己的子菜单（Sidebar 按模块作用域过滤） */
 export const TOP_NAV = [
-  { label: '快速开始', href: './guide-introduction.html', section: '起步' },
-  { label: '核心概念', href: './guide-datasources.html', section: '核心概念' },
-  { label: '进阶能力', href: './guide-styling.html', section: '进阶能力' },
-  { label: 'API 参考', href: './api-maplibre.html', section: 'API 参考' },
+  { label: '指南', href: './guide-introduction.html', section: '指南' },
   { label: '演示中心', href: './guide-demos.html', section: '实战演示' },
+  { label: 'API 参考', href: './api-maplibre.html', section: 'API 参考' },
+  { label: '智慧城市', href: './smart-city.html', section: '智慧城市' },
   { label: '更新日志', href: './changelog.html', section: '更新日志' },
 ];
 
@@ -77,6 +76,15 @@ export const PAGES = [
     pageTitle: '5 分钟快速开始',
     description: '从安装到运行你的第一个 S3M 三维图层，覆盖 MapLibre、纯 Three.js 与无打包器浏览器直引。',
   },
+  {
+    entry: 'guide-three.html',
+    layout: 'doc',
+    section: '起步',
+    md: 'site/docs/guide-three.md',
+    title: '纯 Three.js 无地图接入',
+    pageTitle: '纯 Three.js 无地图接入',
+    description: '零地图引擎依赖，直接使用 s3m-three 的 S3MViewer 驱动瓦片树与 OrbitControls，含实时演示与 ENU/MVP 矩阵说明。',
+  },
   // ── 核心概念 ──
   {
     entry: 'guide-datasources.html',
@@ -86,6 +94,15 @@ export const PAGES = [
     title: '数据源与 S3M 服务形态',
     pageTitle: '数据源与 S3M 服务形态',
     description: '厘清 iServer Realspace 服务的四种数据形态、混合服务识别、非阻塞首帧初始化与服务鉴权。',
+  },
+  {
+    entry: 'guide-hosts.html',
+    layout: 'doc',
+    section: '核心概念',
+    md: 'site/docs/guide-hosts.md',
+    title: '多宿主引擎对照',
+    pageTitle: '多宿主引擎对照',
+    description: '固定同一份 CBD 模型与机位，实时对比 MapLibre GL（v4/v5/v6）与 Mapbox GL（v2/v3）的差异与适配要点。',
   },
   {
     entry: 'guide-coordinates.html',
@@ -202,6 +219,17 @@ export const PAGES = [
     pageTitle: '源码符号参考',
     description: '由 TypeScript 源码与 JSDoc 自动提取的双包完整导出清单、方法签名、接口字段与源码行号。',
   },
+  // ── 智慧城市 Showcase（顶栏独立大模块，不占指南侧栏） ──
+  {
+    entry: 'smart-city.html',
+    layout: 'doc',
+    section: '智慧城市',
+    md: null,
+    kind: 'smart-city',
+    title: '智慧城市 CBD Showcase · s3m-maplibre',
+    pageTitle: '智慧城市',
+    description: '北京 CBD 七数据集全量叠加、机位巡游、光照氛围、限高剖切与实时显存遥测 Showcase。',
+  },
   // ── 更新日志（构建期从 Git Tag + Commit 自动生成） ──
   {
     entry: 'changelog.html',
@@ -215,11 +243,11 @@ export const PAGES = [
   },
 ];
 
-/** 构造侧栏分组树（不包含首页） */
+/** 构造侧栏分组树（不包含首页与独立全屏 Showcase） */
 export function buildNavSections() {
   const map = new Map();
   for (const p of PAGES) {
-    if (p.layout === 'home') continue;
+    if (p.layout === 'home' || p.kind === 'smart-city') continue;
     if (!map.has(p.section)) map.set(p.section, []);
     map.get(p.section).push({
       title: p.pageTitle,
@@ -389,9 +417,20 @@ function upgradeInlineMath(html) {
     .join('');
 }
 
-/** 纯文本摘要（用于搜索索引） */
+/** 预处理 `::: demo <id>[?query] [标题] | 说明` 内嵌实时演示占位，由客户端 app.tsx 挂载 EmbeddedDemo */
+function preprocessDemoEmbeds(source) {
+  return source.replace(
+    /^::: ?demo\s+(workbench|analysis|three|host)(?:\?([^\s\[]+))?(?:\s+\[([^\]]+)\])?(?:\s*\|\s*([^\r\n]+))?\s*$/gm,
+    (_, id, query = '', title = '', desc = '') =>
+      `\n<div class="doc-demo-slot" data-demo-id="${escapeHtml(id)}" data-demo-query="${escapeHtml(query.trim())}" data-demo-title="${escapeHtml(title.trim())}" data-demo-desc="${escapeHtml(desc.trim())}"></div>\n`,
+  );
+}
+
+/** 纯文本摘要（用于搜索索引，剔除代码块与其标题栏/复制按钮） */
 function stripHtmlToText(html) {
   return html
+    .replace(/<div class="code-head">[\s\S]*?<\/div>/g, ' ')
+    .replace(/<button[\s\S]*?<\/button>/g, ' ')
     .replace(/<pre[\s\S]*?<\/pre>/g, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&lt;/g, '<')
@@ -518,7 +557,7 @@ export async function createRenderer() {
         headings.push({ id, text, depth });
       }
 
-      if (inline?.children) {
+      if (depth >= 2 && inline?.children) {
         const link = new state.Token('link_open', 'a', 1);
         link.attrSet('class', 'anchor');
         link.attrSet('href', `#${id}`);
@@ -566,7 +605,8 @@ export async function createRenderer() {
   function render(source) {
     headings = [];
     seen = new Map();
-    const withGroups = preprocessCodeGroups(fixCjkBold(source), renderFence);
+    const withDemos = preprocessDemoEmbeds(fixCjkBold(source));
+    const withGroups = preprocessCodeGroups(withDemos, renderFence);
     let html = md.render(withGroups);
     html = upgradeCallouts(html);
     html = upgradeInlineMath(html);
@@ -598,6 +638,8 @@ export async function buildSearchIndex(renderer, rootDir) {
       const cl = await getChangelogCached(renderer, rootDir);
       html = cl.html;
       toc = cl.toc;
+    } else if (page.kind === 'smart-city') {
+      continue;
     } else if (page.kind === 'api-ref') {
       const ref = getApiRefCached(renderer, rootDir);
       entries.push({
@@ -711,8 +753,8 @@ export async function buildPageData(page, renderer, rootDir) {
 
   const nav = buildNavSections();
   const docPages = PAGES.filter((p) => p.layout === 'doc');
-  // 渐进阅读翻页链不包含独立的更新日志页与自动生成的源码符号索引页
-  const readingPages = docPages.filter((p) => p.kind !== 'changelog' && p.kind !== 'api-ref');
+  // 渐进阅读翻页链不包含独立的更新日志页、自动生成的源码符号索引页与全屏智慧城市 Showcase
+  const readingPages = docPages.filter((p) => p.kind !== 'changelog' && p.kind !== 'api-ref' && p.kind !== 'smart-city');
   const idx = readingPages.findIndex((p) => p.entry === page.entry);
   const prevPage = idx > 0 ? readingPages[idx - 1] : null;
   const nextPage = idx >= 0 && idx < readingPages.length - 1 ? readingPages[idx + 1] : null;
@@ -745,7 +787,7 @@ export async function buildPageData(page, renderer, rootDir) {
       demoHref: '../demo/index.html',
       analysisHref: '../demo/analysis.html',
       threeDemoHref: '../demo/three.html',
-      smartCityHref: '../smart-city/index.html',
+      smartCityHref: '../demo/smart-city/index.html',
       fallbackSearch,
       home: {
         heroCode: {
@@ -759,6 +801,31 @@ export async function buildPageData(page, renderer, rootDir) {
           { label: 'pnpm', cmd: 'pnpm add s3m-maplibre maplibre-gl three' },
         ],
       },
+    };
+  }
+
+  if (page.kind === 'smart-city') {
+    return {
+      layout: 'doc',
+      entry: page.entry,
+      section: page.section,
+      brand: 's3m-maplibre',
+      version: maplibrePkg.version,
+      threeVersion: threePkg.version,
+      title: page.title,
+      pageTitle: page.pageTitle,
+      description: page.description,
+      readMinutes: 1,
+      contentHtml: '',
+      toc: [],
+      nav,
+      topNav: TOP_NAV,
+      repo: REPO_URL,
+      demoHref: '../demo/index.html',
+      analysisHref: '../demo/analysis.html',
+      threeDemoHref: '../demo/three.html',
+      smartCityHref: '../demo/smart-city/index.html',
+      fallbackSearch,
     };
   }
 
@@ -786,7 +853,7 @@ export async function buildPageData(page, renderer, rootDir) {
       demoHref: '../demo/index.html',
       analysisHref: '../demo/analysis.html',
       threeDemoHref: '../demo/three.html',
-      smartCityHref: '../smart-city/index.html',
+      smartCityHref: '../demo/smart-city/index.html',
       fallbackSearch,
     };
   }
@@ -813,7 +880,7 @@ export async function buildPageData(page, renderer, rootDir) {
       demoHref: '../demo/index.html',
       analysisHref: '../demo/analysis.html',
       threeDemoHref: '../demo/three.html',
-      smartCityHref: '../smart-city/index.html',
+      smartCityHref: '../demo/smart-city/index.html',
       apiRef,
       fallbackSearch,
     };
@@ -847,7 +914,7 @@ export async function buildPageData(page, renderer, rootDir) {
     demoHref: '../demo/index.html',
     analysisHref: '../demo/analysis.html',
     threeDemoHref: '../demo/three.html',
-    smartCityHref: '../smart-city/index.html',
+    smartCityHref: '../demo/smart-city/index.html',
     sourcePath: page.md,
     fallbackSearch,
   };
