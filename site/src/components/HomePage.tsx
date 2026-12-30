@@ -54,7 +54,7 @@ export default function HomePage(props: { page: PageData }) {
         <div class="hero-inner">
           <div class="hero-copy">
             <h1 class="hero-title">
-              浏览器原生渲染
+              Three 引擎渲染
               <br />
               SuperMap S3M
             </h1>

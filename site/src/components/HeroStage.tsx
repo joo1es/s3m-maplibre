@@ -1,9 +1,5 @@
 import { Show, createSignal, onCleanup, onMount } from 'solid-js';
 
-/**
- * 首页 Hero 白膜舞台：直接挂 canvas 用 s3m-three 渲染，不再 iframe 嵌入完整
- * MapLibre 工作台。模型解析脚本走动态 import（仅首页加载）。
- */
 export default function HeroStage(props: { demoHref: string }) {
   let canvasRef: HTMLCanvasElement | undefined;
   let containerRef: HTMLDivElement | undefined;
@@ -15,18 +11,23 @@ export default function HeroStage(props: { demoHref: string }) {
     const demoHref = props.demoHref;
     const dataUrl = demoHref.replace(/index\.html(?:[?#].*)?$/, 'data/CBD/cbd.scp');
 
-    // 复用仓库静态 demo/hero.js（与 demo/three.js 同一套 importmap 相对路径），
-    // 不走 Vite 打包：首页只加载这一份轻量脚本与 three/s3m-three，不引入 MapLibre 与完整工作台。
+    // 只有首页加载 demo/hero.js；它内部再拉 s3m-three 浏览器直引包（单请求）。
+    // 不依赖宿主 chunk 预先加载 SDK，缓存错配时也不会出现 globalThis.S3M undefined。
     const heroUrl = new URL('../demo/hero.js', document.baseURI).href;
     void import(/* @vite-ignore */ heroUrl)
       .then(({ mountWhiteModel }) => {
-        if (disposed || !canvasRef || !containerRef) return;
-        handle = mountWhiteModel({
+        if (disposed || !canvasRef || !containerRef) return undefined;
+        return mountWhiteModel({
           canvas: canvasRef,
           container: containerRef,
           configUrl: dataUrl,
           onReady: () => setReady(true),
         });
+      })
+      .then((instance: { resetView(): void; dispose(): void } | undefined) => {
+        if (!instance) return;
+        if (disposed) instance.dispose();
+        else handle = instance;
       })
       .catch((err) => {
         console.warn('[hero] white model load failed', err);
